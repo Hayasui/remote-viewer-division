@@ -1,4 +1,4 @@
-"""Offline only. All network operations are fake, with no credential reads."""
+"""Offline only. All network operations and credentials are synthetic."""
 import json
 import sqlite3
 import sys
@@ -111,9 +111,49 @@ class Parsers(unittest.TestCase):
         self.assertEqual(C.retry_seconds("Sun, 06 Nov 1994 08:49:37 GMT", 0), 784111777)
         self.assertIsNone(C.retry_seconds("text", 0))
 
+    def test_credential_formats(self):
+        first, second = b"A" * 32, b"b" * 32
+        pair = b"Key1: " + first + b"\r\nKey2: " + second
+        self.assertEqual(C._parse_credentials(first + b"\n"), (first,))
+        for data in (pair, pair.replace(b"\r\n", b"\n"), b"\xef\xbb\xbf" + pair + b"\r\n"):
+            self.assertEqual(C._parse_credentials(data), (first, second))
+        for bad in (b"", first[:-1], b"Key1: " + first, pair[:-1], pair + b"A",
+                    pair[:-1] + b"g", pair.replace(second, first.lower()),
+                    pair.replace(b"Key2", b"Key1"), pair.replace(b"Key1", b"Key2"),
+                    pair + b"\nKey3: " + first, pair + b"\r\nInjected: value"):
+            with self.assertRaisesRegex(P.Invalid, "^CREDENTIAL$"):
+                C._parse_credentials(bad)
+
+    def test_catalog_preflight_before_marker(self):
+        cfg = C.B.BatchConfig(
+            batch_id="offline-key-check", mode="sample", fetch_catalog=True,
+            valid_from_utc="2020-01-01T00:00:00Z", valid_until_utc="2035-01-01T00:00:00Z",
+            max_calls=20, window_seconds=600, reserve_seconds=45, concurrency=1,
+            review_min_gap_s=1, store_min_gap_s=2, interrupt_at=None, plan_path=None,
+            plan_sha256=None, include_anchors=False)
+        with tempfile.TemporaryDirectory(dir=L.BASE / "_scratch") as tmp, \
+             patch.object(L, "BASE", Path(tmp)), patch.object(L, "AREA", Path(tmp) / "base"), \
+             patch.object(C, "run_batch", return_value=0) as run:
+            config = Path(tmp) / "config.json"
+            config.write_bytes(P.packed(cfg.to_dict()))
+            folder, marker = C.batch_paths(cfg)
+            path = Path(tmp) / "Steam API Key.txt"
+            for data in (None, b"A" * 32 + b" " * 225, b"Key1: " + b"A" * 32):
+                if data is not None:
+                    path.write_bytes(data)
+                with self.assertRaisesRegex(P.Invalid, "^CREDENTIAL$"):
+                    C.run_config("start", config)
+                self.assertFalse(marker.exists() or folder.exists())
+                run.assert_not_called()
+            path.write_bytes(b"Key1: " + b"A" * 32 + b"\r\nKey2: " + b"B" * 32)
+            self.assertEqual(C.run_config("start", config), 0)
+            run.assert_called_once()
+            self.assertTrue(marker.exists() and folder.exists())
+
     def test_transport_boundary(self):
         received = []
         dummy = b"A" * 32
+        standby = b"B" * 32
         class Fake:
             status = 200
             length = None
@@ -122,20 +162,21 @@ class Parsers(unittest.TestCase):
             def set_debuglevel(self, n):
                 assert n == 0
             def request(self, verb, path, headers):
-                received.append((self.host, path, "x-webapi-key" in headers))
+                received.append((self.host, path, headers.copy()))
             def getresponse(self):
                 return self
             def getheader(self, _, default=None):
                 return default
             def read(self, *_):
-                return dummy
+                return self.payload
             def close(self):
                 pass
             def __enter__(self):
                 return self
             def __exit__(self, *_):
                 pass
-        with patch.object(C, "credential", return_value=dummy) as reader, \
+        Fake.payload = dummy
+        with patch.object(C, "_credentials", return_value=(dummy, standby)) as reader, \
              patch.object(C.http.client, "HTTPSConnection", Fake), patch.object(L, "left", return_value=300):
             for stage, appid, arg in [("catalog", 0, "page"), ("review", 42, "english"),
                                        ("detail", 42, "english"), ("html", 42, "english")]:
@@ -145,8 +186,33 @@ class Parsers(unittest.TestCase):
                     self.assertEqual(ev["error"], "SECRET_GUARD")
                     self.assertIsNone(ev["wire_sha"])
             reader.assert_called_once()
-        self.assertEqual([t[2] for t in received], [True, False, False, False])
-        self.assertTrue(all(dummy.decode() not in t[1] for t in received))
+            job = dict(stage="catalog", appid=0, arg="page")
+            with patch.object(C, "endpoint", return_value=(P.STORE, P.CATALOG + "?")):
+                ev, body = C.attempt(job, 2, None, {})
+                self.assertEqual(ev["error"], "SECRET_GUARD")
+                reader.assert_called_once()
+            Fake.payload = P.packed({"response": {"apps": [{"appid": 42, "name": "Demo"}]}})
+            ev, body = C.attempt(job, 2, None, {})
+            self.assertIsNone(ev["error"])
+            self.assertEqual(body, Fake.payload)
+            Fake.payload = standby.lower()
+            ev, body = C.attempt(job, 2, None, {})
+            self.assertEqual(ev["error"], "SECRET_GUARD")
+            self.assertIsNone(ev["wire_sha"])
+            self.assertIsNone(body)
+            for status in (401, 403, 429):
+                Fake.status = status
+                ev, body = C.attempt(job, 3, None, {})
+                self.assertEqual(ev["error"], f"HTTP_{status}")
+                self.assertIsNone(body)
+                for key in (dummy, standby):
+                    self.assertNotIn(key.lower(), P.packed(ev).lower())
+        self.assertEqual(len(received), 9)
+        for host, path, headers in received:
+            catalog = host == P.API and path.startswith(P.CATALOG + "?")
+            self.assertEqual(headers.pop("x-webapi-key", None), dummy if catalog else None)
+            for key in (dummy, standby):
+                self.assertNotIn(key.decode().lower(), (path + repr(headers)).lower())
 
 
 class Ledger(unittest.TestCase):

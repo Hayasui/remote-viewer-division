@@ -40,13 +40,29 @@ def retry_seconds(value, now):
         return None
 
 
-def credential():
+def _parse_credentials(data):
+    """Legacy bare key or ordered Key1: / Key2: lines. Never rotate on errors."""
+    data = data.removeprefix(b"\xef\xbb\xbf").strip()
+    if re.fullmatch(rb"[a-fA-F0-9]{32}", data):
+        return (data,)
+    match = re.fullmatch(
+        rb"Key1:[ \t]*([a-f0-9]{32})[ \t]*\r?\n"
+        rb"[ \t]*Key2:[ \t]*([a-f0-9]{32})", data, re.I)
+    require(match and match[1].lower() != match[2].lower(), "CREDENTIAL")
+    return match.groups()
+
+
+def _credentials():
     path = L.BASE / "Steam API Key.txt"
-    require(path.is_file() and not path.is_symlink() and path.resolve() == path and
-            path.stat().st_size <= 64, "CREDENTIAL")
-    data = path.read_bytes().strip()
-    require(re.fullmatch(rb"[a-fA-F0-9]{32}", data), "CREDENTIAL")
-    return data
+    try:
+        require(path.is_file() and not path.is_symlink() and path.resolve() == path,
+                "CREDENTIAL")
+        with path.open("rb") as stream:
+            data = stream.read(257)
+    except OSError:
+        raise Invalid("CREDENTIAL") from None
+    require(len(data) <= 256, "CREDENTIAL")
+    return _parse_credentials(data)
 
 
 def context():
@@ -61,11 +77,11 @@ def get_once(job, tls, control):
     host, path = endpoint(stage, job["appid"], job["arg"])
     headers = {"User-Agent": "RV-Steam-local-sample/1.0", "Accept-Encoding": "identity",
                "Connection": "close"}
-    secret = None
+    keys = ()
     if stage == "catalog":
         require(host == API and path.startswith(CATALOG + "?"), "SECRET_GUARD")
-        secret = credential()
-        headers["x-webapi-key"] = secret
+        keys = _credentials()
+        headers["x-webapi-key"] = keys[0]
     timeout = 22 if stage == "catalog" else 12
     connection = http.client.HTTPSConnection(host, port=443, context=tls, timeout=timeout)
     connection.set_debuglevel(0)
@@ -83,13 +99,14 @@ def get_once(job, tls, control):
             body = response.read(MAX_BODY + 1)
             require(len(body) <= MAX_BODY and (expected is None or expected == len(body)),
                     "BODY_LENGTH")
-            if secret is not None:
-                require(secret.lower() not in body.lower(), "SECRET_GUARD")
+            if keys:
+                lowered = body.lower()
+                require(all(key.lower() not in lowered for key in keys), "SECRET_GUARD")
             return code, retry, body
     finally:
         connection.close()
         headers.clear()
-        secret = None
+        keys = ()
 
 
 def attempt(job, seq, tls, control, transport=get_once):
@@ -375,7 +392,7 @@ def load_plan(cfg, folder, *, required):
     return validate_plan(document, cfg), data
 
 
-def begin_batch(cfg, *, now=None, mono=None, require_plan=False):
+def begin_batch(cfg, *, now=None, mono=None, require_plan=False, check_credentials=False):
     """Create the write-once marker and the batch ledger. Never overwrites a batch.
 
     For ``shard``/``incremental``/``retry_gap``/``bench`` with an authorized plan, the
@@ -396,6 +413,9 @@ def begin_batch(cfg, *, now=None, mono=None, require_plan=False):
     effective = min(float(cfg.window_seconds), cfg.valid_until_epoch - now)
     require(effective > cfg.reserve_seconds, "GRANT_WINDOW")
     items, plan_bytes = load_plan(cfg, folder, required=require_plan)
+    if check_credentials and cfg.fetch_catalog:
+        # Validate before consuming a one-shot marker. Offline transports never read keys.
+        _credentials()
     L.persist(marker, _marker_payload(cfg.batch_id, cfg.config_sha256, now, mono))
     try:
         # L.create removes its own half-created folder when anything inside fails.
@@ -614,7 +634,7 @@ def run_config(action, config_path, *, tls=None, transport=None, verbose=True):
         cfg.check_window(time.time())
     require(sys.flags.isolated and sys.flags.dont_write_bytecode, "ISOLATION")
     if action == "start":
-        begin_batch(cfg, require_plan=True)
+        begin_batch(cfg, require_plan=True, check_credentials=transport is None)
     else:
         require(folder.exists(), "NOT_STARTED")
         require(marker.exists(), "MARKER")
