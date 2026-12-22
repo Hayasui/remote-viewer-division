@@ -8,12 +8,27 @@ from datetime import date
 import re
 from collections import Counter, defaultdict
 
-from . import RUN
 from . import ledger as L
 from . import model as M
+from . import package as B
 from . import protocol as P
 
 STAGES = ("catalog", "review", "detail", "html")
+# Legacy S1-local archives predate the budget columns in ``control``. They always ran
+# with a 2000-call ceiling and a 3600 s window. Batch (v2) bundles read both numbers
+# from ``bundle.control`` instead.
+LEGACY_MAX_CALLS = 2000
+
+
+def budget(bundle):
+    """Return ``(max_calls, window_seconds)`` from the bundle, never a global constant."""
+    c = bundle.control
+    keys = c.keys()
+    max_calls = c["max_calls"] if "max_calls" in keys and c["max_calls"] is not None \
+        else LEGACY_MAX_CALLS
+    window = c["window_s"] if "window_s" in keys and c["window_s"] is not None \
+        else c["deadline"] - c["started"]
+    return max_calls, window
 
 
 def pct(values, q):
@@ -139,9 +154,9 @@ def pause_overlaps(workers, start, end):
                for a, b in zip(workers, workers[1:]) if a["ended"] is not None)
 
 
-def _bootstrap(groups, n, size, base, factor, rounds=4000):
+def _bootstrap(groups, n, size, base, factor, seed, rounds=4000):
     """Resample whole AppIDs. Keep all language, store and retry costs together."""
-    rng = random.Random(L.SEED)
+    rng = random.Random(seed)
     estimates, count_draws, calls = [], [], []
     weights = [tuple(g) for g in groups]
     for _ in range(rounds):
@@ -150,7 +165,7 @@ def _bootstrap(groups, n, size, base, factor, rounds=4000):
         estimates.append((base + service * factor * size / n) / 3600)
         count_draws.append(sum(x[1] for x in rows) * size / n)
         calls.append(sum(x[2] for x in rows) * size / n)
-    return dict(seed=L.SEED, rounds=rounds,
+    return dict(seed=seed, rounds=rounds,
                 hours_95=[pct(estimates, .025), pct(estimates, .975)],
                 admitted_95=[pct(count_draws, .025), pct(count_draws, .975)],
                 calls_excluding_catalog_95=[pct(calls, .025), pct(calls, .975)])
@@ -203,9 +218,11 @@ def estimate(bundle, apps, sample):
     planned["catalog"] = len(catalog)
     bootstrap = _bootstrap([
         (cost[appid], int(a.get("type_gate") == "eligible"), total_by_id[appid])
-        for appid, a in apps.items()], n, size, catalog_span, factor)
+        for appid, a in apps.items()], n, size, catalog_span, factor,
+        bundle.manifest["seed"])
+    planned_random = bundle.manifest.get("planned_random")
     return dict(available=True, directory=size, n=n, sample_seconds=end-start,
-                full_draw=n == sample["planned"] == L.SAMPLE,
+                full_draw=n == sample["planned"] == planned_random,
                 pause_seconds=paused, active_seconds=elapsed, catalog_seconds=catalog_span,
                 expected_candidates=observed_candidates * scale,
                 expected_passing=observed_passing * scale,
@@ -226,10 +243,77 @@ def estimate(bundle, apps, sample):
                     sum(r["bytes"] or 0 for r in rows) * scale)
 
 
+def concurrency_metrics(bundle):
+    """Concurrency and throughput block from exact attempt intervals ``[started, finished]``.
+
+    Works for legacy (implicitly serial) bundles and for v2 1/2/4-way batch shards.
+    ``overlap_count`` counts attempts that started while at least one other attempt was
+    already in flight; ``error_ratios`` divide each error code count by all attempts;
+    ``first_429_at`` and ``first_block_at`` are the completion instants of the earliest
+    rate-limit / block response.
+    """
+    c = bundle.control
+    rows = bundle.attempts
+    keys = c.keys()
+    configured = (c["concurrency"] if "concurrency" in keys and c["concurrency"] is not None
+                  else 1)
+    duration = c["stopped"] - c["started"]
+    sweep = B.scan_overlap(rows)
+    span = (max(r["finished"] for r in rows) - min(r["started"] for r in rows)
+            if rows else 0.0)
+    good = [r for r in rows if not r["error"]]
+    bad = [r for r in rows if r["error"]]
+    count = len(rows)
+    errors = Counter(r["error"] for r in bad)
+    lanes = {}
+    for lane in ("catalog", "review", "store"):
+        group = [r for r in rows if L.lane(r["stage"]) == lane]
+        lane_good = [r for r in group if not r["error"]]
+        lane_span = (max(r["finished"] for r in group) - min(r["started"] for r in group)
+                     if group else 0.0)
+        lane_sweep = B.scan_overlap(group)
+        lanes[lane] = dict(
+            attempts=len(group), valid=len(lane_good), failed=len(group) - len(lane_good),
+            span_seconds=lane_span, valid_per_min=rpm(len(lane_good), lane_span),
+            batch_valid_per_min=rpm(len(lane_good), duration),
+            peak_concurrency=lane_sweep["peak"], overlap_count=lane_sweep["overlap_count"],
+            stored_bytes=sum(r["bytes"] or 0 for r in group))
+    rate_limited = [r for r in rows if r["http"] == 429]
+    first_429 = min(rate_limited, key=lambda r: (r["finished"], r["seq"])) \
+        if rate_limited else None
+    blocked = [r for r in rows if r["http"] in (401, 403, 429) or
+               r["error"] in L.BLOCK_ERRORS]
+    first_block = min(blocked, key=lambda r: (r["finished"], r["seq"])) \
+        if blocked else None
+    service = sum(max(r["gap"], r["finished"] - r["started"]) for r in rows)
+    error_counts = {str(k): v for k, v in sorted(errors.items(), key=lambda kv: str(kv[0]))}
+    return dict(
+        configured_concurrency=configured, peak_concurrency=sweep["peak"],
+        overlap_count=sweep["overlap_count"], overlap_seconds=sweep["overlap_seconds"],
+        active_seconds=sweep["active_seconds"], batch_seconds=duration,
+        span_seconds=span, attempts=count, valid=len(good), failed=len(bad),
+        valid_per_min=rpm(len(good), span), batch_valid_per_min=rpm(len(good), duration),
+        serial_equivalent_seconds=service,
+        serial_equivalent_valid_per_min=rpm(len(good), service),
+        error_counts=error_counts,
+        error_ratios={k: v / count for k, v in error_counts.items()} if count else {},
+        failed_ratio=len(bad) / count if count else None,
+        rate_limited=len(rate_limited),
+        rate_limited_ratio=len(rate_limited) / count if count else 0.0,
+        first_429_at=P.iso(first_429["finished"]) if first_429 else None,
+        first_429_seq=first_429["seq"] if first_429 else None,
+        first_block_at=P.iso(first_block["finished"]) if first_block else None,
+        first_block_seq=first_block["seq"] if first_block else None,
+        starts_after_block=(sum(1 for r in rows if r["started"] > first_block["finished"])
+                            if first_block else 0),
+        lanes=lanes)
+
+
 def metrics(bundle):
     c = bundle.control
     rows = bundle.attempts
     duration = c["stopped"] - c["started"]
+    max_calls, window = budget(bundle)
     stats = {stage: stage_stats([r for r in rows if r["stage"] == stage], duration)
              for stage in STAGES}
     langs = {k: stage_stats([r for r in rows if r["stage"] == "review" and r["arg"] == k],
@@ -258,10 +342,10 @@ def metrics(bundle):
                            next_seq=rows[i]["seq"] if i < len(rows) else None,
                            previous_outcome=a["outcome"], pause_seconds=(
                                b["started"] - a["ended"] if a["ended"] else None)))
-    return dict(batch=RUN, archive_sha256=bundle.sha256, started=P.iso(c["started"]),
+    result = dict(batch=c["run"], archive_sha256=bundle.sha256, started=P.iso(c["started"]),
                 stopped=P.iso(c["stopped"]), hard_stop=P.iso(c["deadline"]),
-                elapsed_seconds=duration, remaining_at_stop_s=max(0, L.WINDOW - duration),
-                used=len(rows), remaining=L.MAX_CALLS-len(rows), status=c["status"],
+                elapsed_seconds=duration, remaining_at_stop_s=max(0, window - duration),
+                used=len(rows), remaining=max_calls-len(rows), status=c["status"],
                 planned_jobs=len(bundle.jobs), job_states=dict(pending),
                 max_pending_before_dispatch=max(r["pending"] for r in rows),
                 aggregate=stage_stats(rows, duration), stages=stats, languages=langs,
@@ -272,3 +356,6 @@ def metrics(bundle):
                 over_one_percent=len(residual)*100 > len(bundle.jobs),
                 sample=sample, anchors=anchors, completeness=completeness(bundle),
                 projection=estimate(bundle, apps, sample))
+    if bundle.manifest.get("format") == B.FORMAT_V2:
+        result["concurrency"] = concurrency_metrics(bundle)
+    return result

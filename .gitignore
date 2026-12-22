@@ -50,3 +50,4 @@ __pycache__/
 *.pyc
 !/steam/batch.py
 !/tests/test_production_collect.py
+!/tests/test_sharded_archive.py

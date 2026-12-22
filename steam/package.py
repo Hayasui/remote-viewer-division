@@ -1,26 +1,33 @@
 """Write-once local evidence archive. Never contacts a service or opens a credential."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import random
 import time
 import re
 import stat
 import zipfile
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from . import PROTOCOL, RUN, SCHEMA
+from . import batch as BATCH
 from . import ledger as L
 from . import protocol as P
 
 ARCHIVE = L.BASE / "归档" / RUN
 BUNDLE = ARCHIVE / f"{RUN}.zip"
 DIGEST = ARCHIVE / "SHA256.txt"
+# Legacy S1-local archives only. Batch shards record the caller's real Git HEAD instead.
 SOURCE_COMMIT = "601740405244bdfc9ab1a91a18e3e0de84b5f8e0"
-FORMAT = "steam-local-evidence-1"
+FORMAT_V1 = "steam-local-evidence-1"
+FORMAT = FORMAT_V1
+FORMAT_V2 = "steam-batch-evidence-2"
 INDEX = ("control", "workers", "sample", "jobs", "attempts")
 ORDER = ("singleton", "id", "cohort,ordinal", "id", "seq")
 CATALOG_FIELDS = ("appid", "name", "last_modified", "price_change_number")
@@ -326,3 +333,936 @@ def load_pinned(expected_digest=None):
     P.require(len(parts) == 2 and parts[1] == BUNDLE.name and
               (expected_digest is None or expected_digest == parts[0]), "DETACHED_HASH")
     return read_bundle(BUNDLE, parts[0])
+
+
+# ---------------------------------------------------------------------------
+# Production batch shards: format v2, streaming seal and streaming verification
+#
+# v1 (``steam-local-evidence-1``) above stays untouched and byte-compatible. Everything
+# below is opt-in for v2 ledgers created with a ``BatchConfig`` (``ledger.is_v2``).
+# Raw bodies are streamed one member at a time in both directions: sealing reads chunks
+# straight from ``raw/*.body`` into the zip, verification reads one member, checks its
+# digest, reparses it and drops it before touching the next one.
+# ---------------------------------------------------------------------------
+
+SHARD_LIMIT = 512 * 1024 ** 2          # default per-shard uncompressed ceiling
+HARD_SHARD_LIMIT = 1024 ** 3           # absolute per-shard ceiling (1 GiB)
+MAX_MEMBER_BYTES = 32 * 1024 ** 2      # same per-member cap as v1
+STREAM_CHUNK = 1024 * 1024
+V2_TASK = "production-batch"
+SHARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+RAW_V2_RE = re.compile(r"raw/\d{4,8}\.body")
+INDEX_V2_NAMES = frozenset(f"index/{k}.jsonl" for k in INDEX)
+V2_CONTROL_FIELDS = frozenset((
+    "singleton", "run", "protocol", "started", "mono", "deadline", "last_wall", "status",
+    "interrupted", "stopped", "reason", "config_json", "config_sha256", "mode", "max_calls",
+    "window_s", "reserve_s", "concurrency", "review_min_gap_s", "store_min_gap_s",
+    "seq_width", "fetch_catalog", "include_anchors", "pending"))
+V2_MANIFEST_FIELDS = frozenset((
+    "format", "source", "task", "batch_id", "shard_id", "shard_index", "shard_total", "mode",
+    "protocol", "config_sha256", "concurrency", "script_commit", "plan_sha256", "seed",
+    "planned_random", "uncompressed_bytes", "generated_at", "ledger_sha256", "period",
+    "parameters", "files"))
+INDEX_ENTRY_FIELDS = frozenset((
+    "file", "sha256", "bytes", "batch_id", "shard_id", "shard_index", "shard_total", "mode",
+    "config_sha256", "concurrency", "script_commit", "plan_sha256", "uncompressed_bytes",
+    "sealed_at"))
+PLAN_MODES = ("shard", "incremental")
+
+
+def _record(name, size, sha256, rows, kind):
+    return dict(file=name, bytes=size, sha256=sha256, rows=rows, kind=kind)
+
+
+def _v2_config(c):
+    """Validate a frozen v2 control row and return its parsed authorization config."""
+    P.require(set(c) == V2_CONTROL_FIELDS and c["singleton"] == 1 and
+              c["protocol"] == PROTOCOL and c["status"] in L.CLOSED and
+              c["stopped"] is not None and isinstance(c["config_json"], str) and
+              isinstance(c["config_sha256"], str), "CONTROL")
+    P.require(P.digest(c["config_json"].encode("utf-8")) == c["config_sha256"], "CONFIG_TAMPER")
+    try:
+        cfg = BATCH.BatchConfig.from_dict(json.loads(c["config_json"]))
+    except (ValueError, TypeError):
+        raise P.Invalid("CONFIG_TAMPER") from None
+    P.require(cfg.config_json == c["config_json"] and cfg.config_sha256 == c["config_sha256"]
+              and cfg.batch_id == c["run"] and cfg.mode == c["mode"] and
+              cfg.max_calls == c["max_calls"] and cfg.concurrency == c["concurrency"] and
+              cfg.reserve_seconds == c["reserve_s"] and
+              cfg.review_min_gap_s == c["review_min_gap_s"] and
+              cfg.store_min_gap_s == c["store_min_gap_s"] and
+              int(cfg.fetch_catalog) == c["fetch_catalog"] and
+              int(cfg.include_anchors) == c["include_anchors"] and
+              type(c["seq_width"]) is int and 4 <= c["seq_width"] <= 8, "CONFIG_TAMPER")
+    P.require(type(c["window_s"]) in (int, float) and 0 < c["window_s"] <= cfg.window_seconds
+              and c["window_s"] > cfg.reserve_seconds and
+              c["deadline"] == c["started"] + c["window_s"], "CONFIG_TAMPER")
+    if cfg.mode in PLAN_MODES:
+        P.require(cfg.plan_sha256 is not None, "PLAN_REQUIRED")
+    if cfg.mode == "sample":
+        P.require(cfg.plan_sha256 is None, "PLAN_MISMATCH")
+    return cfg
+
+
+def scan_overlap(rows):
+    """Exact sweep over attempt intervals ``[started, finished]``.
+
+    An interval ends before another starts at the same instant. ``peak`` is the maximum
+    number of simultaneous attempts, ``overlap_count`` the number of attempts that
+    started while at least one other attempt was already in flight, ``overlap_seconds``
+    the wall time with two or more attempts in flight and ``active_seconds`` the wall
+    time with at least one attempt in flight.
+    """
+    moments = defaultdict(lambda: [0, 0])
+    for row in rows:
+        started, finished = row["started"], row["finished"]
+        if finished <= started:
+            continue  # a zero-length attempt never overlaps another one
+        moments[started][0] += 1
+        moments[finished][1] += 1
+    active = peak = overlap_count = 0
+    overlap_seconds = active_seconds = 0.0
+    peak_at = None
+    previous = None
+    for moment in sorted(moments):
+        starts, ends = moments[moment]
+        if previous is not None and moment > previous:
+            if active >= 1:
+                active_seconds += moment - previous
+            if active >= 2:
+                overlap_seconds += moment - previous
+        active -= ends
+        before_starts = active
+        active += starts
+        if starts:
+            if before_starts >= 1:
+                overlap_count += starts
+            elif starts >= 2:
+                overlap_count += starts - 1
+        if active > peak:
+            peak = active
+            peak_at = moment
+        previous = moment
+    return dict(peak=peak, overlap_count=overlap_count, overlap_seconds=overlap_seconds,
+                active_seconds=active_seconds, peak_at=peak_at)
+
+
+def _catalog_serial(rows):
+    """True when catalog attempts never overlap each other or any other attempt."""
+    moments = defaultdict(lambda: [0, 0, 0, 0])  # cat starts/ends, other starts/ends
+    for row in rows:
+        started, finished = row["started"], row["finished"]
+        if finished <= started:
+            continue
+        base = 0 if row["stage"] == "catalog" else 2
+        moments[started][base] += 1
+        moments[finished][base + 1] += 1
+    catalog = other = 0
+    for moment in sorted(moments):
+        cs, ce, os_, oe = moments[moment]
+        catalog = catalog - ce + cs
+        other = other - oe + os_
+        if catalog > 1 or (catalog >= 1 and other >= 1):
+            return False
+    return True
+
+
+def _check_v2_manifest(m, c, cfg):
+    P.require(isinstance(m, dict) and set(m) == V2_MANIFEST_FIELDS, "VERSION")
+    P.require(m["format"] == FORMAT_V2 and m["source"] == "Steam" and m["task"] == V2_TASK and
+              m["protocol"] == PROTOCOL and m["batch_id"] == c["run"] and
+              m["mode"] == c["mode"] and m["config_sha256"] == c["config_sha256"] and
+              m["concurrency"] == c["concurrency"], "VERSION")
+    P.require(type(m["shard_total"]) is int and m["shard_total"] >= 1 and
+              type(m["shard_index"]) is int and 1 <= m["shard_index"] <= m["shard_total"] and
+              isinstance(m["shard_id"], str) and SHARD_ID_RE.fullmatch(m["shard_id"]),
+              "SHARD_INDEX")
+    P.require(type(m["seed"]) is int and m["seed"] == L.SEED and
+              type(m["planned_random"]) is int and m["planned_random"] == L.SAMPLE, "VERSION")
+    P.require(isinstance(m["script_commit"], str) and
+              re.fullmatch("[0-9a-f]{40}", m["script_commit"]), "SCRIPT_COMMIT")
+    P.require(m["plan_sha256"] == cfg.plan_sha256 and
+              (m["plan_sha256"] is None or
+               (isinstance(m["plan_sha256"], str) and
+                re.fullmatch("[0-9a-f]{64}", m["plan_sha256"]))), "PLAN_MISMATCH")
+    P.require(type(m["uncompressed_bytes"]) is int and m["uncompressed_bytes"] >= 0,
+              "SIZE_BOUND")
+
+
+def _read_member(z, name, expected_bytes, expected_sha, cap=MAX_MEMBER_BYTES):
+    """Read at most ``expected_bytes + 1`` decompressed bytes; never trust central sizes."""
+    P.require(expected_bytes <= cap, "SIZE_BOUND")
+    try:
+        with z.open(name, "r") as stream:
+            data = stream.read(expected_bytes + 1)
+    except (zipfile.BadZipFile, RuntimeError, OSError, EOFError, ValueError):
+        raise P.Invalid("MEMBER_HASH") from None
+    P.require(len(data) == expected_bytes, "MEMBER_HASH")
+    P.require(P.digest(data) == expected_sha, "MEMBER_HASH")
+    return data
+
+
+class BundleReader:
+    """Verified v2 shard reader. Raw bodies are read from the zip on demand, one at a time."""
+
+    def __init__(self, path, sha256, manifest, tables, catalog, records):
+        self.path = Path(path)
+        self.sha256 = sha256
+        self.manifest = manifest
+        self.control = tables["control"][0]
+        self.workers = tables["workers"]
+        self.samples = tables["sample"]
+        self.jobs = tables["jobs"]
+        self.attempts = tables["attempts"]
+        self.catalog = catalog
+        self.records = records
+        self.files = records
+        self.batch_id = manifest["batch_id"]
+        self.shard_id = manifest["shard_id"]
+        self.shard_index = manifest["shard_index"]
+        self.shard_total = manifest["shard_total"]
+        self.mode = manifest["mode"]
+        self.concurrency = manifest["concurrency"]
+        self.script_commit = manifest["script_commit"]
+        self.plan_sha256 = manifest["plan_sha256"]
+        self._raw = {name: item for name, item in records.items()
+                     if RAW_V2_RE.fullmatch(name)}
+
+    def close(self):
+        """No persistent handle is held; kept for symmetry with file-like readers."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def read_member(self, member):
+        P.require(member in self.records, "ARCHIVE_PATH")
+        item = self.records[member]
+        try:
+            with zipfile.ZipFile(self.path, "r") as z:
+                return _read_member(z, member, item["bytes"], item["sha256"])
+        except (zipfile.BadZipFile, OSError):
+            raise P.Invalid("ARCHIVE_FORMAT") from None
+
+    @contextmanager
+    def open_body(self, member):
+        """Stream one raw member without holding it or any sibling in memory."""
+        P.require(member in self._raw, "EVIDENCE_PATH")
+        try:
+            z = zipfile.ZipFile(self.path, "r")
+        except (zipfile.BadZipFile, OSError):
+            raise P.Invalid("ARCHIVE_FORMAT") from None
+        try:
+            try:
+                stream = z.open(member, "r")
+            except (zipfile.BadZipFile, RuntimeError, OSError, ValueError):
+                raise P.Invalid("MEMBER_HASH") from None
+            with stream:
+                yield stream
+        except (zipfile.BadZipFile, RuntimeError, OSError, EOFError):
+            raise P.Invalid("MEMBER_HASH") from None
+        finally:
+            z.close()
+
+    def body(self, attempt):
+        name = attempt["artifact"]
+        P.require(isinstance(name, str) and name in self._raw, "EVIDENCE_PATH")
+        data = self.read_member(name)
+        P.require(len(data) == attempt["bytes"] and P.digest(data) == attempt["sha256"],
+                  "EVIDENCE_HASH")
+        return data
+
+    def iter_bodies(self):
+        for name in self._raw:
+            yield name, self.read_member(name)
+
+
+def _expected_tasks(tasks, force_full):
+    """Task set the ledger expansion rules require for one sampled AppID."""
+    def read(stage, arg):
+        job = tasks.get((stage, arg))
+        if job is None or not job["result"]:
+            return {}
+        return json.loads(job["result"])
+    expected = {("review", "all")}
+    if force_full:
+        if tasks.get(("review", "all"), {}).get("result") is not None:
+            expected.update((("review", lang) for lang in P.LANGS[1:]))
+            expected.add(("detail", "english"))
+    else:
+        counts = [read("review", lang).get("total_reviews") for lang in P.LANGS]
+        if counts[0] is not None and counts[0] >= 100:
+            expected.update((("review", lang) for lang in P.LANGS[1:]))
+        if P.admission(*counts) in P.LANGS:
+            expected.add(("detail", "english"))
+    if read("detail", "english").get("gate") == "eligible":
+        expected.add(("html", "english"))
+    return expected
+
+
+def _validate_v2_workers(workers, attempts, control):
+    P.require(bool(workers), "WORKER_TOTAL")
+    prev = 0
+    for index, w in enumerate(workers, 1):
+        P.require(w["id"] == index and w["outcome"], "WORKER_ID")
+        owned = [r for r in attempts if r["worker"] == index]
+        end = prev + len(owned)
+        P.require(w["start_used"] == prev and
+                  [r["seq"] for r in owned] == list(range(prev + 1, end + 1)),
+                  "WORKER_BOUNDARY")
+        if w["outcome"] != "ABNORMAL":
+            P.require(w["end_used"] == end and w["started"] <= w["ended"] and
+                      all(w["started"] <= r["started"] <= r["finished"] <= w["ended"]
+                          for r in owned), "WORKER_END")
+        prev = end
+    P.require(prev == len(attempts) and workers[-1]["outcome"] == control["status"],
+              "WORKER_TOTAL")
+
+
+def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, manifest):
+    samples = tables["sample"]
+    jobs = tables["jobs"]
+    by_id = defaultdict(dict)
+    for job in jobs:
+        if job["stage"] == "catalog":
+            P.require(job["cohort"] == "catalog", "JOB_REFERENCE")
+        else:
+            P.require(job["cohort"] != "catalog", "JOB_REFERENCE")
+            by_id[job["cohort"], job["appid"]][job["stage"], job["arg"]] = job
+    _validate_v2_workers(tables["workers"], attempts, c)
+    mode = cfg.mode
+    if cfg.plan_sha256 is not None:
+        P.require(plan_bytes is not None and P.digest(plan_bytes) == cfg.plan_sha256,
+                  "PLAN_MISMATCH")
+    else:
+        P.require(plan_bytes is None, "PLAN_MISMATCH")
+    orders = defaultdict(list)
+    for row in samples:
+        orders[row["cohort"]].append((row["ordinal"], row["appid"]))
+    for cohort, pairs in orders.items():
+        P.require([o for o, _ in pairs] == list(range(1, len(pairs) + 1)), "SAMPLE_DRAW")
+    if mode == "sample":
+        for row in samples:
+            P.require(row["cohort"] in ("anchor_start", "random", "anchor_end") and
+                      row["force_full"] == 0 and row["target_stages"] is None, "COHORT")
+        closed = state == "closed"
+        for cohort in ("anchor_start", "random", "anchor_end"):
+            rows = [s for s in samples if s["cohort"] == cohort]
+            if cohort == "anchor_start":
+                expected = (list(L.ANCHORS) if closed and cfg.include_anchors and
+                            cfg.fetch_catalog else [])
+            elif cohort == "random":
+                try:
+                    expected = (random.Random(L.SEED).sample(list(catalog), L.SAMPLE)
+                                if closed and cfg.fetch_catalog else [])
+                except ValueError:
+                    raise P.Invalid("SAMPLE_DRAW") from None
+            else:
+                expected = ([413150] if closed and cfg.include_anchors and cfg.fetch_catalog
+                            else [])
+            if not closed or (cohort == "anchor_end" and not rows and
+                              c["status"] != "DONE"):
+                expected = []
+            P.require([(s["ordinal"], s["appid"]) for s in rows] ==
+                      list(enumerate(expected, 1)), "SAMPLE_DRAW")
+        P.require(set(by_id) == {(s["cohort"], s["appid"]) for s in samples}, "SAMPLE_JOBS")
+        for row in samples:
+            tasks = by_id[row["cohort"], row["appid"]]
+            P.require(set(tasks) == _expected_tasks(tasks, force_full=False),
+                      "MISSING_OR_EXTRA_JOB")
+        return
+    # shard / incremental / bench / retry_gap plans.
+    P.require(mode not in PLAN_MODES or cfg.plan_sha256 is not None, "PLAN_REQUIRED")
+    P.require(all(row["cohort"] not in ("random", "anchor_start", "anchor_end")
+                  and not row["cohort"].startswith("anchor_") for row in samples), "COHORT")
+    if mode == "retry_gap":
+        P.require(all(row["cohort"] == "retry_gap" for row in samples), "COHORT")
+    tokens_by_row = {}
+    for row in samples:
+        cohort = row["cohort"]
+        if cohort == "retry_gap":
+            P.require(row["force_full"] == 0 and isinstance(row["target_stages"], str),
+                      "TARGET_STAGES")
+            try:
+                tokens = json.loads(row["target_stages"])
+            except ValueError:
+                raise P.Invalid("TARGET_STAGES") from None
+            P.require(isinstance(tokens, list) and bool(tokens) and
+                      all(type(t) is str and t in L.TARGET_TOKENS for t in tokens) and
+                      len(set(tokens)) == len(tokens), "TARGET_STAGES")
+            tokens_by_row[row["cohort"], row["appid"]] = tokens
+        elif cohort == "update":
+            P.require(row["force_full"] == 1 and row["target_stages"] is None, "COHORT")
+        else:
+            P.require(row["force_full"] == 0 and row["target_stages"] is None, "COHORT")
+    P.require(set(by_id) == {(s["cohort"], s["appid"]) for s in samples}, "SAMPLE_JOBS")
+    for row in samples:
+        key = (row["cohort"], row["appid"])
+        tasks = by_id[key]
+        if row["cohort"] == "retry_gap":
+            expected = {L.TARGET_TOKENS[token] for token in tokens_by_row[key]}
+            P.require(set(tasks) == expected, "TARGET_STAGES")
+        else:
+            P.require(set(tasks) == _expected_tasks(tasks, bool(row["force_full"])),
+                      "MISSING_OR_EXTRA_JOB")
+
+
+def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=None,
+                         raw_names=None):
+    """Verify v2 concurrency, block-drain, pacing and per-mode job invariants.
+
+    ``load(name)`` must return one raw member's bytes (with its record digest already
+    checked) so the caller can stream members one at a time. ``tables`` are the parsed
+    index rows; nothing is retained between members except the small catalog map.
+    """
+    attempts = tables["attempts"]
+    c, = tables["control"]
+    cfg = config
+    P.require(0 < len(attempts) <= c["max_calls"], "BUDGET")
+    width = c["seq_width"]
+    try:
+        grant_from = datetime.fromisoformat(
+            cfg.valid_from_utc.replace("Z", "+00:00")).timestamp()
+        grant_until = datetime.fromisoformat(
+            cfg.valid_until_utc.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        raise P.Invalid("CONFIG_TAMPER") from None
+    jobs = {j["id"]: j for j in tables["jobs"]}
+    P.require(len(jobs) == len(tables["jobs"]), "DUPLICATE_JOB")
+    job_keys = [(j["cohort"], j["appid"], j["stage"], j["arg"]) for j in tables["jobs"]]
+    P.require(len(jobs) == len(set(job_keys)), "DUPLICATE_JOB")
+    for seq, row in enumerate(attempts, 1):
+        P.require(row["seq"] == seq and row["job"] in jobs, "ATTEMPT_SEQUENCE")
+        started, finished = row["started"], row["finished"]
+        P.require(type(started) in (int, float) and type(finished) in (int, float) and
+                  started <= finished, "TIME_BUDGET")
+        P.require(c["started"] <= started and finished <= c["deadline"], "TIME_BUDGET")
+        P.require(grant_from <= started and finished <= grant_until, "GRANT_WINDOW")
+    P.require(_catalog_serial(attempts), "CATALOG_PARALLEL")
+    P.require(scan_overlap(attempts)["peak"] <= min(c["concurrency"], BATCH.HARD_CONCURRENCY),
+              "CONCURRENCY_EXCEEDED")
+    blocks = [row for row in attempts if row["http"] in (401, 403, 429) or
+              row["error"] in L.BLOCK_ERRORS]
+    if blocks:
+        block_finished = min(row["finished"] for row in blocks)
+        P.require(all(row["started"] <= block_finished for row in attempts),
+                  "REQUEST_AFTER_BLOCK")
+    lanes = defaultdict(list)
+    for row in attempts:
+        if row["stage"] == "catalog":
+            gap, lane = L.CATALOG_GAP, "catalog"
+        elif row["stage"] == "review":
+            gap, lane = float(c["review_min_gap_s"]), "review"
+        else:
+            gap, lane = float(c["store_min_gap_s"]), "store"
+        P.require(row["gap"] == gap, "PACING")
+        lanes[lane].append(row)
+    lane_gaps = {"catalog": L.CATALOG_GAP, "review": float(c["review_min_gap_s"]),
+                 "store": float(c["store_min_gap_s"])}
+    for lane, rows in lanes.items():
+        ordered = sorted(rows, key=lambda r: (r["started"], r["seq"]))
+        for before, after in zip(ordered, ordered[1:]):
+            P.require(after["started"] - before["started"] + .001 >= lane_gaps[lane],
+                      "PACING")
+    if raw_names is None:
+        raw_names = {name for name in records if RAW_V2_RE.fullmatch(name)}
+    groups = defaultdict(list)
+    found = set()
+    catalog = {}
+    cursor = 0
+    state = "page" if cfg.fetch_catalog else "closed"
+    for seq, row in enumerate(attempts, 1):
+        stage, appid, arg = row["stage"], row["appid"], row["arg"]
+        job = jobs[row["job"]]
+        P.require(all(job[k] == row[k] for k in ("cohort", "appid", "stage", "arg")),
+                  "JOB_REFERENCE")
+        P.require(row["request"] == source_spec(job), "PARAMETERS")
+        group = groups[row["job"]]
+        P.require(row["try_no"] == len(group) + 1 <= 2, "RETRY_COUNT")
+        if group:
+            delay = max(30, group[0]["retry_after"] or 0)
+            P.require(group[0]["error"] and row["started"] >= group[0]["finished"] + delay,
+                      "RETRY_DELAY")
+        group.append(row)
+        if row["error"]:
+            P.require(not any(row[k] is not None for k in ("artifact", "bytes", "sha256")),
+                      "ERROR_HAS_DATA")
+            continue
+        name = row["artifact"]
+        P.require(row["http"] == 200 and isinstance(name, str) and name in records and
+                  isinstance(name, str) and RAW_V2_RE.fullmatch(name), "EVIDENCE_PATH")
+        P.require(name == f"raw/{seq:0{width}d}.body", "EVIDENCE_PATH")
+        found.add(name)
+        data = load(name)
+        item = records[name]
+        P.require(row["bytes"] == len(data) and row["sha256"] == P.digest(data) and
+                  item["bytes"] == len(data) and item["sha256"] == P.digest(data),
+                  "EVIDENCE_HASH")
+        P.require(isinstance(row["wire_bytes"], int) and row["wire_bytes"] > 0 and
+                  isinstance(row["wire_sha"], str) and
+                  re.fullmatch("[0-9a-f]{64}", row["wire_sha"]), "WIRE_METADATA")
+        if stage != "review":
+            P.require(row["wire_sha"] == row["sha256"] and row["wire_bytes"] == len(data),
+                      "RAW_WIRE")
+        result, normalized = P.decode(stage, appid, arg, data, row["finished"])
+        P.require(data == normalized and P.packed(result).decode() == job["result"],
+                  "REPARSE")
+        expected_kind = "review_counts_only" if stage == "review" else stage
+        P.require(item["kind"] == expected_kind and
+                  item["rows"] == (result["n"] if stage == "catalog" else 1), "RAW_ROWS")
+        if stage == "catalog":
+            P.require(row["cohort"] == "catalog" and state != "closed" and
+                      appid == cursor and arg == state, "CATALOG_LINK")
+            if arg == "tail":
+                state = "closed"
+            else:
+                items, more = P.catalog_page(data, cursor, arg)
+                for ordinal, entry in enumerate(items, 1):
+                    catalog[entry["appid"]] = dict(
+                        **{key: entry.get(key) for key in CATALOG_FIELDS},
+                        seq=seq, position=ordinal)
+                cursor = items[-1]["appid"]
+                state = "page" if more else "tail"
+        data = None
+    P.require(found == raw_names, "RAW_SET")
+    for key, job in jobs.items():
+        history = groups.get(key, [])
+        status = ("queued" if not history else "ok" if not history[-1]["error"] else
+                  "failed" if len(history) == 2 else "wait")
+        P.require(job["state"] == status, "JOB_STATE")
+        if status != "ok":
+            P.require(job["result"] is None, "FAILED_AS_GOOD")
+    if c["status"] == "DONE":
+        P.require(state == "closed" and all(j["state"] in ("ok", "failed")
+                                            for j in jobs.values()), "EARLY_DONE")
+    P.require(c["pending"] == sum(1 for j in jobs.values()
+                                  if j["state"] in ("queued", "wait")), "PENDING_COUNT")
+    _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, manifest)
+    return catalog
+
+
+def verify_bundle(path, expected_digest=None, *, limit=None):
+    """Stream-verify one format-v2 shard and return a lazy ``BundleReader``.
+
+    Members are read one at a time; raw bodies are never accumulated in a dictionary.
+    ``limit`` optionally lowers the per-shard uncompressed ceiling for this check.
+    """
+    if limit is not None:
+        P.require(type(limit) is int and 0 < limit <= HARD_SHARD_LIMIT, "SHARD_LIMIT")
+    effective_limit = HARD_SHARD_LIMIT if limit is None else limit
+    path = Path(path)
+    actual = file_sha(path)
+    if expected_digest is not None:
+        P.require(actual == expected_digest, "ARCHIVE_HASH")
+    try:
+        z = zipfile.ZipFile(path, "r")
+    except (zipfile.BadZipFile, OSError):
+        raise P.Invalid("ARCHIVE_FORMAT") from None
+    with z:
+        infos = z.infolist()
+        names = [info.filename for info in infos]
+        P.require(len(names) == len(set(names)), "DUPLICATE_MEMBER")
+        P.require(len(names) <= BATCH.HARD_MAX_CALLS + len(INDEX) + 2,
+                  "DUPLICATE_MEMBER")
+        P.require("manifest.json" in names, "ARCHIVE_LIST")
+        P.require(all(info.file_size <= MAX_MEMBER_BYTES for info in infos), "SIZE_BOUND")
+        try:
+            manifest_raw = z.read("manifest.json")
+        except (zipfile.BadZipFile, OSError, RuntimeError, ValueError):
+            raise P.Invalid("ARCHIVE_FORMAT") from None
+        m = P.parse_json(manifest_raw)
+        P.require(isinstance(m, dict) and set(m) == V2_MANIFEST_FIELDS and
+                  m.get("format") == FORMAT_V2, "VERSION")
+        listing = m["files"]
+        P.require(isinstance(listing, list), "ARCHIVE_LIST")
+        records = {}
+        for item in listing:
+            P.require(isinstance(item, dict) and
+                      set(item) == {"file", "bytes", "sha256", "rows", "kind"} and
+                      isinstance(item["file"], str) and item["file"] not in records and
+                      type(item["bytes"]) is int and 0 <= item["bytes"] <= MAX_MEMBER_BYTES
+                      and isinstance(item["sha256"], str) and
+                      re.fullmatch("[0-9a-f]{64}", item["sha256"]) and
+                      type(item["rows"]) is int and item["rows"] >= 0 and
+                      isinstance(item["kind"], str), "ARCHIVE_LIST")
+            records[item["file"]] = item
+        P.require("manifest.json" not in records and
+                  set(names) == set(records) | {"manifest.json"}, "ARCHIVE_LIST")
+        total = sum(item["bytes"] for item in records.values())
+        P.require(total <= HARD_SHARD_LIMIT, "SIZE_BOUND")
+        P.require(total <= effective_limit, "SHARD_OVERFLOW")
+        P.require(type(m["uncompressed_bytes"]) is int and
+                  m["uncompressed_bytes"] == total, "UNCOMPRESSED_MISMATCH")
+        for name, item in records.items():
+            if name == "plan.json":
+                P.require(item["kind"] == "plan" and item["rows"] == 1, "PLAN_MISMATCH")
+            elif name in INDEX_V2_NAMES:
+                P.require(item["kind"] == "index", "ARCHIVE_LIST")
+            else:
+                P.require(RAW_V2_RE.fullmatch(name) and
+                          item["kind"] in ("catalog", "review_counts_only", "detail",
+                                           "html"), "ARCHIVE_PATH")
+        P.require({name for name in records if name in INDEX_V2_NAMES} == INDEX_V2_NAMES,
+                  "MISSING_INDEX")
+        P.require(("plan.json" in records) == (m["plan_sha256"] is not None),
+                  "PLAN_MISMATCH")
+        if "plan.json" in records:
+            P.require(records["plan.json"]["sha256"] == m["plan_sha256"], "PLAN_MISMATCH")
+        tables = {}
+        plan_bytes = None
+        for name, item in records.items():
+            if name in INDEX_V2_NAMES:
+                data = _read_member(z, name, item["bytes"], item["sha256"])
+                try:
+                    rows = [P.parse_json(line) for line in data.splitlines()]
+                except P.Invalid:
+                    raise
+                P.require(item["rows"] == len(rows), "INDEX_ROWS")
+                tables[Path(name).stem] = rows
+            elif name == "plan.json":
+                data = _read_member(z, name, item["bytes"], item["sha256"])
+                try:
+                    parsed = P.parse_json(data)
+                except P.Invalid:
+                    raise P.Invalid("PLAN_MISMATCH") from None
+                P.require(P.packed(parsed) == data, "PLAN_MISMATCH")
+                plan_bytes = data
+        P.require(set(tables) == set(INDEX) and len(tables["control"]) == 1,
+                  "MISSING_INDEX")
+        c, = tables["control"]
+        cfg = _v2_config(c)
+        _check_v2_manifest(m, c, cfg)
+        P.require(m["period"] == [P.iso(c["started"]), P.iso(c["stopped"])], "TIME_RANGE")
+        try:
+            generated = datetime.fromisoformat(m["generated_at"])
+        except (TypeError, ValueError):
+            raise P.Invalid("TIME_RANGE") from None
+        P.require(generated >= datetime.fromisoformat(m["period"][1]) and
+                  isinstance(m["ledger_sha256"], str) and
+                  re.fullmatch("[0-9a-f]{64}", m["ledger_sha256"]) and
+                  m["parameters"] == "index/attempts.jsonl", "TIME_RANGE")
+        raw_names = {name for name in records if RAW_V2_RE.fullmatch(name)}
+
+        def load(name):
+            item = records[name]
+            return _read_member(z, name, item["bytes"], item["sha256"])
+
+        catalog = validate_v2_attempts(tables, load, records, m, cfg, plan_bytes, raw_names)
+        return BundleReader(path, actual, m, tables, catalog, records)
+
+
+def _index_file_name(target, index_path):
+    target = Path(target).resolve()
+    try:
+        return target.relative_to(Path(index_path).resolve().parent).as_posix()
+    except ValueError:
+        return target.as_posix()
+
+
+def _read_index(index_path):
+    path = Path(index_path)
+    P.require(path.is_file(), "SHARD_INDEX")
+    data = path.read_bytes()
+    P.require(not data or data.endswith(b"\n"), "SHARD_INDEX")
+    entries = []
+    for line in data.splitlines():
+        P.require(bool(line), "SHARD_INDEX")
+        try:
+            entry = P.parse_json(line)
+        except P.Invalid:
+            raise P.Invalid("SHARD_INDEX") from None
+        P.require(isinstance(entry, dict) and set(entry) == INDEX_ENTRY_FIELDS,
+                  "SHARD_INDEX")
+        P.require(type(entry["shard_index"]) is int and type(entry["shard_total"]) is int and
+                  entry["shard_total"] >= 1 and 1 <= entry["shard_index"] <= entry["shard_total"]
+                  and isinstance(entry["shard_id"], str) and
+                  SHARD_ID_RE.fullmatch(entry["shard_id"]) and
+                  isinstance(entry["batch_id"], str) and bool(entry["batch_id"]) and
+                  isinstance(entry["sha256"], str) and
+                  re.fullmatch("[0-9a-f]{64}", entry["sha256"]) and
+                  type(entry["bytes"]) is int and entry["bytes"] >= 0 and
+                  type(entry["uncompressed_bytes"]) is int and
+                  entry["uncompressed_bytes"] >= 0 and
+                  entry["mode"] in BATCH.MODES and
+                  entry["concurrency"] in BATCH.CONCURRENCIES and
+                  isinstance(entry["config_sha256"], str) and
+                  re.fullmatch("[0-9a-f]{64}", entry["config_sha256"]) and
+                  isinstance(entry["script_commit"], str) and
+                  re.fullmatch("[0-9a-f]{40}", entry["script_commit"]) and
+                  (entry["plan_sha256"] is None or
+                   (isinstance(entry["plan_sha256"], str) and
+                    re.fullmatch("[0-9a-f]{64}", entry["plan_sha256"]))) and
+                  isinstance(entry["file"], str) and bool(entry["file"]) and
+                  isinstance(entry["sealed_at"], str), "SHARD_INDEX")
+        entries.append(entry)
+    return entries
+
+
+def _index_meta(entries):
+    """Cross-shard consistency: one batch, consistent metadata, unique shard identity."""
+    P.require(bool(entries), "SHARD_INDEX")
+    meta = None
+    seen_ids, seen_indices = set(), set()
+    for entry in entries:
+        current = (entry["batch_id"], entry["mode"], entry["config_sha256"],
+                   entry["concurrency"], entry["script_commit"], entry["plan_sha256"],
+                   entry["shard_total"])
+        if meta is None:
+            meta = current
+        else:
+            P.require(current == meta, "BATCH_CONFLICT")
+        if entry["shard_id"] in seen_ids:
+            raise P.Invalid("SHARD_CONFLICT")
+        if entry["shard_index"] in seen_indices:
+            # Same batch/shard position with a second listing (different content or digest).
+            raise P.Invalid("BATCH_CONFLICT")
+        seen_ids.add(entry["shard_id"])
+        seen_indices.add(entry["shard_index"])
+    return dict(batch_id=meta[0], mode=meta[1], config_sha256=meta[2], concurrency=meta[3],
+                script_commit=meta[4], plan_sha256=meta[5], shard_total=meta[6])
+
+
+class ShardSet:
+    """Verified multi-shard batch: one validated ``BundleReader`` per shard, in order."""
+
+    def __init__(self, batch_id, index_path, index_sha256, shards):
+        self.batch_id = batch_id
+        self.index_path = Path(index_path)
+        self.index_sha256 = index_sha256
+        self.shards = shards
+
+    def __len__(self):
+        return len(self.shards)
+
+    def close(self):
+        for reader in self.shards:
+            reader.close()
+
+
+def verify_shards(index_path, *, base_dir=None, limit=None):
+    """Verify an append-only shard index and every shard it lists, in index order."""
+    index_path = Path(index_path)
+    entries = _read_index(index_path)
+    meta = _index_meta(entries)
+    P.require(len(entries) == meta["shard_total"], "SHARD_MISSING")
+    P.require(sorted(e["shard_index"] for e in entries) ==
+              list(range(1, meta["shard_total"] + 1)), "SHARD_MISSING")
+    base = index_path.parent if base_dir is None else Path(base_dir)
+    shards = []
+    for entry in sorted(entries, key=lambda item: item["shard_index"]):
+        path = Path(entry["file"])
+        if not path.is_absolute():
+            path = base / path
+        P.require(path.is_file(), "SHARD_MISSING")
+        actual = file_sha(path)
+        P.require(actual == entry["sha256"], "ARCHIVE_HASH")
+        reader = verify_bundle(path, actual, limit=limit)
+        m = reader.manifest
+        P.require(m["batch_id"] == entry["batch_id"] and m["shard_id"] == entry["shard_id"] and
+                  m["shard_index"] == entry["shard_index"] and
+                  m["shard_total"] == entry["shard_total"], "SHARD_INDEX")
+        P.require(m["mode"] == entry["mode"] and
+                  m["config_sha256"] == entry["config_sha256"] and
+                  m["concurrency"] == entry["concurrency"] and
+                  m["script_commit"] == entry["script_commit"] and
+                  m["plan_sha256"] == entry["plan_sha256"] and
+                  m["uncompressed_bytes"] == entry["uncompressed_bytes"], "BATCH_CONFLICT")
+        reader.entry = entry
+        shards.append(reader)
+    return ShardSet(meta["batch_id"], index_path, file_sha(index_path), shards)
+
+
+def _append_index(index_path, entry):
+    path = Path(index_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as stream:
+        stream.write(P.packed(entry) + b"\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
+               shard_total=1, shard_limit=SHARD_LIMIT, index_path=None):
+    """Stream one v2 ledger into a write-once shard archive and append its index entry.
+
+    Raw bodies are read chunk by chunk from disk into a temporary ``.zip.part``; member
+    SHA-256 and uncompressed bytes are accumulated as they stream. Exceeding
+    ``shard_limit`` (default 512 MiB, hard ceiling 1 GiB) raises ``SHARD_OVERFLOW`` and
+    removes the partial file. Existing targets, digests or index entries are never
+    replaced. ``script_commit`` is the caller's real Git HEAD for this batch.
+    """
+    folder, target = Path(folder), Path(target)
+    P.require(isinstance(script_commit, str) and re.fullmatch("[0-9a-f]{40}", script_commit),
+              "SCRIPT_COMMIT")
+    P.require(type(shard_limit) is int and 0 < shard_limit <= HARD_SHARD_LIMIT, "SHARD_LIMIT")
+    P.require(type(shard_index) is int and type(shard_total) is int and shard_total >= 1 and
+              1 <= shard_index <= shard_total, "SHARD_INDEX")
+    db = L.connect(folder, readonly=True)
+    try:
+        db.execute("BEGIN")
+        P.require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok",
+                  "LEDGER_INTEGRITY")
+        P.require(not db.execute("PRAGMA foreign_key_check").fetchall(), "LEDGER_FK")
+        P.require(L.is_v2(db), "LEDGER_VERSION")
+        c = dict(L.head(db))
+        cfg = _v2_config(c)
+        P.require(c["status"] in L.CLOSED and c["stopped"] is not None, "RUN_OPEN")
+        tables = get_inventory(db)
+        P.require(L.used(db) == len(tables["attempts"]), "ATTEMPT_JOINS")
+        P.require(len(tables["control"]) == 1, "CONTROL")
+    finally:
+        db.close()
+    width = c["seq_width"]
+    batch_id = c["run"]
+    if shard_id is None:
+        shard_id = batch_id if shard_total == 1 else f"{batch_id}-{shard_index:04d}"
+    P.require(isinstance(shard_id, str) and SHARD_ID_RE.fullmatch(shard_id), "SHARD_ID")
+    plan_bytes = None
+    if cfg.plan_sha256 is not None:
+        plan_path = Path(cfg.plan_path)
+        if not plan_path.is_absolute():
+            candidates = [L.BASE / plan_path, folder.parent / plan_path]
+            plan_path = next((p for p in candidates if p.is_file()), candidates[0])
+        P.require(plan_path.is_file(), "PLAN_MISMATCH")
+        plan_bytes = plan_path.read_bytes()
+        P.require(P.digest(plan_bytes) == cfg.plan_sha256, "PLAN_MISMATCH")
+        try:
+            parsed_plan = P.parse_json(plan_bytes)
+        except P.Invalid:
+            raise P.Invalid("PLAN_MISMATCH") from None
+        P.require(P.packed(parsed_plan) == plan_bytes, "PLAN_MISMATCH")
+    jobs_by_id = {j["id"]: j for j in tables["jobs"]}
+    attempts_rows = tables["attempts"]
+    events_dir, raw_dir = folder / "events", folder / "raw"
+    expected_events, success_rows = set(), []
+    for row in attempts_rows:
+        P.require(row["finished"] is not None, "INCOMPLETE_ATTEMPT")
+        seq = row["seq"]
+        event_path = events_dir / f"{seq:0{width}d}.json"
+        expected_events.add(event_path.name)
+        try:
+            ev = json.loads(event_path.read_bytes())
+        except (OSError, ValueError):
+            raise P.Invalid("LEDGER_EVENT") from None
+        P.require(all(row[key] == value for key, value in ev.items() if key != "result"),
+                  "LEDGER_EVENT")
+        if row["error"] is None:
+            job = jobs_by_id.get(row["job"])
+            P.require(job is not None and row["job"] in jobs_by_id and
+                      json.loads(job["result"]) == ev["result"], "LEDGER_JOB")
+            P.require(row["artifact"] == f"raw/{seq:0{width}d}.body", "BODY_PATH")
+            success_rows.append(row)
+        row["request"] = source_spec(row)
+    P.require({p.name for p in events_dir.iterdir()} == expected_events, "EXTRA_EVENT")
+    P.require({f"raw/{p.name}" for p in raw_dir.iterdir()} ==
+              {row["artifact"] for row in success_rows}, "EXTRA_RAW")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    detached = target.with_name(target.name + ".sha256")
+    index_path = Path(index_path) if index_path is not None else (
+        target.parent / f"{batch_id}.shards.jsonl")
+    staging = target.with_suffix(".zip.part")
+    P.require(not target.exists() and not detached.exists() and not staging.exists(),
+              "ALREADY_SEALED")
+    existing = _read_index(index_path) if index_path.exists() else []
+    if existing:
+        meta = _index_meta(existing)
+        P.require((meta["batch_id"], meta["mode"], meta["config_sha256"],
+                   meta["concurrency"], meta["script_commit"], meta["plan_sha256"],
+                   meta["shard_total"]) ==
+                  (batch_id, c["mode"], c["config_sha256"], c["concurrency"], script_commit,
+                   cfg.plan_sha256, shard_total), "BATCH_CONFLICT")
+        P.require(shard_id not in {e["shard_id"] for e in existing}, "SHARD_CONFLICT")
+        P.require(shard_index not in {e["shard_index"] for e in existing}, "BATCH_CONFLICT")
+        P.require(len(existing) < shard_total, "SHARD_CONFLICT")
+    stamp = time.localtime()[:6]
+    records, uncompressed = [], 0
+    try:
+        with zipfile.ZipFile(staging, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for row in success_rows:
+                name, expected_bytes = row["artifact"], row["bytes"]
+                P.require(type(expected_bytes) is int and 0 <= expected_bytes <=
+                          MAX_MEMBER_BYTES, "SIZE_BOUND")
+                P.require(uncompressed + expected_bytes <= shard_limit, "SHARD_OVERFLOW")
+                info = zipfile.ZipInfo(name, stamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                hasher, count = hashlib.sha256(), 0
+                with (folder / name).open("rb") as src, z.open(info, "w") as dst:
+                    while True:
+                        chunk = src.read(STREAM_CHUNK)
+                        if not chunk:
+                            break
+                        count += len(chunk)
+                        P.require(count <= expected_bytes, "EVIDENCE_HASH")
+                        P.require(uncompressed + count <= shard_limit, "SHARD_OVERFLOW")
+                        hasher.update(chunk)
+                        dst.write(chunk)
+                sha = hasher.hexdigest()
+                P.require(count == expected_bytes and sha == row["sha256"], "EVIDENCE_HASH")
+                uncompressed += count
+                result = json.loads(jobs_by_id[row["job"]]["result"])
+                records.append(_record(name, count, sha,
+                                       result["n"] if row["stage"] == "catalog" else 1,
+                                       "review_counts_only" if row["stage"] == "review"
+                                       else row["stage"]))
+            for table in INDEX:
+                name = f"index/{table}.jsonl"
+                data = _jsonl(tables[table])
+                P.require(uncompressed + len(data) <= shard_limit, "SHARD_OVERFLOW")
+                uncompressed += len(data)
+                info = zipfile.ZipInfo(name, stamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                z.writestr(info, data)
+                records.append(_record(name, len(data), P.digest(data), len(tables[table]),
+                                       "index"))
+            if plan_bytes is not None:
+                P.require(uncompressed + len(plan_bytes) <= shard_limit, "SHARD_OVERFLOW")
+                uncompressed += len(plan_bytes)
+                info = zipfile.ZipInfo("plan.json", stamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                z.writestr(info, plan_bytes)
+                records.append(_record("plan.json", len(plan_bytes), P.digest(plan_bytes), 1,
+                                       "plan"))
+            metadata = dict(
+                format=FORMAT_V2, source="Steam", task=V2_TASK, batch_id=batch_id,
+                shard_id=shard_id, shard_index=shard_index, shard_total=shard_total,
+                mode=c["mode"], protocol=PROTOCOL, config_sha256=c["config_sha256"],
+                concurrency=c["concurrency"], script_commit=script_commit,
+                plan_sha256=cfg.plan_sha256, seed=L.SEED, planned_random=L.SAMPLE,
+                uncompressed_bytes=uncompressed,
+                generated_at=P.iso(max(time.time(), c["stopped"])),
+                ledger_sha256=file_sha(folder / "ledger.sqlite"),
+                period=[P.iso(c["started"]), P.iso(c["stopped"])],
+                parameters="index/attempts.jsonl", files=records)
+            info = zipfile.ZipInfo("manifest.json", stamp)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o600 << 16
+            z.writestr(info, P.packed(metadata))
+        sha = file_sha(staging)
+        reader = verify_bundle(staging, sha, limit=shard_limit)
+        staging.rename(target)
+        reader.path = target
+        L.persist(detached, f"{sha}  {target.name}\n".encode("utf-8"))
+        for path in (target, detached):
+            path.chmod(stat.S_IREAD)
+        _append_index(index_path, dict(
+            file=_index_file_name(target, index_path), sha256=sha,
+            bytes=target.stat().st_size, batch_id=batch_id, shard_id=shard_id,
+            shard_index=shard_index, shard_total=shard_total, mode=c["mode"],
+            config_sha256=c["config_sha256"], concurrency=c["concurrency"],
+            script_commit=script_commit, plan_sha256=cfg.plan_sha256,
+            uncompressed_bytes=uncompressed,
+            sealed_at=P.iso(max(time.time(), c["stopped"]))))
+        return reader
+    except BaseException:
+        try:
+            if staging.exists():
+                staging.unlink()
+        except OSError:
+            pass
+        raise
