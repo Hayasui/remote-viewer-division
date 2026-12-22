@@ -54,3 +54,4 @@ __pycache__/
 !/steam/plan.py
 !/tests/test_incremental_series.py
 !/tests/test_scale_offline.py
+!/tests/test_plan_ingest.py

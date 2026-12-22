@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -37,6 +38,7 @@ INTERRUPT_AT = 100
 CLOSED = ("DONE", "TIME", "COUNT", "BLOCKED", "CHECK", "CLOCK")
 CATALOG_GAP = 4.0
 BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
+PLAN_FILE = "plan.json"
 TARGET_TOKENS = {
     "review:all": ("review", "all"),
     "review:english": ("review", "english"),
@@ -168,10 +170,28 @@ def connect(folder=AREA, *, readonly=False):
     return db
 
 
-def create(folder, now, mono, config=None, *, window_s=None):
-    """Create a new ledger. Without ``config`` this is the unchanged S1-local layout."""
+def create(folder, now, mono, config=None, *, window_s=None, plan_items=None,
+           plan_bytes=None):
+    """Create a new ledger. Without ``config`` this is the unchanged S1-local layout.
+
+    With ``config`` the ledger is the production v2 layout. For an authorized plan the
+    caller passes the validated ``plan_items`` (written to ``sample`` and the initial
+    ``jobs``) together with the exact canonical ``plan_bytes`` (kept write-once as
+    ``plan.json`` inside the batch folder). If creation fails at any point the folder
+    this call created is removed again, so the same batch id can be started later.
+    """
     folder = Path(folder)
     folder.mkdir(exist_ok=False)
+    try:
+        _populate(folder, now, mono, config, window_s, plan_items, plan_bytes)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def _populate(folder, now, mono, config, window_s, plan_items, plan_bytes):
+    require(config is not None or (plan_items is None and plan_bytes is None),
+            "PLAN_MISMATCH")
     (folder / "raw").mkdir()
     (folder / "events").mkdir()
     (folder / "lock").write_bytes(b"0")
@@ -192,6 +212,13 @@ def create(folder, now, mono, config=None, *, window_s=None):
             effective = float(config.window_seconds if window_s is None else window_s)
             require(0 < effective <= config.window_seconds and
                     effective > config.reserve_seconds, "CONFIG_WINDOW_SECONDS")
+            if plan_bytes is not None:
+                require(isinstance(plan_bytes, bytes) and isinstance(plan_items, (list, tuple)),
+                        "PLAN_MISMATCH")
+                with (folder / PLAN_FILE).open("xb") as stream:
+                    stream.write(plan_bytes)
+                    stream.flush()
+                    os.fsync(stream.fileno())
             with db:
                 db.executescript(SCHEMA_V2_SQL)
                 db.execute("""INSERT INTO control(singleton,run,protocol,started,mono,deadline,
@@ -210,6 +237,9 @@ def create(folder, now, mono, config=None, *, window_s=None):
                                   VALUES(?,0,0)""", (name,))
                 if config.fetch_catalog:
                     enqueue(db, "catalog", 0, "catalog", "page")
+                if plan_items is not None:
+                    require(plan_bytes is not None, "PLAN_MISMATCH")
+                    ingest_plan(db, plan_items)
     finally:
         db.close()
 
@@ -356,6 +386,40 @@ def add_sample(db, cohort, ids, *, force_full=False, target_stages=None):
                 enqueue(db, cohort, appid, stage, arg)
         else:
             enqueue(db, cohort, appid, "review", "all")
+
+
+def ingest_plan(db, items):
+    """Queue validated plan items on a fresh v2 ledger, keeping their plan ordinals.
+
+    Mirrors :func:`add_sample` exactly: ``update`` rows carry ``force_full=1`` and start
+    with one ``review/all`` job, ordinary cohorts carry ``force_full=0`` and start with
+    ``review/all``, and ``retry_gap`` rows store the canonical JSON token list and
+    enqueue only the ``(stage, arg)`` pairs of their target tokens.
+    """
+    require(is_v2(db), "LEDGER_VERSION")
+    items = list(items)
+    require(bool(items), "PLAN_ITEMS")
+    sample_rows, job_rows = [], []
+    for item in items:
+        cohort, ordinal, appid = item["cohort"], item["ordinal"], item["appid"]
+        require(type(cohort) is str and bool(cohort) and type(appid) is int and appid > 0
+                and type(ordinal) is int and ordinal >= 1, "BAD_STRUCTURE")
+        if cohort == "retry_gap":
+            require(item["force_full"] == 0, "TARGET_STAGES")
+            tokens = list(item["target_stages"])
+            stored = packed(tokens).decode("utf-8")
+            flag = 0
+            for token in tokens:
+                stage, arg = TARGET_TOKENS[token]
+                job_rows.append((cohort, appid, stage, arg))
+        else:
+            stored = None
+            flag = 1 if (cohort == "update" or item["force_full"]) else 0
+            job_rows.append((cohort, appid, "review", "all"))
+        sample_rows.append((cohort, ordinal, appid, flag, stored))
+    db.executemany("""INSERT INTO sample(cohort,ordinal,appid,force_full,target_stages)
+                      VALUES(?,?,?,?,?)""", sample_rows)
+    enqueue_many(db, job_rows)
 
 
 def _artifact_ok(seq, artifact, width):

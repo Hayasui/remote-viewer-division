@@ -21,7 +21,9 @@ if __name__ == "__main__" and __package__ is None:
 from steam import RUN
 from steam import batch as B
 from steam import ledger as L
-from steam.protocol import API, CATALOG, Invalid, decode, endpoint, packed, require
+from steam import plan as PLAN
+from steam.protocol import (API, CATALOG, Invalid, decode, digest, endpoint, packed,
+                            parse_json, require)
 
 MARKER = L.AREA.with_suffix(".once")
 MAX_BODY = 16 * 1024 * 1024
@@ -221,8 +223,169 @@ def _marker_payload(batch_id, config_sha256, start, mono):
                        start=start, mono=mono))
 
 
-def begin_batch(cfg, *, now=None, mono=None):
-    """Create the write-once marker and the batch ledger. Never overwrites a batch."""
+PLAN_MODES = ("shard", "incremental", "retry_gap", "bench")
+PLAN_ITEM_FIELDS = ("ordinal", "appid", "cohort", "force_full", "target_stages")
+
+
+def resolve_plan_path(cfg, folder):
+    """Locate the authorized plan exactly as ``package.seal_shard`` will look for it."""
+    listed = Path(cfg.plan_path)
+    if listed.is_absolute():
+        return listed
+    candidates = [L.BASE / listed, Path(folder).parent / listed]
+    return next((path for path in candidates if path.is_file()), candidates[0])
+
+
+def _plan_cohorts(document, mode):
+    """Allowed item cohorts for one plan kind; rejects mismatched kind metadata."""
+    if mode == "shard":
+        if "cohort" in document:
+            require(document["cohort"] == "shard", "PLAN_COHORT")
+        return ("shard",)
+    if mode == "incremental":
+        require("cohort" not in document, "PLAN_COHORT")
+        return ("update", "rescan", "new")
+    if mode == "retry_gap":
+        if "cohort" in document:
+            require(document["cohort"] == "retry_gap", "PLAN_COHORT")
+        return ("retry_gap",)
+    tier = document.get("tier")
+    require(type(tier) is int and tier in PLAN.TIERS, "PLAN_COHORT")
+    cohort = f"bench_c{tier}"
+    require(document.get("cohort") == cohort, "PLAN_COHORT")
+    return (cohort,)
+
+
+def _validate_plan_summary(document, mode, items, counts):
+    """Cross-check optional plan.py summary fields against the parsed items."""
+    if mode == "shard":
+        if "count" in document:
+            require(type(document["count"]) is int and document["count"] == len(items),
+                    "PLAN_DOCUMENT")
+        if "first_appid" in document:
+            require(type(document["first_appid"]) is int and
+                    document["first_appid"] == items[0]["appid"], "PLAN_DOCUMENT")
+        if "last_appid" in document:
+            require(type(document["last_appid"]) is int and
+                    document["last_appid"] == items[-1]["appid"], "PLAN_DOCUMENT")
+    elif mode == "incremental":
+        if "counts" in document:
+            declared = document["counts"]
+            require(isinstance(declared, dict) and set(declared) <= {"update", "rescan", "new"}
+                    and all(type(declared.get(name)) is int and declared[name] == counts[name]
+                            for name in ("update", "rescan", "new")), "PLAN_DOCUMENT")
+    elif mode == "retry_gap":
+        if "counts" in document:
+            declared = document["counts"]
+            require(isinstance(declared, dict) and set(declared) == {"retry_gap"} and
+                    type(declared["retry_gap"]) is int and
+                    declared["retry_gap"] == len(items), "PLAN_DOCUMENT")
+        if "overlaps" in document:
+            overlaps = document["overlaps"]
+            require(isinstance(overlaps, list) and len(overlaps) == len(items) and all(
+                isinstance(row, dict) and row.get("appid") == item["appid"] and
+                isinstance(row.get("also_in"), list) and
+                all(type(name) is str and name in PLAN.BASE_COHORTS
+                    for name in row["also_in"])
+                for row, item in zip(overlaps, items)), "PLAN_DOCUMENT")
+    else:
+        if "size" in document:
+            require(type(document["size"]) is int and document["size"] == len(items),
+                    "PLAN_DOCUMENT")
+
+
+def validate_plan(document, cfg):
+    """Structural check of one ``rv-steam-plan-1`` document against its batch config.
+
+    Every item must carry the five ledger-mirroring fields. Ordinals restart at 1 per
+    cohort and rise by one in plan order; AppIDs are unique inside a cohort. Cohort
+    names follow the planner: ``shard``; ``update``/``rescan``/``new``;
+    ``retry_gap`` with its target token list; ``bench_c<1|2|4>`` matching ``tier``.
+    Returns the validated item list.
+    """
+    require(isinstance(document, dict) and document.get("schema") == PLAN.PLAN_SCHEMA,
+            "PLAN_SCHEMA")
+    require(document.get("kind") == cfg.mode, "PLAN_KIND")
+    require(document.get("batch_id") == cfg.batch_id, "PLAN_BATCH_ID")
+    require(document.get("mode") == cfg.mode, "PLAN_MODE")
+    items = document.get("items")
+    require(isinstance(items, list) and bool(items), "PLAN_ITEMS")
+    cohorts = _plan_cohorts(document, cfg.mode)
+    ordinals = {cohort: 0 for cohort in cohorts}
+    appids = {cohort: set() for cohort in cohorts}
+    for item in items:
+        require(isinstance(item, dict) and
+                all(field in item for field in PLAN_ITEM_FIELDS), "PLAN_ITEM")
+        extra = set(item) - set(PLAN_ITEM_FIELDS)
+        if cfg.mode == "retry_gap":
+            require(extra <= {"overlaps"}, "PLAN_ITEM")
+            if "overlaps" in item:
+                require(isinstance(item["overlaps"], list) and all(
+                    type(name) is str and name in PLAN.BASE_COHORTS
+                    for name in item["overlaps"]), "PLAN_ITEM")
+        else:
+            require(not extra, "PLAN_ITEM")
+        ordinal, appid, cohort = item["ordinal"], item["appid"], item["cohort"]
+        force_full, targets = item["force_full"], item["target_stages"]
+        require(type(ordinal) is int and ordinal >= 1, "PLAN_ORDINAL")
+        require(type(appid) is int and appid > 0, "PLAN_APPID")
+        require(type(cohort) is str and cohort in cohorts, "PLAN_COHORT")
+        require(type(force_full) is int and force_full in (0, 1), "PLAN_FORCE_FULL")
+        if cohort == "retry_gap":
+            require(force_full == 0, "PLAN_FORCE_FULL")
+            require(isinstance(targets, list) and bool(targets) and all(
+                type(token) is str and token in L.TARGET_TOKENS for token in targets) and
+                len(set(targets)) == len(targets), "PLAN_TARGET_STAGES")
+        else:
+            require(targets is None, "PLAN_TARGET_STAGES")
+            require(force_full == (1 if cohort == "update" else 0), "PLAN_FORCE_FULL")
+        require(ordinal == ordinals[cohort] + 1, "PLAN_ORDINAL")
+        require(appid not in appids[cohort], "PLAN_APPID")
+        ordinals[cohort] = ordinal
+        appids[cohort].add(appid)
+    _validate_plan_summary(document, cfg.mode, items, ordinals)
+    return items
+
+
+def load_plan(cfg, folder, *, required):
+    """Read and validate the authorized plan for a non-sample batch.
+
+    Returns ``(items, bytes)`` or ``(None, None)`` for the unchanged ``mode=sample``
+    path and for a direct plan-less ``begin_batch`` call that does not require a plan.
+    The digest is checked before parsing, then canonical JSON and structure.
+    """
+    if cfg.mode == "sample":
+        require(cfg.plan_sha256 is None, "PLAN_MISMATCH")
+        return None, None
+    if cfg.plan_sha256 is None:
+        require(not required, "PLAN_REQUIRED")
+        return None, None
+    path = resolve_plan_path(cfg, folder)
+    require(path.is_file(), "PLAN_MISSING")
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise Invalid("PLAN_MISSING") from None
+    require(digest(data) == cfg.plan_sha256, "PLAN_MISMATCH")
+    try:
+        document = parse_json(data)
+    except Invalid:
+        raise Invalid("PLAN_JSON") from None
+    require(packed(document) == data, "PLAN_MISMATCH")
+    return validate_plan(document, cfg), data
+
+
+def begin_batch(cfg, *, now=None, mono=None, require_plan=False):
+    """Create the write-once marker and the batch ledger. Never overwrites a batch.
+
+    For ``shard``/``incremental``/``retry_gap``/``bench`` with an authorized plan, the
+    plan is located like ``package.seal_shard`` does, digest-checked and validated
+    before anything is written; its items become the ``sample`` rows and initial
+    ``jobs`` and its exact bytes are kept write-once as ``plan.json`` in the batch
+    folder. ``require_plan`` is set by the ``collect.py --config ... start`` path so a
+    plan-less non-sample authorization stops with ``PLAN_REQUIRED``; direct callers that
+    omit it keep the legacy plan-less v2 ledger used by the B1 scheduler tests.
+    """
     require(isinstance(cfg, B.BatchConfig), "CONFIG_TYPE")
     folder, marker = batch_paths(cfg)
     now = time.time() if now is None else now
@@ -232,10 +395,13 @@ def begin_batch(cfg, *, now=None, mono=None):
     # Never let the hard deadline outlive the authorization window.
     effective = min(float(cfg.window_seconds), cfg.valid_until_epoch - now)
     require(effective > cfg.reserve_seconds, "GRANT_WINDOW")
+    items, plan_bytes = load_plan(cfg, folder, required=require_plan)
     L.persist(marker, _marker_payload(cfg.batch_id, cfg.config_sha256, now, mono))
     try:
-        L.create(folder, now, mono, config=cfg, window_s=effective)
-    except Exception:
+        # L.create removes its own half-created folder when anything inside fails.
+        L.create(folder, now, mono, config=cfg, window_s=effective,
+                 plan_items=items, plan_bytes=plan_bytes)
+    except BaseException:
         try:
             marker.unlink()
         except OSError:
@@ -448,7 +614,7 @@ def run_config(action, config_path, *, tls=None, transport=None, verbose=True):
         cfg.check_window(time.time())
     require(sys.flags.isolated and sys.flags.dont_write_bytecode, "ISOLATION")
     if action == "start":
-        begin_batch(cfg)
+        begin_batch(cfg, require_plan=True)
     else:
         require(folder.exists(), "NOT_STARTED")
         require(marker.exists(), "MARKER")
