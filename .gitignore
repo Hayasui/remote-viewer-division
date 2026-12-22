@@ -47,3 +47,5 @@ _scratch/
 *.bak
 __pycache__/
 *.pyc
+!/steam/batch.py
+!/tests/test_production_collect.py
