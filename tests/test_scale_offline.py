@@ -202,8 +202,8 @@ def respond_alt01(job):
     raise AssertionError(stage)
 
 
-def make_package(folder, target, batch_id, start, cohorts, respond):
-    cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id=batch_id))
+def make_package(folder, target, batch_id, start, cohorts, respond, *, fetch_catalog=False):
+    cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id=batch_id, fetch_catalog=fetch_catalog))
     folder = Path(folder)
     folder.parent.mkdir(parents=True, exist_ok=True)
     L.create(folder, start, 0.0, config=cfg)
@@ -236,16 +236,23 @@ class S1MixedSeries(unittest.TestCase):
                          "6c3cc965154d74237fc7c3414df05dc10249241ff4e73fce22b4862eae8eca0d")
 
         def respond(job):
+            if job["stage"] == "catalog":
+                page = {"apps": [{"appid": 413150, "name": "Synthetic directory rename"}]}
+                return dict(wire=P.packed({"response": {} if job["arg"] == "tail" else page}))
             if job["stage"] == "review":
                 return dict(wire=review_wire(10))
             if job["stage"] == "detail":
-                return dict(wire=detail_wire(job["appid"], name="Synthetic rename"))
+                doc = json.loads(detail_wire(job["appid"], name="Synthetic rename"))
+                data = doc[str(job["appid"])]["data"]
+                del data["developers"]
+                data["categories"] = []
+                return dict(wire=P.packed(doc))
             self.assertEqual(job["stage"], "html")
             return dict(wire=html_wire(job["appid"]))
 
         start = epoch("2026-12-23T00:00:00Z")
         update = make_package(root / "update", root / "update.zip", "b6-update", start,
-                              [("update", [413150], {})], respond)
+                              [("update", [413150], {})], respond, fetch_catalog=True)
         self.addCleanup(update.close)
         gap = make_package(root / "gap", root / "gap.zip", "b6-gap", start + 3600,
                            [("retry_gap", [825300], {"target_stages": ["html"]})], respond)
@@ -273,7 +280,31 @@ class S1MixedSeries(unittest.TestCase):
                 "SELECT batch_id FROM tags WHERE appid=825300 AND active=1"
             ).fetchone()[0], "b6-gap")
             present = {r[0] for r in db.execute("SELECT appid FROM registry WHERE catalog_present=1")}
-            self.assertEqual(present, {s["appid"] for s in first.samples} & first.catalog.keys())
+            self.assertEqual(present, {413150})
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM registry WHERE catalog_present=0 AND catalog_absent_since IS NOT NULL"
+            ).fetchone()[0], len({s["appid"] for s in first.samples} & first.catalog.keys()) - 1)
+            self.assertEqual(tuple(db.execute(
+                "SELECT directory_name,last_modified FROM registry WHERE appid=413150"
+            ).fetchone()), ("Synthetic directory rename", first.catalog[413150]["last_modified"]))
+            for table, column, key in (("companies", "role", "developers"),
+                                       ("classifications", "kind", "categories")):
+                self.assertEqual({r[0] for r in db.execute(
+                    f"SELECT batch_id FROM {table} WHERE appid=413150 AND {column}=?", (key,)
+                )}, {first.batch_id})
+            copy = sqlite3.connect(":memory:")
+            self.addCleanup(copy.close)
+            db.backup(copy)
+            copy.row_factory = sqlite3.Row
+            sources = {b.batch_id: b for b in series}
+            for sql, reason in (
+                    ("UPDATE registry SET last_modified=-1 WHERE appid=413150", "DIRECTORY_PROOF"),
+                    ("UPDATE companies SET seq=-1 WHERE appid=413150", "COMPANY_PROOF"),
+                    ("UPDATE classifications SET seq=-1 WHERE appid=413150", "CLASSIFICATION_PROOF")):
+                self.assertGreater(copy.execute(sql).rowcount, 0)
+                with self.assertRaisesRegex(P.Invalid, "^" + reason + "$"):
+                    E.check_lineage_series(copy, sources)
+                copy.rollback()
         finally:
             db.close()
         rebuilt = E.rebuild_series(target, series, manifest)

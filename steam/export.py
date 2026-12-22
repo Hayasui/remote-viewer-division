@@ -650,6 +650,45 @@ def _link_attempt(indexes, batch_id, seq, code):
     return indexes[batch_id][seq]
 
 
+def _check_directory_sources(db, bundles):
+    """Replay registry's non-null updates only for IDs observed in each batch."""
+    fields = ("name", "seq", "position", "last_modified", "price_change_number")
+    expected = {}
+    for bundle in bundles:
+        for sample in bundle.samples:
+            appid = sample["appid"]
+            item = bundle.catalog.get(appid)
+            if item is not None:
+                values = expected.setdefault(appid, {})
+                values.update((k, item[k]) for k in fields if item.get(k) is not None)
+    for row in db.execute("""SELECT appid,directory_name,catalog_seq,catalog_row,
+                              last_modified,price_change_number FROM registry"""):
+        values = expected.get(row[0], {})
+        P.require(tuple(row)[1:] == tuple(values.get(k) for k in fields), "DIRECTORY_PROOF")
+
+
+def _detail_lists(history, first, bundle_map, indexes, appid, latest):
+    """Find the last usable list for each field since first admission, with its source."""
+    result = {}
+    for batch, seq in reversed(history):
+        data = latest if (batch, seq) == history[-1] else P.details(
+            bundle_map[batch].body(indexes[batch][seq]), appid)
+        for key in ("developers", "publishers", "genres", "categories"):
+            values = data.get(key)
+            if key in result or not values:
+                continue
+            if key in ("developers", "publishers"):
+                if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                    continue
+                result[key] = [(i, v, batch, seq) for i, v in enumerate(values, 1)]
+            else:
+                result[key] = [(i, str(v["id"]), v["description"], batch, seq)
+                               for i, v in enumerate(values, 1)]
+        if len(result) == 4 or (batch, seq) == first:
+            break
+    return result
+
+
 def check_lineage_series(db, bundle_map):
     """Trace every stored reference to its physical input in the owning shard archive.
 
@@ -660,32 +699,18 @@ def check_lineage_series(db, bundle_map):
     P.require(isinstance(bundle_map, dict) and bool(bundle_map), "SERIES_EMPTY")
     P.require(set(bundle_map) == {_bundle_batch_id(b) for b in bundle_map.values()},
               "SERIES_BATCHES")
-    indexes = {}
+    indexes, detail_history, first_details = {}, {}, {}
     for batch, bundle in bundle_map.items():
         table = {}
         for attempt in bundle.attempts:
             P.require(attempt["seq"] not in table, "ATTEMPT_SEQUENCE")
             table[attempt["seq"]] = attempt
+            if attempt["stage"] == "detail" and not attempt["error"]:
+                detail_history.setdefault(attempt["appid"], []).append((batch, attempt["seq"]))
         indexes[batch] = table
     _check_batches(db, bundle_map)
 
-    for row in db.execute("SELECT * FROM registry ORDER BY appid"):
-        if row["catalog_seq"] is None:
-            P.require(row["directory_name"] is None and row["catalog_row"] is None and
-                      row["last_modified"] is None and row["price_change_number"] is None,
-                      "DIRECTORY_PROOF")
-            continue
-        matched = False
-        for bundle in bundle_map.values():
-            item = bundle.catalog.get(row["appid"])
-            if item is not None and row["directory_name"] == item.get("name") and \
-                    row["catalog_seq"] == item.get("seq") and \
-                    row["catalog_row"] == item.get("position") and \
-                    row["last_modified"] == item.get("last_modified") and \
-                    row["price_change_number"] == item.get("price_change_number"):
-                matched = True
-                break
-        P.require(matched, "DIRECTORY_PROOF")
+    _check_directory_sources(db, bundle_map.values())
 
     stored_requests = db.execute("SELECT * FROM requests ORDER BY batch_id,seq").fetchall()
     expected_requests = sum(len(bundle.attempts) for bundle in bundle_map.values())
@@ -723,6 +748,7 @@ def check_lineage_series(db, bundle_map):
                 P.require(attempt["cohort"] == row["first_cohort"], "FIRST_REF")
             data = bundle_map[source_batch].body(attempt)
             if key == "detail":
+                first_details[appid] = (source_batch, source["seq"])
                 detail = P.details(data, appid)
                 P.require(attempt["stage"] == "detail" and detail["type"] == "game" and
                           source.get("gate") == "eligible" and
@@ -754,16 +780,18 @@ def check_lineage_series(db, bundle_map):
                   r["release_iso"] == (parsed.isoformat() if parsed else None), "DETAIL_PROOF")
         if r["admitted"] is None:
             continue
+        history = detail_history[appid]
+        P.require(history[-1] == (r["batch_id"], r["seq"]), "DETAIL_REF")
+        expected = _detail_lists(history, first_details[appid], bundle_map, indexes, appid, d)
         for key in ("developers", "publishers"):
-            names = [tuple(x) for x in db.execute("""SELECT ordinal,name FROM companies
+            names = [tuple(x) for x in db.execute("""SELECT ordinal,name,batch_id,seq FROM companies
                       WHERE appid=? AND role=? ORDER BY ordinal""", (appid, key))]
-            P.require(names == list(enumerate(d.get(key) or [], 1)), "COMPANY_PROOF")
+            P.require(names == expected.get(key, []), "COMPANY_PROOF")
         for key in ("genres", "categories"):
-            labels = [tuple(x) for x in db.execute("""SELECT ordinal,official_id,label FROM classifications
+            labels = [tuple(x) for x in db.execute("""SELECT ordinal,official_id,label,batch_id,seq
+                       FROM classifications
                        WHERE appid=? AND kind=? ORDER BY ordinal""", (appid, key))]
-            P.require(labels == [(i, str(x["id"]), x["description"])
-                                 for i, x in enumerate(d.get(key, []), 1)],
-                      "CLASSIFICATION_PROOF")
+            P.require(labels == expected.get(key, []), "CLASSIFICATION_PROOF")
 
     for t in db.execute("SELECT * FROM texts ORDER BY appid,field"):
         attempt = _link_attempt(indexes, t["batch_id"], t["seq"], "TEXT_REF")
