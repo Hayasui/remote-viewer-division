@@ -1,0 +1,439 @@
+"""Deterministic, lossless table exports for an isolated local Steam sample."""
+from __future__ import annotations
+
+import csv
+import sqlite3
+import tempfile
+import time
+from datetime import date
+from pathlib import Path
+
+from . import PROTOCOL, RUN, SCHEMA
+from . import ledger as L
+from . import model as M
+from . import package as B
+from . import protocol as P
+
+OUTPUT = L.BASE / "交付" / "Steam_本机小样_20261222"
+DB = "steam.sqlite"
+DICTIONARY = "字段字典.md"
+MANIFEST = "manifest.json"
+DETACHED = "SHA256.txt"
+TABLES = {
+    "games": ("全部已准入 AppID，含软件疑点与留存记录", "appid"),
+    "default_games": ("日常只读入口，隔离官方类型全为非游戏软件的疑点", "appid"),
+    "admissions": ("首次准入证据，插入后禁止修改或删除", "appid"),
+    "registry": ("随机样本和独立锚点并集的最新状态，全目录在原包", "appid"),
+    "aliases": ("保留目录与详情名称，改名不删旧名", "appid,origin,name"),
+    "details": ("最新有效详情及验型证据，含未准入的已验型项", "appid"),
+    "texts": ("三个英文字段独立留存，保留原值和可检索文本", "appid,field"),
+    "companies": ("官方开发商及发行商分角色保序", "appid,role,ordinal"),
+    "classifications": ("官方 genres 和 categories 分开保序", "appid,kind,ordinal"),
+    "tags": ("用户标签历史和当前状态，按有效名次读", "appid,active DESC,tag_rank,tag"),
+    "reviews": ("每个 AppID 每种语言最后一次有效评论统计", "appid,language"),
+    "review_state": ("把最新尝试和最后好值并列，失败与真零不同", "appid,language"),
+    "stage_status": ("单品请求的末次尝试与最近成功指针", "appid,stage,arg"),
+    "observations": ("输入摘要与逐次决策，防重复，不存月度评论曲线", "batch_id,cohort,appid"),
+    "requests": ("每个已占用请求序号的脱敏取证索引，包括失败和重试", "batch_id,seq"),
+    "batches": ("本机样本的数据版本、协议与不可变原包", "batch_id"),
+    "gaps": ("未解决的失败、未启动以及入库后缺失的英文字段", "appid,stage,arg"),
+}
+GAPS_SQL = """
+CREATE VIEW gaps AS
+  SELECT appid,stage,arg,status,failure,checked_at,batch_id,seq,last_good_at
+    FROM stage_status WHERE status!='OK'
+  UNION ALL
+  SELECT a.appid,'text',fields.field,'MISSING','NO_CURRENT_TEXT',d.checked_at,d.batch_id,
+         d.seq,t.verified_at
+    FROM admissions a JOIN details d USING(appid)
+    CROSS JOIN (SELECT 'short_description' AS field UNION ALL SELECT 'about_the_game'
+                UNION ALL SELECT 'detailed_description') fields
+    LEFT JOIN texts t ON t.appid=a.appid AND t.field=fields.field
+   WHERE t.appid IS NULL OR t.missing_latest=1;
+"""
+LABELS = {
+    "appid": "Steam 整数 AppID。仅 requests 的 catalog 行为输入游标，零代表首页",
+    "name": "官方名称，按所在表为游戏名、别名或公司名",
+    "directory_name": "官方目录原名，空白与未见分开",
+    "catalog_seq": "目录证据序号", "catalog_row": "页内序位，从 1 起",
+    "last_modified": "官方目录修改时间，Unix 秒。不能据此跳过复扫",
+    "price_change_number": "官方目录价格变更编号，零不代表免费",
+    "first_seen_at": "首次有效观测时间", "last_seen_at": "最近一次实际见到的时间",
+    "checked_at": "本行对应的核验时间", "last_check": "本 AppID 本次检查末项时间",
+    "last_detail": "详情最近成功时间", "html_status": "英文页本次状态，空为无记录",
+    "tags_verified_at": "最近一次标签成功时间，未成功留空",
+    "batch_id": "关联 batches.batch_id，原文版本键", "cohort": "random 为随机样本，anchor_start 和 anchor_end 为独立锚点，catalog 为目录",
+    "store_url": "按 AppID 构造的英文商店页链接", "route": "本次评论判断，all、english、schinese、rescan 或 unknown",
+    "type_gate": "详情验型结果，eligible 为合格，未查与未知分开",
+    "decision": "本次处置，admitted 首入，retained 留存，below_threshold 暂未过线，其他见下方",
+    "next_queue": "update 存量，new 新项，rescan 复扫，excluded 有证据排除。失败另见 gaps",
+    "first_route": "首次过线渠道，全语言优先，其次英语、简中",
+    "first_all": "首次全语言总评数（条）", "first_english": "首次英语总评数（条）",
+    "first_schinese": "首次简中总评数（条）", "first_batch": "首次准入或首次见标签的批次",
+    "first_cohort": "首次准入的样本组", "first_at": "首次具备评论和验型准入证据的时间",
+    "first_evidence": "JSON，三语好值及各自时间、序号与详情准入证据。补齐时间可晚于准入时间",
+    "first_seq": "标签首见请求序号", "origin": "名称来源 directory 或 appdetails",
+    "app_type": "appdetails.type 原值", "coming_soon": "官方未发行标记，1 是，0 否，空未知",
+    "release_raw": "英语发售日原串", "release_iso": "可确定的日历日期 YYYY-MM-DD，无法解析为空",
+    "required_age": "官方年龄要求原值转文本", "age_evidence": "地区分级、内容描述符及命中字段路径 JSON",
+    "adult_signal": "年龄要求至少 18 岁，或地区 rating 明示 18 / 18+ 记 1。空非全年龄结论",
+    "early_access": "官方 genres 含 Early Access 记 1，无此类型记 0，缺类型留空",
+    "name_anomaly": "空白或标题末尾命中 Demo、DLC、Soundtrack、Playtest 记 1，只提示",
+    "software_suspect": "官方 genres 非空且全部命中下列软件清单为 1，仅隔离默认视图",
+    "seq": "本批请求序号，关联 requests.seq，未尝试为空", "arg": "评论语言、详情语言、目录页类型或缺失字段",
+    "stage": "catalog 目录、review 评论、detail 详情、html 商店页或 text 正文缺口",
+    "attempt": "同一任务的尝试次数，1 初次，2 唯一重试",
+    "status": "按表使用 OK、NO_REVIEWS、RETRY、NOT_STARTED、MISSING",
+    "failure": "错误码，成功为空，失败不推断为零或下架",
+    "last_good_at": "此阶段最后一次有效时间，空表示未获好值",
+    "last_good_batch": "最近好值的批次", "last_good_seq": "最近好值的请求序号",
+    "language": "all 全语言、english 英语、schinese 简体中文",
+    "total": "query_summary.total_reviews，单位条", "positive": "正评条数",
+    "negative": "负评条数", "positive_rate": "正评除以总评，范围 0–1，零评论留空",
+    "measured_at": "最近一次有效评论统计时间", "count_state": "OK 或 NO_REVIEWS，未取得数据留空",
+    "attempt_state": "最新请求状态，与历史好值分别查看",
+    "field": "原文键 short_description、about_the_game 或 detailed_description",
+    "raw_html": "appdetails 对应字段原串，不执行其中标记", "plain_text": "去标签、解实体、保留段落的文本",
+    "source_pointer": "原始 JSON 字段路径，以斜线分隔，配合批次和 seq 定位",
+    "verified_at": "该字段最后成功时间", "missing_latest": "最近详情失败或本字段缺失为 1，保留旧值",
+    "role": "developers 开发商或 publishers 发行商", "ordinal": "同类数组内原顺序，从 1 起",
+    "kind": "genres 或 categories", "official_id": "官方分类 ID 转文本", "label": "官方分类描述",
+    "tag": "英文页用户标签", "tag_rank": "可见顺序，从 1 到 20，失效时为最后所见名次",
+    "active": "最近一次成功解析仍见为 1，已消失为 0。失败不会清空旧值",
+    "observed_at": "同一批次、样本组和 AppID 各请求的末次时间",
+    "input_sha256": "按规范化 JSON 计算的本次观测 SHA-256",
+    "http": "HTTP 状态，无应答留空", "finished_at": "读取完成或失败时间",
+    "wire_bytes": "读取的响应体字节数，未读取为空", "wire_sha256": "原始响应体 SHA-256，未读取为空",
+    "member": "归档内取证文件名，失败为空", "member_sha256": "归档成员 SHA-256，失败为空",
+    "source": "来源 Steam", "schema_version": "本机小样结构版本，不代表正式发布接口",
+    "protocol": "B0 采集参数版本", "source_commit": "本次真实采集器 Git 提交号",
+    "archive_sha256": "整份原包 SHA-256", "started_at": "单次采集预算开始时间",
+    "stopped_at": "本次采集结束时间", "outcome": "采集停止原因，DONE 表示任务处理完，仍须查看失败",
+}
+
+
+def dictionary(db):
+    sections = [
+        "# Steam 本机小样字段字典",
+        "",
+        f"结构版本 `{SCHEMA}`，采集协议 `{PROTOCOL}`。仅限本机复核，未作正式跨项目发布。",
+        "",
+        "## 怎么查",
+        "",
+        "- 从 default_games 按 appid 查游戏。games 包括软件疑点，registry 包括未过线条目。",
+        "- 英文原文从 texts 读。batch_id 与 seq 联到 requests，member 指向归档中的响应，"
+        "source_pointer 定位到 JSON 字段。plain_text 的字符位置从 0 起，右端不含，按 Unicode 码点计。",
+        "- 要求 English 的接口仍可能返回其他语言。未翻译、未按语种自动删文，非空覆盖率不代表语种纯度。",
+        "- 评论为 B0 口径。评论归档只存三个 query_summary 计数，wire_sha256 对应接收的原响应，"
+        "member_sha256 对应保留的计数投影。正文和作者未入包。商店摘要不参与准入。",
+        "- 分类与标签分别见 classifications 和 tags。查有效标签须加 active=1，按 tag_rank 升序，"
+        "同时检查 stage_status 最新状态。年龄信号不是成人内容的完整判定。",
+        "- 本地软件疑点清单为 " + "、".join(sorted(M.SOFTWARE)) + "。仅基于英文 genres，人工复核前保留原记录。",
+        "- 未达条件可复扫。non_game 和 pre_2010 有排除证据，unreleased 与 date_unknown 延后，"
+        "review_unknown 和 detail_unknown 未能确定，not_started 尚未尝试。重定向未推断具体原因。",
+        "- CSV 使用 UTF-8 BOM、逗号、双引号、CRLF。首行为字段名，含换行字段须用 CSV 解析器。"
+        "空值用字面量 `\\N`，文本若以反斜线开头则额外前置一条反斜线，空字符串仍为空串。"
+        "保留外部原文，表格软件导入时将文本列指定为文本并关闭公式求值。",
+        "- 所有带时刻的字段均为 UTC ISO 8601，除单列的目录 Unix 秒。"
+        "关系以 appid、批次和序号为准，不能按同名合并。",
+        "- game_fts 是 FTS5 派生索引，rowid 等于 appid，覆盖名称、别名、三段正文、两类官方分类与有效标签。"
+        "默认检索联接 default_games。不导出 FTS 内部影子表。",
+        "",
+    ]
+    for table, (desc, order) in TABLES.items():
+        sections.extend([f"## {table}", "", desc + "。", "", f"导出排序为 `{order}`。", "",
+                         "|字段|SQLite 类型|主键序位|说明|", "|---|---|---:|---|"])
+        for info in db.execute(f"PRAGMA table_info({table})"):
+            _, name, kind, _, _, pk = info
+            sections.append(f"|{name}|{kind or '视图表达式'}|{pk or ''}|{LABELS[name]}|")
+        sections.append("")
+    return "\n".join(sections).encode("utf-8")
+
+
+def cell(value):
+    if value is None:
+        return r"\N"
+    if isinstance(value, str) and value.startswith("\\"):
+        return "\\" + value
+    return str(value)
+
+
+def table_rows(db, table):
+    order = TABLES[table][1]
+    cur = db.execute(f"SELECT * FROM {table} ORDER BY {order}")
+    yield [column[0] for column in cur.description]
+    for row in cur:
+        yield [cell(v) for v in row]
+
+
+def write_table(db, table, path):
+    count = 0
+    with path.open("x", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+        for row in table_rows(db, table):
+            writer.writerow(row)
+            count += 1
+    return count - 1
+
+
+def csv_matches(db, table, path):
+    csv.field_size_limit(32 * 1024**2)
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        data = csv.reader(stream, strict=True)
+        count = 0
+        for row in table_rows(db, table):
+            P.require(next(data, None) == row, "CSV_ROW_" + table)
+            count += 1
+        P.require(next(data, None) is None, "CSV_EXTRA_" + table)
+    return count - 1
+
+
+def open_ro(path):
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    db = sqlite3.connect(uri, uri=True)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+def rows_digest(db):
+    import hashlib
+    values = {}
+    for table in TABLES:
+        h = hashlib.sha256()
+        for row in table_rows(db, table):
+            h.update(P.packed(row) + b"\n")
+        values[table] = h.hexdigest()
+    return values
+
+
+def check_lineage(db, bundle):
+    """Trace the frozen admission, current metadata and directory row to physical inputs."""
+    expected = {s["appid"] for s in bundle.samples}
+    P.require({r[0] for r in db.execute("SELECT appid FROM registry")} == expected, "SAMPLE_IDS")
+    for row in db.execute("SELECT * FROM registry"):
+        item = bundle.catalog.get(row["appid"], {})
+        for key, source in (("directory_name", "name"), ("catalog_seq", "seq"),
+                            ("catalog_row", "position"), ("last_modified", "last_modified"),
+                            ("price_change_number", "price_change_number")):
+            P.require(row[key] == item.get(source), "DIRECTORY_PROOF")
+    for item in db.execute("SELECT * FROM requests ORDER BY seq"):
+        attempt = bundle.attempts[item["seq"] - 1]
+        P.require(all(item[k] == attempt[k] for k in ("seq", "cohort", "appid", "stage",
+                  "arg", "http", "wire_bytes")) and item["failure"] == attempt["error"] and
+                  item["member"] == attempt["artifact"] and item["member_sha256"] == attempt["sha256"]
+                  and item["finished_at"] == P.iso(attempt["finished"])
+                  and item["wire_sha256"] == attempt["wire_sha"] and
+                  item["attempt"] == attempt["try_no"], "REQUEST_PROOF")
+    for row in db.execute("SELECT * FROM admissions"):
+        evidence = P.parse_json(row["first_evidence"].encode())
+        appid = row["appid"]
+        P.require(row["first_batch"] == RUN and set(evidence) <= {*P.LANGS, "detail"} and
+                  {"all", "detail"} <= set(evidence), "FIRST_PROOF")
+        for key, source in evidence.items():
+            attempt = bundle.attempts[source["seq"] - 1]
+            P.require(attempt["appid"] == appid and attempt["cohort"] == row["first_cohort"]
+                      and P.iso(attempt["finished"]) == source["at"] and not attempt["error"],
+                      "FIRST_REF")
+            data = bundle.body(attempt)
+            if key == "detail":
+                detail = P.details(data, appid)
+                P.require(attempt["stage"] == "detail" and detail["type"] == "game" and
+                          source["release"] == detail["release_date"] and
+                          P.type_gate(detail, date.fromisoformat(source["at"][:10])) == "eligible",
+                          "FIRST_TYPE")
+            else:
+                counts = P.summary(data)
+                P.require(attempt["stage"] == "review" and attempt["arg"] == key and
+                          counts == source["counts"] and counts["total_reviews"] == row["first_"+key],
+                          "FIRST_COUNTS")
+        totals = [row["first_"+k] for k in P.LANGS]
+        P.require(all((k in evidence) == (n is not None) for k, n in zip(P.LANGS, totals)) and
+                  row["first_route"] == P.admission(*totals) and row["first_at"] ==
+                  max(evidence[k]["at"] for k in ("detail", "all", row["first_route"])),
+                  "FIRST_ROUTE")
+    for r in db.execute("SELECT * FROM details JOIN admissions USING(appid)"):
+        appid = r["appid"]
+        d = P.details(bundle.body(bundle.attempts[r["seq"] - 1]), appid)
+        for key in ("developers", "publishers"):
+            names = [tuple(x) for x in db.execute("""SELECT ordinal,name FROM companies
+                      WHERE appid=? AND role=? ORDER BY ordinal""", (appid, key))]
+            P.require(names == list(enumerate(d.get(key) or [], 1)), "COMPANY_PROOF")
+        for key in ("genres", "categories"):
+            labels = [tuple(x) for x in db.execute("""SELECT ordinal,official_id,label FROM classifications
+                       WHERE appid=? AND kind=? ORDER BY ordinal""", (appid, key))]
+            P.require(labels == [(i, str(x["id"]), x["description"])
+                                 for i, x in enumerate(d.get(key, []), 1)], "CLASSIFICATION_PROOF")
+
+
+def check_links(db, bundle):
+    P.require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "SQLITE_INTEGRITY")
+    P.require(not db.execute("PRAGMA foreign_key_check").fetchall(), "SQLITE_FOREIGN_KEY")
+    P.require(db.execute("SELECT count(*) FROM requests").fetchone()[0] == len(bundle.attempts),
+              "REQUEST_SIZE")
+    P.require(db.execute("SELECT count(*) FROM observations").fetchone()[0] == len(bundle.samples),
+              "OBSERVATION_SIZE")
+    P.require(db.execute("SELECT count(*) FROM registry").fetchone()[0] ==
+              len({s["appid"] for s in bundle.samples}), "REGISTRY_SIZE")
+    P.require(db.execute("SELECT count(*) FROM admissions").fetchone()[0] ==
+              db.execute("SELECT count(*) FROM games").fetchone()[0], "GAME_SIZE")
+    P.require(not db.execute("""SELECT appid FROM review_state WHERE count_state='NO_REVIEWS'
+                              AND (total!=0 OR positive_rate IS NOT NULL)""").fetchone(), "ZERO")
+    P.require(not db.execute("""SELECT appid FROM admissions WHERE
+                    first_route='all' AND first_all<200 OR
+                    first_route='english' AND coalesce(first_english,0)<100 OR
+                    first_route='schinese' AND coalesce(first_schinese,0)<100""").fetchone(),
+              "BAD_ADMISSION")
+    check_lineage(db, bundle)
+    for t in db.execute("SELECT * FROM texts"):
+        r = bundle.attempts[t["seq"]-1]
+        P.require(r["appid"] == t["appid"] and r["stage"] == "detail" and not r["error"],
+                  "TEXT_REF")
+        doc = P.details(bundle.body(r), t["appid"])
+        P.require(doc.get(t["field"]) == t["raw_html"] and
+                  t["plain_text"] == M.plain(t["raw_html"]) and
+                  t["source_pointer"] == f"/{t['appid']}/data/{t['field']}", "TEXT_EVIDENCE")
+    for r in db.execute("SELECT * FROM reviews"):
+        row = bundle.attempts[r["seq"]-1]
+        P.require(row["stage"] == "review" and row["appid"] == r["appid"] and
+                  row["arg"] == r["language"] and P.summary(bundle.body(row)) ==
+                  dict(total_reviews=r["total"], total_positive=r["positive"],
+                       total_negative=r["negative"]), "COUNTS_EVIDENCE")
+    for r in db.execute("SELECT * FROM tags WHERE active=1"):
+        row = bundle.attempts[r["seq"]-1]
+        P.require(row["appid"] == r["appid"] and row["stage"] == "html", "TAG_REF")
+    for r in db.execute("""SELECT appid,last_good_seq FROM stage_status
+                            WHERE stage='html' AND last_good_seq IS NOT NULL"""):
+        row = bundle.attempts[r["last_good_seq"]-1]
+        actual = [(x[0], x[1]) for x in db.execute("""SELECT tag_rank,tag FROM tags
+                   WHERE appid=? AND active=1 ORDER BY tag_rank""", (r["appid"],))]
+        P.require(actual == list(enumerate(P.store_tags(bundle.body(row), r["appid"]), 1)),
+                  "TAGS_EVIDENCE")
+    indexed = (tuple(row) for row in db.execute("SELECT rowid,* FROM game_fts ORDER BY rowid"))
+    P.require(list(indexed) == list(M.index_rows(db)), "FTS_CONTENTS")
+    return {k: db.execute(f"SELECT count(*) FROM {k}").fetchone()[0] for k in TABLES}
+
+
+def file_record(path, root, count, kind):
+    return dict(file=path.relative_to(root).as_posix(), bytes=path.stat().st_size,
+                sha256=B.file_sha(path), rows=count, kind=kind)
+
+
+def make_db(path, bundle):
+    P.require(not path.exists(), "EXISTING_DATABASE")
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        M.build(db, bundle)
+        db.execute(GAPS_SQL)
+        db.commit()
+        return check_links(db, bundle)
+    finally:
+        db.close()
+
+
+def _expected_files():
+    return {DB, DICTIONARY, "benchmark.json"} | {f"csv/{name}.csv" for name in TABLES}
+
+
+def prepare(root, bundle, code_commit, metrics):
+    P.require(not root.exists(), "OUTPUT_EXISTS")
+    root.mkdir()
+    csv_dir = root / "csv"
+    csv_dir.mkdir()
+    counts = make_db(root / DB, bundle)
+    inventory = [file_record(root / DB, root, counts["games"], "SQLite; rows=games")]
+    db = open_ro(root / DB)
+    try:
+        (root / DICTIONARY).write_bytes(dictionary(db))
+        inventory.append(file_record(root / DICTIONARY, root, len(TABLES), "table_dictionary"))
+        (root / "benchmark.json").write_bytes(P.packed(metrics))
+        inventory.append(file_record(root / "benchmark.json", root, 1, "benchmark"))
+        for table in TABLES:
+            path = csv_dir / f"{table}.csv"
+            n = write_table(db, table, path)
+            P.require(n == counts[table], "EXPORT_COUNT")
+            inventory.append(file_record(path, root, n, "csv"))
+        table_hashes = rows_digest(db)
+    finally:
+        db.close()
+    metadata = dict(source="Steam", task="local-only-sample", batch=RUN, schema=SCHEMA,
+                    protocol=PROTOCOL, parameters="index/attempts.jsonl",
+                    source_commit=bundle.manifest["script_commit"], build_commit=code_commit,
+                    period=bundle.manifest["period"], generated_at=P.iso(time.time()),
+                    archive=B.BUNDLE.relative_to(L.BASE).as_posix(), archive_sha256=bundle.sha256,
+                    records=counts, logical_sha256=table_hashes, files=inventory,
+                    scope="Local benchmark only. No formal acceptance or release.")
+    (root / MANIFEST).write_bytes(P.packed(metadata))
+    checksum = B.file_sha(root / MANIFEST)
+    (root / DETACHED).write_text(f"{checksum}  {MANIFEST}\n", encoding="utf-8", newline="\n")
+    return checksum
+
+
+def audit(root, bundle, expected_manifest=None, *, metrics=None):
+    P.require(root.is_dir(), "SAMPLE_MISSING")
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    P.require(actual == _expected_files() | {MANIFEST, DETACHED}, "SAMPLE_FILES")
+    P.require(all((root / f).resolve() == root.resolve() / f for f in actual), "LINK")
+    checksum = B.file_sha(root / MANIFEST)
+    P.require((root / DETACHED).read_text(encoding="utf-8").split() == [checksum, MANIFEST]
+              and (expected_manifest is None or expected_manifest == checksum), "MANIFEST_HASH")
+    m = P.parse_json((root / MANIFEST).read_bytes())
+    P.require(m["source"] == "Steam" and m["task"] == "local-only-sample" and
+              m["schema"] == SCHEMA and m["batch"] == RUN and m["protocol"] == PROTOCOL and
+              m["archive_sha256"] == bundle.sha256 and m["period"] == bundle.manifest["period"]
+              and m["source_commit"] == bundle.manifest["script_commit"], "SAMPLE_VERSION")
+    records = {f["file"]: f for f in m["files"]}
+    P.require(len(records) == len(m["files"]) and set(records) == _expected_files(),
+              "SAMPLE_INVENTORY")
+    for name, item in records.items():
+        path = root / name
+        P.require(path.stat().st_size == item["bytes"] and B.file_sha(path) == item["sha256"],
+                  "FILE_HASH_" + name)
+    if metrics is not None:
+        P.require((root / "benchmark.json").read_bytes() == P.packed(metrics), "METRICS")
+    db = open_ro(root / DB)
+    try:
+        counts = check_links(db, bundle)
+        P.require(counts == m["records"] and rows_digest(db) == m["logical_sha256"],
+                  "LOGICAL_HASH")
+        P.require(records[DB]["rows"] == counts["games"] and
+                  records[DICTIONARY]["rows"] == len(TABLES) and
+                  records["benchmark.json"]["rows"] == 1, "METADATA_COUNTS")
+        P.require((root / DICTIONARY).read_bytes() == dictionary(db), "DICTIONARY")
+        for table in TABLES:
+            key = f"csv/{table}.csv"
+            P.require(csv_matches(db, table, root / key) == records[key]["rows"] == counts[table],
+                      "CSV_SIZE_" + table)
+    finally:
+        db.close()
+    return m
+
+
+def make_sample(bundle, code_commit, metrics, target=OUTPUT):
+    """Build in scratch. No partial directory can be mistaken for a finished sample."""
+    P.require(not target.exists(), "ALREADY_BUILT")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="S2_", dir=L.BASE / "_scratch")) / "sample"
+    sha = prepare(stage, bundle, code_commit, metrics)
+    audit(stage, bundle, sha, metrics=metrics)
+    stage.rename(target)
+    stage.parent.rmdir()
+    return sha
+
+
+def rebuild(root, bundle, manifest):
+    with tempfile.TemporaryDirectory(prefix="S2_replay_", dir=L.BASE / "_scratch") as tmp:
+        copy = Path(tmp) / DB
+        counts = make_db(copy, bundle)
+        db = open_ro(copy)
+        try:
+            P.require(counts == manifest["records"] and rows_digest(db) == manifest["logical_sha256"],
+                      "REBUILD")
+            for table in TABLES:
+                csv_matches(db, table, root / "csv" / f"{table}.csv")
+            P.require((root / DICTIONARY).read_bytes() == dictionary(db), "REBUILD_DICTIONARY")
+        finally:
+            db.close()
+        return dict(logical_tables=len(TABLES), sqlite_sha256=B.file_sha(copy),
+                    byte_identical=B.file_sha(copy) == B.file_sha(root / DB))
