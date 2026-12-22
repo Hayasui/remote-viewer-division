@@ -51,3 +51,5 @@ __pycache__/
 !/steam/batch.py
 !/tests/test_production_collect.py
 !/tests/test_sharded_archive.py
+!/steam/plan.py
+!/tests/test_incremental_series.py

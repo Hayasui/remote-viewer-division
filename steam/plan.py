@@ -1,0 +1,373 @@
+"""Offline deterministic task planner for Steam batches. Read-only, no network, no keys.
+
+Every plan document is canonical JSON (``protocol.packed``: UTF-8, sorted keys, compact
+separators) and is returned as a :class:`Plan` carrying the exact bytes and their
+SHA-256 as ``plan_sha256``.  That is the contract the v2 archive verifier in
+``package.py`` pins: ``plan.json`` is one canonical-JSON member whose digest equals the
+batch config's ``plan_sha256``, the manifest's ``plan_sha256`` and the shard index entry.
+
+Item fields mirror the v2 ledger ``sample`` table one-to-one:
+
+* ``cohort``: ``shard`` / ``update`` / ``rescan`` / ``new`` / ``retry_gap`` / ``bench_c<N>``;
+* ``ordinal``: 1-based position inside its cohort (ascending AppID unless sampled);
+* ``appid``: positive integer;
+* ``force_full``: ``1`` only for the ``update`` cohort (refresh three languages, detail
+  and HTML even when reviews fell below 100), ``0`` otherwise;
+* ``target_stages``: ``None`` except for ``retry_gap`` items, which carry a list of
+  ledger ``TARGET_TOKENS`` such as ``["html"]``.
+
+No function here opens a network connection, reads a credential or writes to a database.
+The previous-generation SQLite file is opened with ``mode=ro&immutable=1`` so planning
+never creates ``-wal``/``-shm``/``-journal`` files next to it.  Only ``Plan.write`` writes
+a plan file, and only to the new path the caller explicitly passes.
+"""
+from __future__ import annotations
+
+import math
+import random
+import sqlite3
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import batch as BATCH
+from . import ledger as L
+from . import protocol as P
+
+PLAN_SCHEMA = "rv-steam-plan-1"
+TIERS = (1, 2, 4)
+BASE_COHORTS = ("update", "rescan", "new")
+GAP_FILTER_KEYS = ("stage", "arg", "failure", "status")
+# Explicit gap (stage, arg) -> canonical ledger retry_gap token (a TARGET_TOKENS key).
+GAP_TOKENS = {
+    ("review", "all"): "review:all",
+    ("review", "english"): "review:english",
+    ("review", "schinese"): "review:schinese",
+    ("detail", "english"): "detail",
+    ("html", "english"): "html",
+}
+TOKEN_ORDER = ("review:all", "review:english", "review:schinese", "detail", "html")
+GAP_COLUMNS = {"stage": 1, "arg": 2, "status": 3, "failure": 4}
+
+
+@dataclass(frozen=True)
+class Plan:
+    """One canonical plan document plus its exact bytes and digest."""
+
+    document: Mapping
+    data: bytes
+    sha256: str
+
+    @property
+    def batch_id(self):
+        return self.document["batch_id"]
+
+    @property
+    def mode(self):
+        return self.document["mode"]
+
+    @property
+    def items(self):
+        return self.document["items"]
+
+    @property
+    def appids(self):
+        return [item["appid"] for item in self.items]
+
+    def write(self, path):
+        """Write the plan bytes once to a new file; an existing file is never replaced."""
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:
+            stream.write(self.data)
+        return target
+
+
+@dataclass(frozen=True)
+class IncrementalPlan:
+    """Deterministic four-list split of one incremental planning pass."""
+
+    cohorts: Mapping
+    excluded: tuple
+    unclassified: tuple
+    absent_from_catalog: tuple
+    overlaps: Mapping
+    counts: Mapping
+    source: Mapping
+    gap_filter: Mapping | None
+    incremental: Plan | None
+    retry_gap: Plan | None
+
+    @property
+    def update(self):
+        return self.cohorts["update"]
+
+    @property
+    def rescan(self):
+        return self.cohorts["rescan"]
+
+    @property
+    def new(self):
+        return self.cohorts["new"]
+
+    @property
+    def retry(self):
+        return self.cohorts["retry_gap"]
+
+
+def _batch_id(value, code="BATCH_ID"):
+    P.require(isinstance(value, str) and bool(BATCH.BATCH_ID_RE.fullmatch(value))
+              and ".." not in value and not value.endswith(".once"), code)
+    return value
+
+
+def _catalog(ids):
+    values = list(ids)
+    P.require(all(type(i) is int and i > 0 for i in values), "CATALOG_IDS")
+    P.require(len(values) == len(set(values)), "CATALOG_DUPLICATE")
+    P.require(bool(values), "CATALOG_EMPTY")
+    return sorted(values)
+
+
+def _plan(document):
+    """Freeze a document as canonical bytes and verify the round trip."""
+    try:
+        data = P.packed(document)
+    except (TypeError, ValueError):
+        raise P.Invalid("PLAN_JSON") from None
+    P.require(P.packed(P.parse_json(data)) == data, "PLAN_JSON")
+    return Plan(document, data, P.digest(data))
+
+
+def _item(ordinal, appid, cohort, force_full=0, target_stages=None, **extra):
+    item = dict(ordinal=ordinal, appid=appid, cohort=cohort, force_full=force_full,
+                target_stages=target_stages)
+    item.update(extra)
+    return item
+
+
+def plan_full_shards(catalog_ids, shard_size, *, batch_prefix="full"):
+    """Split the sorted catalog into contiguous, disjoint, complete shards.
+
+    Each shard is one ``mode='shard'`` batch plan whose ``shard_index``/``shard_total``
+    describe the split.  Every returned plan is canonical JSON with its own
+    ``plan_sha256``; the same inputs always produce byte-identical plans.
+    """
+    ids = _catalog(catalog_ids)
+    P.require(type(shard_size) is int and shard_size >= 1, "SHARD_SIZE")
+    P.require(isinstance(batch_prefix, str) and bool(batch_prefix), "BATCH_ID")
+    total = len(ids)
+    shard_total = math.ceil(total / shard_size)
+    plans = []
+    for index in range(1, shard_total + 1):
+        chunk = ids[(index - 1) * shard_size:index * shard_size]
+        batch_id = _batch_id(f"{batch_prefix}-{index:03d}")
+        document = dict(
+            schema=PLAN_SCHEMA, kind="shard", batch_id=batch_id, mode="shard",
+            cohort="shard", shard_index=index, shard_total=shard_total,
+            shard_size=shard_size, catalog_total=total, count=len(chunk),
+            first_appid=chunk[0], last_appid=chunk[-1],
+            items=[_item(n, appid, "shard") for n, appid in enumerate(chunk, 1)],
+        )
+        plans.append(_plan(document))
+    return plans
+
+
+def _connect_readonly(db_path):
+    path = Path(db_path)
+    P.require(path.is_file(), "PLAN_DB_MISSING")
+    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    db = sqlite3.connect(uri, uri=True)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA query_only=ON")
+    return db
+
+
+def _gap_filter(raw):
+    P.require(isinstance(raw, Mapping) and bool(raw) and set(raw) <= set(GAP_FILTER_KEYS),
+              "GAP_FILTER")
+    selected = {}
+    for key in GAP_FILTER_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(value, str):
+            values = [value]
+        elif isinstance(value, (list, tuple)) and value and all(
+                isinstance(x, str) and x for x in value):
+            values = list(value)
+        else:
+            raise P.Invalid("GAP_FILTER")
+        P.require(all(bool(x) for x in values), "GAP_FILTER")
+        selected[key] = sorted(set(values))
+    normalized = {key: (vals[0] if len(vals) == 1 else vals)
+                  for key, vals in selected.items()}
+    return selected, normalized
+
+
+def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batch_id=None,
+                     gap_filter=None):
+    """Classify stock, rescan, new and explicit gap-retry work from a previous database.
+
+    The previous SQLite file is opened read-only and immutable; nothing is written to it
+    or its folder.  Lists:
+
+    * ``update``: every ``admissions`` row (``force_full=1``);
+    * ``rescan``: ``registry.next_queue='rescan'`` (excluded rows are never promoted);
+    * ``new``: catalog IDs absent from the historical ``registry``;
+    * ``retry_gap``: only when ``gap_filter`` (e.g. ``{"stage":"html","failure":"HTTP_302"}``)
+      is given explicitly; never folded into the regular queues.
+
+    ``update``/``rescan``/``new`` are pairwise disjoint.  ``retry_gap`` is an explicit
+    overlay and each of its items records ``overlaps`` with the base cohorts.  Excluded
+    and unrecognised registry rows are listed verbatim in the plan document, never queued.
+    """
+    base_batch = _batch_id(batch_id)
+    catalog = _catalog(catalog_ids)
+    catalog_set = set(catalog)
+    selected = normalized = None
+    if gap_filter is not None:
+        selected, normalized = _gap_filter(gap_filter)
+    db = _connect_readonly(db_path)
+    try:
+        names = {row["name"] for row in db.execute("SELECT name FROM sqlite_master")}
+        P.require({"registry", "admissions", "stage_status"} <= names, "PLAN_DB_SHAPE")
+        registry = [(row["appid"], row["next_queue"], row["decision"]) for row in
+                    db.execute("SELECT appid,next_queue,decision FROM registry ORDER BY appid")]
+        admitted = [row[0] for row in db.execute(
+            "SELECT appid FROM admissions ORDER BY appid")]
+        if "gaps" in names:
+            gap_rows = [(row["appid"], row["stage"], row["arg"], row["status"],
+                         row["failure"]) for row in db.execute(
+                "SELECT appid,stage,arg,status,failure FROM gaps ORDER BY appid,stage,arg")]
+        else:
+            gap_rows = [(row["appid"], row["stage"], row["arg"], row["status"],
+                         row["failure"]) for row in db.execute(
+                "SELECT appid,stage,arg,status,failure FROM stage_status "
+                "WHERE status!='OK' ORDER BY appid,stage,arg")]
+    finally:
+        db.close()
+
+    registry_ids = {appid for appid, _, _ in registry}
+    admitted_set = set(admitted)
+    P.require(admitted_set <= registry_ids, "PLAN_DB_SHAPE")
+    update_ids = sorted(admitted_set)
+    rescan_ids, excluded, unclassified = [], [], []
+    for appid, queue, decision in registry:
+        if appid in admitted_set:
+            continue
+        if queue == "rescan":
+            rescan_ids.append(appid)
+        elif queue == "excluded":
+            excluded.append(dict(appid=appid, decision=decision))
+        else:
+            unclassified.append(dict(appid=appid, next_queue=queue, decision=decision))
+    new_ids = [appid for appid in catalog if appid not in registry_ids]
+    absent = sorted(registry_ids - catalog_set)
+
+    tokens_by_appid = defaultdict(set)
+    if selected is not None:
+        for row in gap_rows:
+            if all(row[GAP_COLUMNS[key]] in values for key, values in selected.items()):
+                token = GAP_TOKENS.get((row[1], row[2]))
+                P.require(token is not None, "GAP_UNSUPPORTED")
+                tokens_by_appid[row[0]].add(token)
+    retry_ids = sorted(tokens_by_appid)
+    base_sets = {"update": set(update_ids), "rescan": set(rescan_ids), "new": set(new_ids)}
+    overlaps = {appid: tuple(cohort for cohort in BASE_COHORTS
+                             if appid in base_sets[cohort]) for appid in retry_ids}
+
+    cohorts = {
+        "update": tuple(_item(n, appid, "update", force_full=1)
+                        for n, appid in enumerate(update_ids, 1)),
+        "rescan": tuple(_item(n, appid, "rescan")
+                        for n, appid in enumerate(rescan_ids, 1)),
+        "new": tuple(_item(n, appid, "new") for n, appid in enumerate(new_ids, 1)),
+        "retry_gap": tuple(
+            _item(n, appid, "retry_gap",
+                  target_stages=[t for t in TOKEN_ORDER if t in tokens_by_appid[appid]],
+                  overlaps=list(overlaps[appid]))
+            for n, appid in enumerate(retry_ids, 1)),
+    }
+    counts = {cohort: len(cohorts[cohort])
+              for cohort in ("update", "rescan", "new", "retry_gap")}
+    source = dict(registry_rows=len(registry), admissions=len(update_ids),
+                  catalog_total=len(catalog), absent_from_catalog=len(absent),
+                  excluded=len(excluded), unclassified=len(unclassified))
+
+    regular_items = [item for cohort in BASE_COHORTS for item in cohorts[cohort]]
+    incremental = None
+    if regular_items:
+        document = dict(
+            schema=PLAN_SCHEMA, kind="incremental", batch_id=base_batch,
+            mode="incremental", source=source,
+            counts={cohort: counts[cohort] for cohort in BASE_COHORTS},
+            excluded=excluded, unclassified=unclassified, items=regular_items,
+        )
+        incremental = _plan(document)
+    retry_gap = None
+    if retry_ids:
+        gap_batch = _batch_id(f"{base_batch}-gaps" if retry_batch_id is None
+                              else retry_batch_id)
+        document = dict(
+            schema=PLAN_SCHEMA, kind="retry_gap", batch_id=gap_batch, mode="retry_gap",
+            filter=normalized, counts={"retry_gap": counts["retry_gap"]},
+            overlaps=[dict(appid=appid, also_in=list(overlaps[appid]))
+                      for appid in retry_ids],
+            items=list(cohorts["retry_gap"]),
+        )
+        retry_gap = _plan(document)
+    return IncrementalPlan(cohorts=cohorts, excluded=tuple(excluded),
+                           unclassified=tuple(unclassified),
+                           absent_from_catalog=tuple(absent), overlaps=overlaps,
+                           counts=counts, source=source, gap_filter=normalized,
+                           incremental=incremental, retry_gap=retry_gap)
+
+
+def plan_benchmark_cohorts(catalog_ids, seeds, size_per_tier, *, exclude=(),
+                           exclude_s1=False, batch_prefix="bench"):
+    """Draw three disjoint fixed-seed cohorts for the 1/2/4-way benchmark batches.
+
+    ``seeds`` is either a mapping ``{1: seed1, 2: seed2, 4: seed4}`` or a three-item
+    sequence in tier order.  Tiers are drawn in order 1, 2, 4 from the remaining
+    candidates so the three groups never overlap.  ``exclude`` removes explicit IDs and
+    ``exclude_s1=True`` also removes the signed S1-local random draw
+    (``random.Random(ledger.SEED).sample(sorted_ids, ledger.SAMPLE)``) to keep the
+    benchmark independent of the earlier sample.
+    """
+    ids = _catalog(catalog_ids)
+    P.require(type(size_per_tier) is int and size_per_tier >= 1, "COHORT_SIZE")
+    if isinstance(seeds, Mapping):
+        P.require(set(seeds) == set(TIERS), "SEEDS")
+        seed_map = {tier: seeds[tier] for tier in TIERS}
+    elif isinstance(seeds, (list, tuple)):
+        P.require(len(seeds) == len(TIERS), "SEEDS")
+        seed_map = dict(zip(TIERS, seeds))
+    else:
+        raise P.Invalid("SEEDS")
+    P.require(all(type(seed) is int for seed in seed_map.values()), "SEEDS")
+    excluded = set(exclude)
+    P.require(all(type(i) is int and i > 0 for i in excluded), "EXCLUDE_IDS")
+    pool = [appid for appid in ids if appid not in excluded]
+    if exclude_s1:
+        P.require(len(ids) >= L.SAMPLE, "CATALOG_INCOMPLETE")
+        s1 = set(random.Random(L.SEED).sample(list(ids), L.SAMPLE))
+        pool = [appid for appid in pool if appid not in s1]
+    P.require(len(pool) >= size_per_tier * len(TIERS), "COHORT_SIZE")
+    remaining = list(pool)
+    plans = []
+    for tier in TIERS:
+        picked = random.Random(seed_map[tier]).sample(remaining, size_per_tier)
+        chosen = set(picked)
+        remaining = [appid for appid in remaining if appid not in chosen]
+        batch_id = _batch_id(f"{batch_prefix}-c{tier}")
+        cohort = f"bench_c{tier}"
+        document = dict(
+            schema=PLAN_SCHEMA, kind="bench", batch_id=batch_id, mode="bench",
+            tier=tier, cohort=cohort, seed=seed_map[tier], size=size_per_tier,
+            catalog_total=len(ids), pool_total=len(pool), exclude_s1=bool(exclude_s1),
+            items=[_item(n, appid, cohort) for n, appid in enumerate(picked, 1)],
+        )
+        plans.append(_plan(document))
+    return plans

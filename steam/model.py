@@ -8,8 +8,10 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
 
-from . import PROTOCOL, RUN, SCHEMA
+from . import PROTOCOL, SCHEMA
 from . import protocol as P
+
+SCHEMA_V2 = "rv-steam-local-2"
 
 FIELDS = ("short_description", "about_the_game", "detailed_description")
 SOFTWARE = frozenset(s.casefold() for s in (
@@ -124,6 +126,20 @@ CREATE VIRTUAL TABLE game_fts USING fts5(
     genres,categories,tags,tokenize='unicode61 remove_diacritics 2'
 );
 """
+# v2 only appends two nullable registry columns; the v1 DDL above stays byte-identical.
+_V2_TAIL = "    store_url TEXT NOT NULL\n) STRICT;"
+_V2_NEW = ("    store_url TEXT NOT NULL,\n"
+           "    catalog_present INTEGER CHECK(catalog_present IN (0,1)),\n"
+           "    catalog_absent_since TEXT\n) STRICT;")
+if DDL.count(_V2_TAIL) != 1:
+    raise RuntimeError("v1 registry DDL shape changed")
+DDL_V2 = DDL.replace(_V2_TAIL, _V2_NEW)
+
+
+def _schema(db):
+    """Return the initialized model schema of ``db`` from its registry columns."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(registry)")}
+    return SCHEMA_V2 if "catalog_present" in columns else SCHEMA
 
 
 class Plain(HTMLParser):
@@ -181,8 +197,15 @@ class Observation:
     readings: tuple[Reading, ...]
 
 
+def _batch_id(bundle):
+    batch = bundle.control["run"]
+    P.require(isinstance(batch, str) and bool(batch), "BATCH_ID")
+    return batch
+
+
 def observations(bundle):
     """One observation per sampled ID and control window. Never blend anchors into draw."""
+    batch = _batch_id(bundle)
     steps = defaultdict(list)
     last = {r["job"]: r for r in bundle.attempts}
     for job in bundle.jobs:
@@ -208,25 +231,51 @@ def observations(bundle):
         catalog = dict(bundle.catalog.get(appid, {}))
         if catalog:
             catalog["at"] = source[catalog["seq"]]
-        result.append(Observation(RUN, cohort, appid, max(s.at for s in readings),
+        result.append(Observation(batch, cohort, appid, max(s.at for s in readings),
                                   catalog, tuple(readings)))
     return sorted(result, key=lambda x: (x.at, x.appid, x.cohort))
 
 
-def initialize(db):
+def initialize(db, *, schema=SCHEMA):
+    """Initialize a fresh model database. Default remains the unchanged v1 schema."""
     db.row_factory = sqlite3.Row
-    db.executescript(DDL)
+    P.require(schema in (SCHEMA, SCHEMA_V2), "SCHEMA")
+    db.executescript(DDL if schema == SCHEMA else DDL_V2)
+
+
+def _bundle_rows(bundle, batch_id):
+    return [(batch_id, r["seq"], r["cohort"], r["appid"], r["stage"], r["arg"], r["try_no"],
+             r["http"], r["error"], P.iso(r["finished"]), r["wire_bytes"], r["wire_sha"],
+             r["artifact"], r["sha256"]) for r in bundle.attempts]
 
 
 def register(db, bundle):
+    """Register one bundle once.
+
+    Replaying the same batch with the same archive digest and identical request rows
+    returns ``False`` and writes nothing. The same ``batch_id`` with a different digest
+    or different stored content raises ``BATCH_CONFLICT``. Returns ``True`` when the
+    batch was newly registered.
+    """
     c = bundle.control
-    db.execute("INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)",
-               (RUN, "Steam", SCHEMA, PROTOCOL, bundle.manifest["script_commit"],
-                bundle.sha256, P.iso(c["started"]), P.iso(c["stopped"]), c["status"]))
-    db.executemany("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
-        (RUN, r["seq"], r["cohort"], r["appid"], r["stage"], r["arg"], r["try_no"],
-         r["http"], r["error"], P.iso(r["finished"]), r["wire_bytes"], r["wire_sha"],
-         r["artifact"], r["sha256"]) for r in bundle.attempts))
+    batch = _batch_id(bundle)
+    header = (batch, "Steam", _schema(db), PROTOCOL, bundle.manifest["script_commit"],
+              bundle.sha256, P.iso(c["started"]), P.iso(c["stopped"]), c["status"])
+    rows = _bundle_rows(bundle, batch)
+    existing = db.execute("SELECT * FROM batches WHERE batch_id=?", (batch,)).fetchone()
+    if existing is not None:
+        P.require(tuple(existing) == header, "BATCH_CONFLICT")
+        stored = db.execute("""SELECT batch_id,seq,cohort,appid,stage,arg,attempt,http,failure,
+                               finished_at,wire_bytes,wire_sha256,member,member_sha256
+                               FROM requests WHERE batch_id=? ORDER BY seq""",
+                            (batch,)).fetchall()
+        P.require(len(stored) == len(rows) and
+                  all(tuple(row) == values for row, values in zip(stored, rows)),
+                  "BATCH_CONFLICT")
+        return False
+    db.execute("INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)", header)
+    db.executemany("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    return True
 
 
 def _alias(db, obs, name, origin, stamp, seq):
@@ -379,8 +428,30 @@ def _choose(existing, route, gate, has_pending):
     return "detail_unknown", "rescan"
 
 
+def _stored_reviews(db, appid):
+    """Verified last-good review counts per language from the previous batches."""
+    return {row[0]: (row[1], row[2], row[3], row[4], row[5], row[6]) for row in db.execute(
+        """SELECT language,total,positive,negative,measured_at,batch_id,seq
+           FROM reviews WHERE appid=?""", (appid,))}
+
+
+def _review_evidence(entry, explicit):
+    item = dict(seq=entry["seq"], at=entry["at"], counts=entry["counts"])
+    if explicit:
+        item["batch_id"] = entry["batch_id"]
+    return item
+
+
 def apply(db, obs):
-    """Idempotent transaction per observation. Conflicts never silently overwrite history."""
+    """Idempotent transaction per observation. Conflicts never silently overwrite history.
+
+    Targeted follow-ups only carry the stages they fetched. When a stage has no reading
+    in this observation at all, an existing registry route/type_gate is preserved rather
+    than overwritten with ``unknown``/``not_checked``. An unadmitted title that was
+    missing only its detail can qualify from previously verified review counts stored in
+    ``reviews``; on the v2 schema every first-admission evidence entry names its own
+    ``batch_id`` and ``seq`` (the v1 single-batch layout stays byte-compatible).
+    """
     incoming = P.digest(P.packed(asdict(obs)))
     key = (obs.batch, obs.cohort, obs.appid)
     prior = db.execute("""SELECT input_sha256 FROM observations
@@ -396,25 +467,81 @@ def apply(db, obs):
     P.require(all((s.failure is None) == (s.value is not None) for s in obs.readings),
               "FAILURE_PAYLOAD")
     ok = {k: v for k, v in steps.items() if not v.failure}
-    counts = [ok["review", lang].value["total_reviews"] if ("review", lang) in ok else None
-              for lang in P.LANGS]
-    route = P.admission(*counts)
+    v2 = _schema(db) == SCHEMA_V2
+    has_reviews = any(stage == "review" for stage, _ in steps)
+    prior_row = db.execute("SELECT route,type_gate FROM registry WHERE appid=?",
+                           (obs.appid,)).fetchone()
+    prior_route = None if prior_row is None else prior_row[0]
+    prior_gate = None if prior_row is None else prior_row[1]
+    stored = _stored_reviews(db, obs.appid)
+    evidence = {}
+    counts = []
+    if has_reviews:
+        for lang in P.LANGS:
+            step = steps.get(("review", lang))
+            if step is not None:
+                if step.failure is None:
+                    value = step.value
+                    counts.append(value["total_reviews"])
+                    evidence[lang] = dict(seq=step.seq, at=step.at, counts=value,
+                                          batch_id=obs.batch)
+                else:
+                    counts.append(None)
+                continue
+            saved = stored.get(lang)
+            if saved is None:
+                counts.append(None)
+                continue
+            total, positive, negative, measured_at, batch_id, seq = saved
+            counts.append(total)
+            evidence[lang] = dict(seq=seq, at=measured_at, batch_id=batch_id,
+                                  counts=dict(total_reviews=total, total_positive=positive,
+                                              total_negative=negative))
+        route = P.admission(*counts)
+    else:
+        for lang in P.LANGS:
+            saved = stored.get(lang)
+            if saved is None:
+                counts.append(None)
+                continue
+            total, positive, negative, measured_at, batch_id, seq = saved
+            counts.append(total)
+            evidence[lang] = dict(seq=seq, at=measured_at, batch_id=batch_id,
+                                  counts=dict(total_reviews=total, total_positive=positive,
+                                              total_negative=negative))
+        from_stored = P.admission(*counts)
+        if prior_route not in (None, "unknown"):
+            route = prior_route
+        elif from_stored in P.LANGS:
+            route = from_stored
+        elif prior_route is not None:
+            route = prior_route
+        else:
+            route = from_stored
     detail = ok.get(("detail", "english"))
     html = ok.get(("html", "english"))
     if detail:
         P.require(detail.value["steam_appid"] == obs.appid, "CROSS_APP")
         gate = P.type_gate(detail.value, date.fromisoformat(detail.at[:10]))
+    elif ("detail", "english") in steps:
+        gate = "unknown"
     else:
-        gate = "unknown" if ("detail", "english") in steps else "not_checked"
+        gate = prior_gate if prior_gate is not None else "not_checked"
     existing = db.execute("SELECT 1 FROM admissions WHERE appid=?", (obs.appid,)).fetchone()
     decision, queue = _choose(existing, route, gate, any(
         r.failure == "NOT_STARTED" for r in obs.readings))
+    if decision == "admitted" and detail is None:
+        # Never invent detail evidence: wait for a real detail reading before admitting.
+        decision, queue = "detail_unknown", "rescan"
     cat = obs.catalog
     P.require(not cat or cat.get("appid") == obs.appid, "CATALOG_ID")
     with db:
         db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)",
                    (*key, obs.at, incoming, route, gate, decision))
-        db.execute("""INSERT INTO registry VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        db.execute("""INSERT INTO registry(appid,directory_name,catalog_seq,catalog_row,
+                      last_modified,price_change_number,first_seen_at,checked_at,batch_id,
+                      cohort,route,type_gate,decision,next_queue,store_url)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                       ON CONFLICT(appid) DO UPDATE SET
                       directory_name=coalesce(excluded.directory_name,registry.directory_name),
                       catalog_seq=coalesce(excluded.catalog_seq,registry.catalog_seq),
@@ -435,14 +562,17 @@ def apply(db, obs):
             if step.stage == "review" and not step.failure:
                 _review(db, obs, step)
         if decision == "admitted":
-            evidence = {r.arg: dict(seq=r.seq, at=r.at, counts=r.value)
-                        for r in ok.values() if r.stage == "review"}
-            evidence["detail"] = dict(seq=detail.seq, at=detail.at, gate=gate,
-                                      release=detail.value["release_date"], type="game")
-            first_at = max(detail.at, ok["review", "all"].at, ok["review", route].at)
+            explicit = v2 or any(entry["batch_id"] != obs.batch for entry in evidence.values())
+            record = {lang: _review_evidence(evidence[lang], explicit)
+                      for lang in P.LANGS if lang in evidence}
+            record["detail"] = dict(seq=detail.seq, at=detail.at, gate=gate,
+                                    release=detail.value["release_date"], type="game")
+            if explicit:
+                record["detail"]["batch_id"] = obs.batch
+            first_at = max(detail.at, evidence["all"]["at"], evidence[route]["at"])
             db.execute("INSERT INTO admissions VALUES(?,?,?,?,?,?,?,?,?)",
                        (obs.appid, route, *counts, obs.batch, obs.cohort, first_at,
-                        P.packed(evidence).decode()))
+                        P.packed(record).decode()))
         if detail:
             _metadata(db, obs, detail, queue == "update")
         elif ("detail", "english") in steps and existing:
@@ -450,6 +580,107 @@ def apply(db, obs):
         if html and queue == "update":
             _tags(db, obs, html)
     return True
+
+
+def apply_catalog_snapshot(db, batch_id, observed_at, present_appids):
+    """Record catalog presence conservatively on a v2 database. Never deletes rows.
+
+    Run only after a batch that contains the complete catalog. Registry rows seen in
+    ``present_appids`` become ``catalog_present=1`` with ``catalog_absent_since`` cleared.
+    Rows previously present (``1``) but absent here become ``0`` and keep the first time
+    they were missed. Rows already absent keep their original timestamp; rows never seen
+    in any snapshot (``NULL``) stay ``NULL``. Admissions, decisions, queues, texts and
+    tags are never touched.
+    """
+    P.require(_schema(db) == SCHEMA_V2, "SCHEMA_V2_REQUIRED")
+    P.require(isinstance(batch_id, str) and bool(batch_id), "BATCH_ID")
+    P.require(db.execute("SELECT 1 FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
+              is not None, "BATCH_UNKNOWN")
+    P.require(isinstance(observed_at, str) and bool(observed_at), "OBSERVED_AT")
+    try:
+        datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise P.Invalid("OBSERVED_AT") from None
+    present = list(present_appids)
+    P.require(present and all(type(i) is int and i > 0 for i in present), "CATALOG_IDS")
+    present_set = set(present)
+    P.require(len(present) == len(present_set), "CATALOG_DUPLICATE")
+    rows = [tuple(row) for row in db.execute(
+        "SELECT appid,catalog_present,catalog_absent_since FROM registry ORDER BY appid")]
+    summary = dict(registry_rows=len(rows), present_in_registry=0,
+                   unregistered_present=0, marked_present=0, already_present=0,
+                   reappeared=0, newly_absent=0, still_absent=0, unknown_untouched=0)
+    mark_present, mark_absent = [], []
+    registry_ids = set()
+    for appid, flag, since in rows:
+        registry_ids.add(appid)
+        if appid in present_set:
+            summary["present_in_registry"] += 1
+            if flag == 1 and since is None:
+                summary["already_present"] += 1
+            else:
+                mark_present.append((appid,))
+                summary["reappeared" if flag == 0 else "marked_present"] += 1
+        elif flag == 1:
+            mark_absent.append((observed_at, appid))
+            summary["newly_absent"] += 1
+        elif flag == 0:
+            summary["still_absent"] += 1
+        else:
+            summary["unknown_untouched"] += 1
+    summary["unregistered_present"] = len(present_set - registry_ids)
+    with db:
+        if mark_present:
+            db.executemany("""UPDATE registry SET catalog_present=1,catalog_absent_since=NULL
+                              WHERE appid=?""", mark_present)
+        if mark_absent:
+            db.executemany("""UPDATE registry SET catalog_present=0,
+                              catalog_absent_since=coalesce(catalog_absent_since,?)
+                              WHERE appid=?""", mark_absent)
+    return summary
+
+
+def _check_order(db, stream):
+    for obs in stream:
+        incoming = P.digest(P.packed(asdict(obs)))
+        prior = db.execute("""SELECT input_sha256 FROM observations
+                              WHERE batch_id=? AND cohort=? AND appid=?""",
+                           (obs.batch, obs.cohort, obs.appid)).fetchone()
+        if prior is not None:
+            P.require(prior[0] == incoming, "REPLAY_CONFLICT")
+            continue
+        latest = db.execute("SELECT checked_at FROM registry WHERE appid=?",
+                            (obs.appid,)).fetchone()
+        P.require(not latest or latest[0] is None or
+                  datetime.fromisoformat(latest[0]) <= datetime.fromisoformat(obs.at),
+                  "OUT_OF_ORDER")
+
+
+def apply_bundle(db, bundle, *, reindex_after=False):
+    """Merge one verified bundle (v1 Evidence or v2 BundleReader) into an initialized DB.
+
+    ``register`` is idempotent: replaying the same archive writes zero rows. A different
+    archive or content under the same ``batch_id`` raises ``BATCH_CONFLICT``; an
+    out-of-order observation raises ``OUT_OF_ORDER`` before this bundle writes anything.
+    The derived FTS index is rebuilt only when ``reindex_after`` is true, so several
+    shards can be merged with ``False`` and ``reindex(db)`` run once at the end.
+    Returns the number of newly applied observations (0 for a full replay).
+    """
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    P.require({"batches", "requests", "observations", "registry"} <= tables,
+              "NOT_INITIALIZED")
+    stream = observations(bundle)
+    _check_order(db, stream)
+    with db:
+        register(db, bundle)
+    applied = 0
+    for obs in stream:
+        if apply(db, obs):
+            applied += 1
+    if reindex_after:
+        reindex(db)
+    return applied
 
 
 def index_rows(db):
