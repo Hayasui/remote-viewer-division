@@ -1,7 +1,7 @@
 # 当前状态
 
 Current stage: 2026-12-22 用户签认 Steam 首批 S1-local，已独立授权一次本机基准及离线小样。其余范围未签
-Current objective: 先建白名单本地 Git 基线，再完成受控 Steam 基准、离线建库、重建与回执，人工节点停
+Current objective: S0 基线 53ed79e8ddf84c20e3e49c7e9a56882e7a073b6e。S1 已完成离线预检，按下方位置核账后执行本机单次基准。S2 离线小样待做
 Last updated: 2026-12-22
 
 ## 下一步
@@ -15,4 +15,6 @@ Last updated: 2026-12-22
 历史 Steam 目录 209,822 个 AppID 和约 2.1 万评论达标推算只作参照。接手时无 Git 仓库、无在跑采集进程。已核改前备份，分批记录见 [本机回执](过程记录/Steam_本机批次回执_20261222.md)。
 
 ## 中断恢复
+
+只读命令 `python -I -B -X utf8 steam/collect.py status`。固定账本 `_scratch/steam-local-20261222/ledger.sqlite`，首次启动凭证 `_scratch/steam-local-20261222.once`。从首次启动连续计时，进程停止、恢复耗时均计，账本优先于文档快照。先核活进程、授权状态、剩余时长、次数及原件摘要，严禁删账重开。
 只从最后已验证批次继续。无实跑回执即视为未验证。不得根据旧交接件、旧 B1–B6 或聊天计划推断已获授权。
