@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sqlite3
 import statistics
@@ -18,11 +19,15 @@ from steam import export as E
 from steam import ledger as L
 from steam import model as M
 from steam import package as B
+from steam import plan as PLAN
 from steam import protocol as P
 from steam import report as R
 
 MODULES = ("__init__", "protocol", "ledger", "collect", "package", "model", "export",
            "report", "verify")
+LEGACY_COMMANDS = ("seal", "metrics", "build", "audit", "rebuild", "find")
+SERIES_COMMANDS = ("seal-shard", "plan", "metrics-shard", "build-series", "audit-series",
+                   "rebuild-series")
 
 
 def revision():
@@ -37,6 +42,219 @@ def revision():
     version = git("rev-parse", "HEAD")
     P.require(re.fullmatch("[a-f0-9]{40}", version), "BLOCKED_VERSION")
     return version
+
+
+def worktree_head():
+    """New v2/series commands require a clean worktree and record the real HEAD commit."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=L.BASE, check=True, capture_output=True,
+                              text=True, encoding="utf-8").stdout.strip()
+    P.require(git("status", "--porcelain") == "", "DIRTY_WORKTREE")
+    version = git("rev-parse", "HEAD")
+    P.require(re.fullmatch("[a-f0-9]{40}", version), "BLOCKED_VERSION")
+    return version
+
+
+def open_v2_archive(path, expected=None):
+    """Stream-verify one v2 shard; use a pinned digest, its .sha256 sidecar, or its own hash."""
+    path = Path(path)
+    P.require(path.is_file(), "ARCHIVE_MISSING")
+    if expected is None:
+        side = path.with_name(path.name + ".sha256")
+        if side.is_file():
+            parts = side.read_text(encoding="utf-8").split()
+            P.require(len(parts) == 2 and parts[1] == path.name, "DETACHED_HASH")
+            expected = parts[0]
+        else:
+            expected = B.file_sha(path)
+    P.require(isinstance(expected, str) and bool(re.fullmatch("[0-9a-f]{64}", expected)),
+              "ARCHIVE_HASH")
+    return B.verify_bundle(path, expected)
+
+
+def _parse_catalog(path):
+    P.require(isinstance(path, str) and bool(path), "CATALOG_REQUIRED")
+    file = Path(path)
+    P.require(file.is_file(), "CATALOG_MISSING")
+    try:
+        value = json.loads(file.read_bytes().decode("utf-8-sig"))
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        raise P.Invalid("CATALOG_JSON") from None
+    if isinstance(value, dict):
+        value = value.get("appids")
+    P.require(isinstance(value, list) and bool(value), "CATALOG_JSON")
+    return value
+
+
+def _plan_meta(plan):
+    doc = plan.document
+    return dict(batch_id=doc["batch_id"], kind=doc["kind"], mode=doc["mode"],
+                plan_sha256=plan.sha256, count=len(doc.get("items", [])))
+
+
+def _write_plan(plan, out_dir):
+    path = Path(out_dir) / f"{plan.batch_id}.json"
+    P.require(not path.exists(), "PLAN_EXISTS")
+    plan.write(path)
+    return str(path)
+
+
+def _inspect_plan(path):
+    file = Path(path)
+    P.require(file.is_file(), "PLAN_MISSING")
+    data = file.read_bytes()
+    doc = P.parse_json(data)
+    P.require(doc.get("schema") == PLAN.PLAN_SCHEMA, "PLAN_SCHEMA")
+    P.require(P.packed(doc) == data, "PLAN_MISMATCH")
+    items = doc.get("items")
+    P.require(isinstance(items, list), "PLAN_MISMATCH")
+    return dict(plan=str(file), schema=doc["schema"], kind=doc.get("kind"),
+                batch_id=doc.get("batch_id"), mode=doc.get("mode"),
+                plan_sha256=P.digest(data), count=len(items),
+                counts=doc.get("counts") if isinstance(doc.get("counts"), dict) else None)
+
+
+def _plan_command(args, commit):
+    if args.plan:
+        result = _inspect_plan(args.plan)
+        result["script_commit"] = commit
+        return result
+    ids = _parse_catalog(args.catalog)
+    if args.db:
+        gap_filter = None
+        if args.gap_filter:
+            try:
+                gap_filter = json.loads(args.gap_filter)
+            except ValueError:
+                raise P.Invalid("GAP_FILTER") from None
+        result = PLAN.plan_incremental(
+            args.db, ids, batch_id=args.batch_id or "incremental",
+            retry_batch_id=args.retry_batch_id, gap_filter=gap_filter)
+        payload = dict(kind="incremental", counts=dict(result.counts), source=dict(result.source),
+                       excluded=len(result.excluded), unclassified=len(result.unclassified),
+                       absent_from_catalog=len(result.absent_from_catalog),
+                       incremental=None, retry_gap=None, script_commit=commit)
+        if args.out_dir:
+            P.require(result.incremental is not None or result.retry_gap is not None, "NO_PLANS")
+            if result.incremental is not None:
+                payload["incremental"] = dict(
+                    _plan_meta(result.incremental),
+                    path=_write_plan(result.incremental, args.out_dir))
+            if result.retry_gap is not None:
+                payload["retry_gap"] = dict(
+                    _plan_meta(result.retry_gap),
+                    path=_write_plan(result.retry_gap, args.out_dir))
+        return payload
+    if args.seeds:
+        P.require(args.size is not None, "SIZE_REQUIRED")
+        try:
+            seeds = [int(part) for part in args.seeds.split(",")]
+        except ValueError:
+            raise P.Invalid("SEEDS") from None
+        plans = PLAN.plan_benchmark_cohorts(
+            ids, seeds, args.size, exclude_s1=bool(args.exclude_s1),
+            batch_prefix=args.prefix or "bench")
+        entries = []
+        for plan in plans:
+            item = _plan_meta(plan)
+            if args.out_dir:
+                item["path"] = _write_plan(plan, args.out_dir)
+            entries.append(item)
+        return dict(kind="bench", plans=entries, script_commit=commit)
+    P.require(args.shard_size is not None, "SHARD_SIZE_REQUIRED")
+    plans = PLAN.plan_full_shards(ids, args.shard_size, batch_prefix=args.prefix or "full")
+    entries = []
+    for plan in plans:
+        item = _plan_meta(plan)
+        doc = plan.document
+        item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"])
+        if args.out_dir:
+            item["path"] = _write_plan(plan, args.out_dir)
+        entries.append(item)
+    return dict(kind="full-shards", shard_total=len(plans), catalog_total=len(ids),
+                plans=entries, script_commit=commit)
+
+
+def series_check(args):
+    """Offline v2 shard and multi-batch series commands. Never opens a credential."""
+    command = args.command
+    commit = worktree_head()
+    if command == "plan":
+        return _plan_command(args, commit)
+    paths = args.archives or []
+    if command == "seal-shard":
+        P.require(args.ledger and args.target, "ARGS_REQUIRED")
+        options = dict(script_commit=commit)
+        if args.shard_id is not None:
+            options["shard_id"] = args.shard_id
+        if args.shard_index is not None:
+            options["shard_index"] = args.shard_index
+        if args.shard_total is not None:
+            options["shard_total"] = args.shard_total
+        if args.index is not None:
+            options["index_path"] = args.index
+        if args.shard_limit is not None:
+            options["shard_limit"] = args.shard_limit
+        reader = B.seal_shard(args.ledger, args.target, **options)
+        try:
+            manifest = reader.manifest
+            return dict(archive=str(Path(args.target)), sha256=reader.sha256,
+                        batch_id=reader.batch_id, shard_id=manifest["shard_id"],
+                        shard_index=manifest["shard_index"], shard_total=manifest["shard_total"],
+                        mode=manifest["mode"], script_commit=commit,
+                        archive_script_commit=manifest["script_commit"],
+                        plan_sha256=manifest["plan_sha256"], attempts=len(reader.attempts),
+                        samples=len(reader.samples),
+                        uncompressed_bytes=manifest["uncompressed_bytes"],
+                        period=manifest["period"])
+        finally:
+            reader.close()
+    if command == "metrics-shard":
+        P.require(len(paths) == 1, "ARGS_REQUIRED")
+        reader = open_v2_archive(paths[0], args.archive_sha)
+        try:
+            return dict(archive=str(Path(paths[0])), archive_sha256=reader.sha256,
+                        batch_id=reader.batch_id, shard_id=reader.shard_id,
+                        shard_index=reader.shard_index, shard_total=reader.shard_total,
+                        mode=reader.mode, script_commit=commit,
+                        archive_script_commit=reader.script_commit,
+                        plan_sha256=reader.plan_sha256, period=reader.manifest["period"],
+                        concurrency=R.concurrency_metrics(reader))
+        finally:
+            reader.close()
+    P.require(command in ("build-series", "audit-series", "rebuild-series"), "UNKNOWN_COMMAND")
+    P.require(bool(paths), "ARCHIVE_REQUIRED")
+    readers = []
+    try:
+        for path in paths:
+            readers.append(open_v2_archive(path))
+        identity = E.series_id(readers)
+        target = Path(args.target) if args.target else E.series_target(identity)
+        if command == "build-series":
+            checksum = E.build_series(readers, target, commit)
+            return dict(target=str(target), manifest_sha256=checksum, series_id=identity,
+                        schema=E.SERIES_SCHEMA, build_commit=commit, script_commit=commit,
+                        included_batches=[dict(batch_id=reader.batch_id,
+                                               archive_sha256=reader.sha256)
+                                          for reader in readers])
+        if command == "audit-series":
+            manifest = E.audit_series(target, readers, args.manifest_sha)
+            return dict(target=str(target), manifest_sha256=B.file_sha(target / E.MANIFEST),
+                        series_id=manifest["series_id"], schema=manifest["schema"],
+                        build_commit=manifest["build_commit"], script_commit=commit,
+                        included_batches=manifest["included_batches"],
+                        records=manifest["records"], logical_sha256=manifest["logical_sha256"],
+                        sqlite_sha256=B.file_sha(target / E.DB))
+        manifest = E.audit_series(target, readers, args.manifest_sha)
+        timed = time.perf_counter()
+        rebuilt = E.rebuild_series(target, readers, manifest)
+        return dict(target=str(target), manifest_sha256=B.file_sha(target / E.MANIFEST),
+                    series_id=manifest["series_id"], build_commit=manifest["build_commit"],
+                    script_commit=commit, records=manifest["records"], rebuilt=rebuilt,
+                    rebuild_seconds=time.perf_counter() - timed)
+    finally:
+        for reader in readers:
+            reader.close()
 
 
 def fts_check(db, bundle, repeat=50):
@@ -98,14 +316,38 @@ def check(args):
 
 def main():
     ap = argparse.ArgumentParser(description="Steam S1 offline evidence and sample checks")
-    ap.add_argument("command", choices=("seal", "metrics", "build", "audit", "rebuild", "find"))
+    ap.add_argument("command", choices=LEGACY_COMMANDS + SERIES_COMMANDS)
     ap.add_argument("--archive-sha", help="Pinned SHA-256 of the evidence ZIP from the receipt")
     ap.add_argument("--manifest-sha", help="Pinned SHA-256 of the sample manifest")
     ap.add_argument("--term", default="farm", help="A literal English word or phrase")
     ap.add_argument("--limit", type=int, default=5)
+    # v2 shard / multi-batch series options (ignored by the legacy commands above).
+    ap.add_argument("--archive", action="append", dest="archives",
+                    help="v2 shard ZIP; repeat in series order for series commands")
+    ap.add_argument("--ledger", help="v2 ledger folder to seal (seal-shard)")
+    ap.add_argument("--target", help="Shard ZIP target (seal-shard) or release directory")
+    ap.add_argument("--index", help="Append-only shard index path (seal-shard)")
+    ap.add_argument("--shard-id", help="Shard id recorded in the v2 manifest")
+    ap.add_argument("--shard-index", type=int, help="1-based shard position")
+    ap.add_argument("--shard-total", type=int, help="Total shards in the batch")
+    ap.add_argument("--shard-limit", type=int, help="Uncompressed shard ceiling in bytes")
+    ap.add_argument("--plan", help="Inspect one existing canonical plan.json offline")
+    ap.add_argument("--catalog", help="JSON file with the AppID list for plan")
+    ap.add_argument("--shard-size", type=int, help="AppIDs per shard for full-shard plans")
+    ap.add_argument("--prefix", help="Batch id prefix for full-shard or bench plans")
+    ap.add_argument("--db", help="Previous SQLite file for incremental planning (read-only)")
+    ap.add_argument("--batch-id", help="Batch id for the incremental plan")
+    ap.add_argument("--retry-batch-id", help="Batch id for the gap-retry plan")
+    ap.add_argument("--gap-filter", help="JSON gap filter object for the retry_gap plan")
+    ap.add_argument("--seeds", help="Three comma-separated seeds for bench plans")
+    ap.add_argument("--size", type=int, help="Items per bench tier")
+    ap.add_argument("--exclude-s1", action="store_true",
+                    help="Exclude the signed S1-local random draw from bench plans")
+    ap.add_argument("--out-dir", help="Directory to write new plan files (never overwrites)")
     args = ap.parse_args()
     try:
-        print(P.packed(check(args)).decode())
+        result = series_check(args) if args.command in SERIES_COMMANDS else check(args)
+        print(P.packed(result).decode())
     except (P.Invalid, KeyError, sqlite3.Error, ValueError, TypeError, OSError,
             zipfile.BadZipFile, subprocess.SubprocessError) as exc:
         reason = exc.args[0] if isinstance(exc, P.Invalid) else type(exc).__name__

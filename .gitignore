@@ -53,3 +53,4 @@ __pycache__/
 !/tests/test_sharded_archive.py
 !/steam/plan.py
 !/tests/test_incremental_series.py
+!/tests/test_scale_offline.py

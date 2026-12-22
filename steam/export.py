@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import csv
+import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -67,6 +69,8 @@ LABELS = {
     "type_gate": "详情验型结果，eligible 为合格，未查与未知分开",
     "decision": "本次处置，admitted 首入，retained 留存，below_threshold 暂未过线，其他见下方",
     "next_queue": "update 存量，new 新项，rescan 复扫，excluded 有证据排除。失败另见 gaps",
+    "catalog_present": "最近一次含完整目录的批次是否见到该 AppID，1 见到，0 未见，空为尚未做过完整目录对比。未见只作疑似下架信号",
+    "catalog_absent_since": "首次在完整目录中未见到的时间，重新出现时清空",
     "first_route": "首次过线渠道，全语言优先，其次英语、简中",
     "first_all": "首次全语言总评数（条）", "first_english": "首次英语总评数（条）",
     "first_schinese": "首次简中总评数（条）", "first_batch": "首次准入或首次见标签的批次",
@@ -140,6 +144,18 @@ def dictionary(db):
         "默认检索联接 default_games。不导出 FTS 内部影子表。",
         "",
     ]
+    if M._schema(db) == M.SCHEMA_V2:
+        sections[0] = "# Steam 累积库字段字典"
+        sections[2] = (f"结构版本 `{M.SCHEMA_V2}`，采集协议 `{PROTOCOL}`。多批分片原包按批准顺序合入，"
+                       "仅限本机复核，未作正式跨项目发布。")
+        sections[-1:-1] = [
+            "- 多批累积库保留全部分片原包的批次与请求。回查原文按 batch_id 与 seq 定位到对应分片原包，"
+            "不能只查第一个包。manifest.json 的 included_batches 按合入顺序记录每片的 batch_id、"
+            "相对归档路径、archive_sha256 与期间。",
+            "- catalog_present 与 catalog_absent_since 只在含完整目录的批次合入后更新。"
+            "1 为最近一次完整目录见到，0 为之后未见，空为尚未做过完整目录对比。"
+            "未见只作疑似下架信号，不删库，不改准入或队列。",
+        ]
     for table, (desc, order) in TABLES.items():
         sections.extend([f"## {table}", "", desc + "。", "", f"导出排序为 `{order}`。", "",
                          "|字段|SQLite 类型|主键序位|说明|", "|---|---|---:|---|"])
@@ -193,6 +209,11 @@ def open_ro(path):
     db = sqlite3.connect(uri, uri=True)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA query_only=ON")
+    # Read-only tuning only; it never changes stored bytes or query results.
+    db.execute("PRAGMA cache_size=-131072")
+    db.execute("PRAGMA mmap_size=536870912")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.execute("PRAGMA threads=4")
     return db
 
 
@@ -437,3 +458,543 @@ def rebuild(root, bundle, manifest):
             db.close()
         return dict(logical_tables=len(TABLES), sqlite_sha256=B.file_sha(copy),
                     byte_identical=B.file_sha(copy) == B.file_sha(root / DB))
+
+
+# ---------------------------------------------------------------------------
+# Multi-batch series (B4): cumulative schema-v2 database from ordered v2 shard
+# archives, cross-package lineage, versioned release directory and offline rebuild.
+# The legacy single-batch functions above are untouched and never call this path.
+# ---------------------------------------------------------------------------
+
+SERIES_SCHEMA = M.SCHEMA_V2
+SERIES_TASK = "local-only-series"
+SERIES_FORMAT = "steam-series-manifest-1"
+SERIES_ID_PREFIX = "steam-series-"
+SERIES_MANIFEST_KEYS = frozenset((
+    "source", "task", "series_format", "schema", "protocol", "series_id", "build_commit",
+    "generated_at", "period", "included_batches", "records", "logical_sha256", "files",
+    "scope"))
+BATCH_RECORD_KEYS = frozenset((
+    "batch_id", "archive", "archive_sha256", "archive_bytes", "period", "mode",
+    "script_commit", "config_sha256", "concurrency", "shard_id", "shard_index",
+    "shard_total", "plan_sha256", "schema"))
+
+
+def _series_expected_files():
+    return {DB, DICTIONARY} | {f"csv/{name}.csv" for name in TABLES}
+
+
+def _archive_ref(path):
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(L.BASE.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def _bundle_batch_id(bundle):
+    manifest = bundle.manifest
+    batch = manifest.get("batch_id") if isinstance(manifest, dict) else None
+    P.require(isinstance(batch, str) and bool(batch) and batch == bundle.control.get("run"),
+              "BATCH_ID")
+    return batch
+
+
+def series_id(bundles):
+    """Stable release identity derived only from the ordered (batch_id, archive_sha256)."""
+    pairs = []
+    for bundle in bundles:
+        manifest = bundle.manifest
+        P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
+                  "SERIES_V2_ONLY")
+        P.require(isinstance(bundle.sha256, str) and bool(re.fullmatch("[0-9a-f]{64}", bundle.sha256)),
+                  "ARCHIVE_HASH")
+        pairs.append([_bundle_batch_id(bundle), bundle.sha256])
+    P.require(bool(pairs), "SERIES_EMPTY")
+    return SERIES_ID_PREFIX + P.digest(P.packed(pairs))[:16]
+
+
+def series_target(release_id, base=None):
+    """Default versioned release directory: ``交付/Steam_累积_<series_id>``."""
+    P.require(isinstance(release_id, str) and
+              bool(re.fullmatch(r"steam-series-[0-9a-f]{16}", release_id)), "SERIES_ID")
+    root = L.BASE if base is None else Path(base)
+    return root / "交付" / f"Steam_累积_{release_id}"
+
+
+def _ordered_bundles(bundles):
+    """Validate v2 shard readers, unique batch ids, non-overlapping chronological order."""
+    ordered, seen = [], {}
+    for bundle in list(bundles):
+        manifest = bundle.manifest
+        P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
+                  "SERIES_V2_ONLY")
+        batch = _bundle_batch_id(bundle)
+        P.require(isinstance(bundle.sha256, str) and
+                  bool(re.fullmatch("[0-9a-f]{64}", bundle.sha256)), "ARCHIVE_HASH")
+        path = Path(bundle.path)
+        P.require(path.is_file(), "ARCHIVE_MISSING")
+        P.require(B.file_sha(path) == bundle.sha256, "ARCHIVE_HASH")
+        P.require(batch not in seen, "BATCH_CONFLICT")
+        seen[batch] = bundle
+        ordered.append(bundle)
+    P.require(bool(ordered), "SERIES_EMPTY")
+    for previous, current in zip(ordered, ordered[1:]):
+        P.require(float(current.control["started"]) >= float(previous.control["stopped"]),
+                  "OUT_OF_ORDER")
+    return ordered, seen
+
+
+def _verified_series(bundles):
+    """Independently re-verify every shard archive (streaming) before an audit or replay."""
+    items = list(bundles)
+    P.require(bool(items), "SERIES_EMPTY")
+    fresh = []
+    try:
+        for bundle in items:
+            manifest = bundle.manifest
+            P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
+                      "SERIES_V2_ONLY")
+            path = Path(bundle.path)
+            P.require(path.is_file(), "ARCHIVE_MISSING")
+            fresh.append(B.verify_bundle(path, bundle.sha256))
+        return _ordered_bundles(fresh)
+    except BaseException:
+        for reader in fresh:
+            reader.close()
+        raise
+
+
+def _batch_record(bundle):
+    manifest, control = bundle.manifest, bundle.control
+    return dict(batch_id=manifest["batch_id"], archive=_archive_ref(bundle.path),
+                archive_sha256=bundle.sha256, archive_bytes=Path(bundle.path).stat().st_size,
+                period=[P.iso(control["started"]), P.iso(control["stopped"])],
+                mode=manifest["mode"], script_commit=manifest["script_commit"],
+                config_sha256=manifest["config_sha256"], concurrency=manifest["concurrency"],
+                shard_id=manifest["shard_id"], shard_index=manifest["shard_index"],
+                shard_total=manifest["shard_total"], plan_sha256=manifest["plan_sha256"],
+                schema=SERIES_SCHEMA)
+
+
+def _compare_batches(stored, expected):
+    P.require(isinstance(stored, list) and len(stored) == len(expected), "SERIES_BATCHES")
+    for left, right in zip(stored, expected):
+        P.require(isinstance(left, dict) and set(left) == BATCH_RECORD_KEYS and
+                  left.get("batch_id") == right["batch_id"], "SERIES_BATCHES")
+        P.require(left.get("archive_sha256") == right["archive_sha256"], "BATCH_CONFLICT")
+        P.require(left == right, "SERIES_BATCHES")
+
+
+def _check_batches(db, bundle_map):
+    rows = db.execute("""SELECT batch_id,source,schema_version,protocol,source_commit,
+                                archive_sha256,started_at,stopped_at,outcome
+                         FROM batches ORDER BY batch_id""").fetchall()
+    P.require({row["batch_id"] for row in rows} == set(bundle_map), "SERIES_BATCHES")
+    for row in rows:
+        bundle = bundle_map[row["batch_id"]]
+        control, manifest = bundle.control, bundle.manifest
+        header = (row["batch_id"], "Steam", SERIES_SCHEMA, PROTOCOL, manifest["script_commit"],
+                  bundle.sha256, P.iso(control["started"]), P.iso(control["stopped"]),
+                  control["status"])
+        P.require(tuple(row) == header, "BATCH_CONFLICT")
+
+
+def _link_attempt(indexes, batch_id, seq, code):
+    P.require(isinstance(batch_id, str) and batch_id in indexes, code)
+    P.require(type(seq) is int and seq in indexes[batch_id], code)
+    return indexes[batch_id][seq]
+
+
+def check_lineage_series(db, bundle_map):
+    """Trace every stored reference to its physical input in the owning shard archive.
+
+    ``bundle_map`` maps each ``batch_id`` to its verified lazy shard reader. Requests,
+    admissions evidence, details, texts, reviews, tags, aliases and stage pointers are
+    all looked up by ``(batch_id, seq)`` instead of a single bundle's attempt list.
+    """
+    P.require(isinstance(bundle_map, dict) and bool(bundle_map), "SERIES_EMPTY")
+    P.require(set(bundle_map) == {_bundle_batch_id(b) for b in bundle_map.values()},
+              "SERIES_BATCHES")
+    indexes = {}
+    for batch, bundle in bundle_map.items():
+        table = {}
+        for attempt in bundle.attempts:
+            P.require(attempt["seq"] not in table, "ATTEMPT_SEQUENCE")
+            table[attempt["seq"]] = attempt
+        indexes[batch] = table
+    _check_batches(db, bundle_map)
+
+    for row in db.execute("SELECT * FROM registry ORDER BY appid"):
+        if row["catalog_seq"] is None:
+            P.require(row["directory_name"] is None and row["catalog_row"] is None and
+                      row["last_modified"] is None and row["price_change_number"] is None,
+                      "DIRECTORY_PROOF")
+            continue
+        matched = False
+        for bundle in bundle_map.values():
+            item = bundle.catalog.get(row["appid"])
+            if item is not None and row["directory_name"] == item.get("name") and \
+                    row["catalog_seq"] == item.get("seq") and \
+                    row["catalog_row"] == item.get("position") and \
+                    row["last_modified"] == item.get("last_modified") and \
+                    row["price_change_number"] == item.get("price_change_number"):
+                matched = True
+                break
+        P.require(matched, "DIRECTORY_PROOF")
+
+    stored_requests = db.execute("SELECT * FROM requests ORDER BY batch_id,seq").fetchall()
+    expected_requests = sum(len(bundle.attempts) for bundle in bundle_map.values())
+    P.require(len(stored_requests) == expected_requests, "REQUEST_SIZE")
+    seen_requests = set()
+    for item in stored_requests:
+        batch = item["batch_id"]
+        attempt = _link_attempt(indexes, batch, item["seq"], "REQUEST_PROOF")
+        key = (batch, item["seq"])
+        P.require(key not in seen_requests, "REQUEST_PROOF")
+        seen_requests.add(key)
+        P.require(all(item[k] == attempt[k] for k in ("seq", "cohort", "appid", "stage",
+                  "arg", "http", "wire_bytes")) and item["failure"] == attempt["error"] and
+                  item["attempt"] == attempt["try_no"] and
+                  item["member"] == attempt["artifact"] and
+                  item["member_sha256"] == attempt["sha256"] and
+                  item["finished_at"] == P.iso(attempt["finished"]) and
+                  item["wire_sha256"] == attempt["wire_sha"], "REQUEST_PROOF")
+    P.require(len(seen_requests) == expected_requests, "REQUEST_SIZE")
+
+    for row in db.execute("SELECT * FROM admissions ORDER BY appid"):
+        evidence = P.parse_json(row["first_evidence"].encode())
+        appid = row["appid"]
+        P.require(isinstance(evidence, dict) and set(evidence) <= {*P.LANGS, "detail"} and
+                  {"all", "detail"} <= set(evidence) and row["first_batch"] in bundle_map,
+                  "FIRST_PROOF")
+        for key, source in evidence.items():
+            P.require(isinstance(source, dict) and "at" in source, "FIRST_REF")
+            source_batch = source.get("batch_id", row["first_batch"])
+            P.require(source_batch in bundle_map, "FIRST_REF")
+            attempt = _link_attempt(indexes, source_batch, source.get("seq"), "FIRST_REF")
+            P.require(attempt["appid"] == appid and not attempt["error"] and
+                      P.iso(attempt["finished"]) == source["at"], "FIRST_REF")
+            if source_batch == row["first_batch"]:
+                P.require(attempt["cohort"] == row["first_cohort"], "FIRST_REF")
+            data = bundle_map[source_batch].body(attempt)
+            if key == "detail":
+                detail = P.details(data, appid)
+                P.require(attempt["stage"] == "detail" and detail["type"] == "game" and
+                          source.get("gate") == "eligible" and
+                          source["release"] == detail["release_date"] and
+                          P.type_gate(detail, date.fromisoformat(source["at"][:10])) == "eligible",
+                          "FIRST_TYPE")
+            else:
+                counts = P.summary(data)
+                P.require(attempt["stage"] == "review" and attempt["arg"] == key and
+                          counts == source["counts"] and counts["total_reviews"] == row["first_" + key],
+                          "FIRST_COUNTS")
+        totals = [row["first_" + k] for k in P.LANGS]
+        P.require(all((k in evidence) == (n is not None) for k, n in zip(P.LANGS, totals)) and
+                  row["first_route"] == P.admission(*totals) and row["first_at"] ==
+                  max(evidence[k]["at"] for k in ("detail", "all", row["first_route"])),
+                  "FIRST_ROUTE")
+
+    for r in db.execute("""SELECT d.*, a.appid AS admitted FROM details d
+                           LEFT JOIN admissions a ON a.appid=d.appid ORDER BY d.appid"""):
+        appid = r["appid"]
+        attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "DETAIL_REF")
+        P.require(attempt["appid"] == appid and attempt["stage"] == "detail" and
+                  not attempt["error"], "DETAIL_REF")
+        P.require(r["checked_at"] == P.iso(attempt["finished"]), "DETAIL_REF")
+        d = P.details(bundle_map[r["batch_id"]].body(attempt), appid)
+        rel = d.get("release_date") if isinstance(d.get("release_date"), dict) else {}
+        parsed = P.parse_release(rel.get("date"))
+        P.require(r["app_type"] == d["type"] and r["release_raw"] == rel.get("date") and
+                  r["release_iso"] == (parsed.isoformat() if parsed else None), "DETAIL_PROOF")
+        if r["admitted"] is None:
+            continue
+        for key in ("developers", "publishers"):
+            names = [tuple(x) for x in db.execute("""SELECT ordinal,name FROM companies
+                      WHERE appid=? AND role=? ORDER BY ordinal""", (appid, key))]
+            P.require(names == list(enumerate(d.get(key) or [], 1)), "COMPANY_PROOF")
+        for key in ("genres", "categories"):
+            labels = [tuple(x) for x in db.execute("""SELECT ordinal,official_id,label FROM classifications
+                       WHERE appid=? AND kind=? ORDER BY ordinal""", (appid, key))]
+            P.require(labels == [(i, str(x["id"]), x["description"])
+                                 for i, x in enumerate(d.get(key, []), 1)],
+                      "CLASSIFICATION_PROOF")
+
+    for t in db.execute("SELECT * FROM texts ORDER BY appid,field"):
+        attempt = _link_attempt(indexes, t["batch_id"], t["seq"], "TEXT_REF")
+        P.require(attempt["appid"] == t["appid"] and attempt["stage"] == "detail" and
+                  not attempt["error"], "TEXT_REF")
+        P.require(t["verified_at"] == P.iso(attempt["finished"]), "TEXT_REF")
+        doc = P.details(bundle_map[t["batch_id"]].body(attempt), t["appid"])
+        P.require(doc.get(t["field"]) == t["raw_html"] and
+                  t["plain_text"] == M.plain(t["raw_html"]) and
+                  t["source_pointer"] == f"/{t['appid']}/data/{t['field']}", "TEXT_EVIDENCE")
+
+    for r in db.execute("SELECT * FROM reviews ORDER BY appid,language"):
+        attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "COUNTS_EVIDENCE")
+        P.require(attempt["stage"] == "review" and attempt["appid"] == r["appid"] and
+                  attempt["arg"] == r["language"] and not attempt["error"], "COUNTS_EVIDENCE")
+        P.require(r["measured_at"] == P.iso(attempt["finished"]), "COUNTS_EVIDENCE")
+        P.require(P.summary(bundle_map[r["batch_id"]].body(attempt)) ==
+                  dict(total_reviews=r["total"], total_positive=r["positive"],
+                       total_negative=r["negative"]), "COUNTS_EVIDENCE")
+
+    for s in db.execute("SELECT * FROM stage_status ORDER BY appid,stage,arg"):
+        P.require(s["batch_id"] in bundle_map, "STATUS_REF")
+        if s["status"] == "NOT_STARTED":
+            P.require(s["seq"] is None and s["failure"] == "NOT_STARTED", "STATUS_REF")
+        else:
+            attempt = _link_attempt(indexes, s["batch_id"], s["seq"], "STATUS_REF")
+            P.require(attempt["appid"] == s["appid"] and attempt["stage"] == s["stage"] and
+                      attempt["arg"] == s["arg"] and
+                      s["checked_at"] == P.iso(attempt["finished"]), "STATUS_REF")
+            P.require((s["status"] == "OK") == (not attempt["error"]), "STATUS_REF")
+            P.require(s["failure"] == attempt["error"], "STATUS_REF")
+        if s["last_good_seq"] is not None:
+            good = _link_attempt(indexes, s["last_good_batch"], s["last_good_seq"], "STATUS_REF")
+            P.require(good["appid"] == s["appid"] and good["stage"] == s["stage"] and
+                      good["arg"] == s["arg"] and not good["error"] and
+                      s["last_good_at"] == P.iso(good["finished"]), "STATUS_REF")
+        else:
+            P.require(s["last_good_batch"] is None and s["last_good_at"] is None, "STATUS_REF")
+
+    for r in db.execute("SELECT * FROM tags ORDER BY appid,tag"):
+        attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "TAG_REF")
+        P.require(attempt["appid"] == r["appid"] and attempt["stage"] == "html" and
+                  not attempt["error"], "TAG_REF")
+        P.require(r["last_seen_at"] == P.iso(attempt["finished"]), "TAG_REF")
+        tags = P.store_tags(bundle_map[r["batch_id"]].body(attempt), r["appid"])
+        P.require(r["tag"] in tags, "TAG_REF")
+    for r in db.execute("""SELECT appid,last_good_batch,last_good_seq FROM stage_status
+                            WHERE stage='html' AND last_good_batch IS NOT NULL
+                              AND last_good_seq IS NOT NULL ORDER BY appid"""):
+        attempt = _link_attempt(indexes, r["last_good_batch"], r["last_good_seq"], "TAGS_EVIDENCE")
+        actual = [(x[0], x[1]) for x in db.execute("""SELECT tag_rank,tag FROM tags
+                   WHERE appid=? AND active=1 ORDER BY tag_rank""", (r["appid"],))]
+        P.require(actual == list(enumerate(
+            P.store_tags(bundle_map[r["last_good_batch"]].body(attempt), r["appid"]), 1)),
+            "TAGS_EVIDENCE")
+
+    for r in db.execute("SELECT * FROM aliases ORDER BY appid,origin,name"):
+        P.require(r["batch_id"] in bundle_map and r["origin"] in ("directory", "appdetails"),
+                  "ALIAS_REF")
+        bundle = bundle_map[r["batch_id"]]
+        if r["origin"] == "appdetails":
+            attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "ALIAS_REF")
+            P.require(attempt["appid"] == r["appid"] and attempt["stage"] == "detail" and
+                      not attempt["error"] and r["last_seen_at"] == P.iso(attempt["finished"]) and
+                      r["first_seen_at"] <= r["last_seen_at"], "ALIAS_REF")
+            data = P.details(bundle.body(attempt), r["appid"])
+            P.require(data.get("name") == r["name"], "ALIAS_REF")
+        else:
+            item = bundle.catalog.get(r["appid"])
+            attempt = indexes[r["batch_id"]].get(r["seq"]) if r["seq"] is not None else None
+            P.require(item is not None and item.get("name") == r["name"] and
+                      r["seq"] == item.get("seq") and attempt is not None and
+                      attempt["stage"] == "catalog" and not attempt["error"] and
+                      r["last_seen_at"] == P.iso(attempt["finished"]) and
+                      r["first_seen_at"] <= r["last_seen_at"], "ALIAS_REF")
+
+    for r in db.execute("SELECT DISTINCT batch_id FROM observations ORDER BY batch_id"):
+        P.require(r["batch_id"] in bundle_map, "OBSERVATION_REF")
+
+
+def check_links_series(db, bundle_map):
+    """Structural and cross-package lineage checks for a cumulative schema-v2 database."""
+    P.require(isinstance(bundle_map, dict) and bool(bundle_map), "SERIES_EMPTY")
+    P.require(M._schema(db) == SERIES_SCHEMA, "SERIES_SCHEMA")
+    P.require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "SQLITE_INTEGRITY")
+    P.require(not db.execute("PRAGMA foreign_key_check").fetchall(), "SQLITE_FOREIGN_KEY")
+    expected_ids, expected_obs, expected_requests = set(), 0, 0
+    for bundle in bundle_map.values():
+        expected_ids.update(s["appid"] for s in bundle.samples)
+        expected_obs += len({(s["cohort"], s["appid"]) for s in bundle.samples})
+        expected_requests += len(bundle.attempts)
+    P.require({r[0] for r in db.execute("SELECT appid FROM registry")} == expected_ids,
+              "SERIES_REGISTRY_IDS")
+    P.require(db.execute("SELECT count(*) FROM requests").fetchone()[0] == expected_requests,
+              "REQUEST_SIZE")
+    P.require(db.execute("SELECT count(*) FROM observations").fetchone()[0] == expected_obs,
+              "OBSERVATION_SIZE")
+    P.require(db.execute("SELECT count(*) FROM registry").fetchone()[0] == len(expected_ids),
+              "REGISTRY_SIZE")
+    P.require(db.execute("SELECT count(*) FROM admissions").fetchone()[0] ==
+              db.execute("SELECT count(*) FROM games").fetchone()[0], "GAME_SIZE")
+    P.require(not db.execute("""SELECT appid FROM review_state WHERE count_state='NO_REVIEWS'
+                              AND (total!=0 OR positive_rate IS NOT NULL)""").fetchone(), "ZERO")
+    P.require(not db.execute("""SELECT appid FROM admissions WHERE
+                    first_route='all' AND first_all<200 OR
+                    first_route='english' AND coalesce(first_english,0)<100 OR
+                    first_route='schinese' AND coalesce(first_schinese,0)<100""").fetchone(),
+              "BAD_ADMISSION")
+    check_lineage_series(db, bundle_map)
+    indexed = (tuple(row) for row in db.execute("SELECT rowid,* FROM game_fts ORDER BY rowid"))
+    P.require(list(indexed) == list(M.index_rows(db)), "FTS_CONTENTS")
+    return {k: db.execute(f"SELECT count(*) FROM {k}").fetchone()[0] for k in TABLES}
+
+
+def make_series_db(path, bundles):
+    """Create a cumulative schema-v2 database from ordered verified v2 shards."""
+    ordered, bundle_map = _ordered_bundles(bundles)
+    path = Path(path)
+    P.require(not path.exists(), "EXISTING_DATABASE")
+    db = sqlite3.connect(path)
+    try:
+        db.execute("PRAGMA synchronous=FULL")
+        M.initialize(db, schema=SERIES_SCHEMA)
+        for bundle in ordered:
+            M.apply_bundle(db, bundle, reindex_after=False)
+            control = bundle.control
+            if int(control.get("fetch_catalog") or 0) == 1 and control["status"] == "DONE":
+                present = sorted(bundle.catalog)
+                P.require(bool(present), "CATALOG_EMPTY")
+                M.apply_catalog_snapshot(db, _bundle_batch_id(bundle),
+                                         P.iso(control["stopped"]), present)
+        M.reindex(db)
+        with db:
+            db.execute(GAPS_SQL)
+        db.commit()
+        return check_links_series(db, bundle_map)
+    finally:
+        db.close()
+
+
+def prepare_series(root, ordered, bundle_map, code_commit):
+    root = Path(root)
+    P.require(not root.exists(), "OUTPUT_EXISTS")
+    root.mkdir()
+    csv_dir = root / "csv"
+    csv_dir.mkdir()
+    counts = make_series_db(root / DB, ordered)
+    inventory = [file_record(root / DB, root, counts["games"], "SQLite; rows=games")]
+    db = open_ro(root / DB)
+    try:
+        (root / DICTIONARY).write_bytes(dictionary(db))
+        inventory.append(file_record(root / DICTIONARY, root, len(TABLES), "table_dictionary"))
+        for table in TABLES:
+            path = csv_dir / f"{table}.csv"
+            n = write_table(db, table, path)
+            P.require(n == counts[table], "EXPORT_COUNT")
+            inventory.append(file_record(path, root, n, "csv"))
+        table_hashes = rows_digest(db)
+    finally:
+        db.close()
+    metadata = dict(
+        source="Steam", task=SERIES_TASK, series_format=SERIES_FORMAT, schema=SERIES_SCHEMA,
+        protocol=PROTOCOL, series_id=series_id(ordered), build_commit=code_commit,
+        generated_at=P.iso(time.time()),
+        period=[P.iso(ordered[0].control["started"]), P.iso(ordered[-1].control["stopped"])],
+        included_batches=[_batch_record(b) for b in ordered], records=counts,
+        logical_sha256=table_hashes, files=inventory,
+        scope="Local multi-batch accumulation only. No formal acceptance or release.")
+    (root / MANIFEST).write_bytes(P.packed(metadata))
+    checksum = B.file_sha(root / MANIFEST)
+    (root / DETACHED).write_text(f"{checksum}  {MANIFEST}\n", encoding="utf-8", newline="\n")
+    return checksum
+
+
+def build_series(bundles, target_dir, code_commit):
+    """Build a versioned cumulative release in staging, audit it, then move it into place.
+
+    An existing target directory is never overwritten (``ALREADY_BUILT``).
+    """
+    P.require(isinstance(code_commit, str) and bool(re.fullmatch("[0-9a-f]{40}", code_commit)),
+              "BUILD_COMMIT")
+    ordered, bundle_map = _ordered_bundles(bundles)
+    target = Path(target_dir)
+    P.require(not target.exists(), "ALREADY_BUILT")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging_root = Path(tempfile.mkdtemp(prefix="S4_series_", dir=target.parent))
+    stage = staging_root / "series"
+    try:
+        sha = prepare_series(stage, ordered, bundle_map, code_commit)
+        audit_series(stage, ordered, sha)
+        stage.rename(target)
+    except BaseException:
+        shutil.rmtree(staging_root, ignore_errors=True)
+        raise
+    shutil.rmtree(staging_root, ignore_errors=True)
+    return sha
+
+
+def audit_series(target_dir, bundles, expected_manifest=None):
+    """Independently audit a cumulative release against fresh streaming shard verification."""
+    root = Path(target_dir)
+    P.require(root.is_dir(), "SERIES_MISSING")
+    ordered, bundle_map = _verified_series(bundles)
+    try:
+        actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+        P.require(actual == _series_expected_files() | {MANIFEST, DETACHED}, "SERIES_FILES")
+        P.require(all((root / f).resolve() == root.resolve() / f for f in actual), "LINK")
+        checksum = B.file_sha(root / MANIFEST)
+        P.require((root / DETACHED).read_text(encoding="utf-8").split() == [checksum, MANIFEST]
+                  and (expected_manifest is None or expected_manifest == checksum),
+                  "MANIFEST_HASH")
+        m = P.parse_json((root / MANIFEST).read_bytes())
+        P.require(isinstance(m, dict) and set(m) == SERIES_MANIFEST_KEYS, "SERIES_VERSION")
+        P.require(m["source"] == "Steam" and m["task"] == SERIES_TASK and
+                  m["series_format"] == SERIES_FORMAT and m["schema"] == SERIES_SCHEMA and
+                  m["protocol"] == PROTOCOL, "SERIES_VERSION")
+        P.require(isinstance(m["build_commit"], str) and
+                  bool(re.fullmatch("[0-9a-f]{40}", m["build_commit"])), "SERIES_VERSION")
+        _compare_batches(m["included_batches"], [_batch_record(b) for b in ordered])
+        P.require(m["series_id"] == series_id(ordered), "SERIES_VERSION")
+        P.require(m["period"] == [P.iso(ordered[0].control["started"]),
+                                  P.iso(ordered[-1].control["stopped"])], "SERIES_PERIOD")
+        records = {f["file"]: f for f in m["files"]}
+        P.require(len(records) == len(m["files"]) and
+                  set(records) == _series_expected_files(), "SERIES_INVENTORY")
+        for name, item in records.items():
+            path = root / name
+            P.require(path.stat().st_size == item["bytes"] and
+                      B.file_sha(path) == item["sha256"], "FILE_HASH_" + name)
+        db = open_ro(root / DB)
+        try:
+            counts = check_links_series(db, bundle_map)
+            P.require(counts == m["records"] and rows_digest(db) == m["logical_sha256"],
+                      "LOGICAL_HASH")
+            P.require(records[DB]["rows"] == counts["games"] and
+                      records[DICTIONARY]["rows"] == len(TABLES), "METADATA_COUNTS")
+            P.require((root / DICTIONARY).read_bytes() == dictionary(db), "DICTIONARY")
+            for table in TABLES:
+                key = f"csv/{table}.csv"
+                P.require(csv_matches(db, table, root / key) == records[key]["rows"] ==
+                          counts[table], "CSV_SIZE_" + table)
+        finally:
+            db.close()
+        return m
+    finally:
+        for reader in ordered:
+            reader.close()
+
+
+def rebuild_series(target_dir, bundles, manifest=None):
+    """Rebuild the cumulative database from an empty file and compare to the release."""
+    root = Path(target_dir)
+    ordered, _ = _ordered_bundles(bundles)
+    if manifest is None:
+        P.require((root / MANIFEST).is_file(), "SERIES_MISSING")
+        manifest = P.parse_json((root / MANIFEST).read_bytes())
+    P.require(isinstance(manifest, dict) and set(manifest) == SERIES_MANIFEST_KEYS and
+              manifest.get("schema") == SERIES_SCHEMA and
+              manifest.get("series_format") == SERIES_FORMAT, "SERIES_VERSION")
+    P.require(manifest["series_id"] == series_id(ordered), "SERIES_VERSION")
+    _compare_batches(manifest["included_batches"], [_batch_record(b) for b in ordered])
+    scratch = L.BASE / "_scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="S4_replay_", dir=scratch) as tmp:
+        copy = Path(tmp) / DB
+        counts = make_series_db(copy, ordered)
+        db = open_ro(copy)
+        try:
+            P.require(counts == manifest["records"] and
+                      rows_digest(db) == manifest["logical_sha256"], "REBUILD")
+            for table in TABLES:
+                csv_matches(db, table, root / "csv" / f"{table}.csv")
+            P.require((root / DICTIONARY).read_bytes() == dictionary(db), "REBUILD_DICTIONARY")
+        finally:
+            db.close()
+        sqlite_sha = B.file_sha(copy)
+        return dict(logical_tables=len(TABLES), sqlite_sha256=sqlite_sha,
+                    byte_identical=sqlite_sha == B.file_sha(root / DB))

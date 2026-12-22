@@ -1,0 +1,894 @@
+"""B4 offline tests: multi-batch series build, cross-package lineage, R8 and scale.
+
+Everything uses synthetic v2 ledgers and archives in temporary folders under
+``_scratch``. No network, no credentials, no writes to the real S1-local ledger,
+``归档/`` or ``交付/``. The heavy ~28k full-scale benchmark runs only when the
+environment variable ``RV_RUN_SCALE_OFFLINE=1`` is set.
+"""
+import hashlib
+import json
+import os
+import random
+import shutil
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from steam import PROTOCOL
+from steam import batch as BATCH
+from steam import export as E
+from steam import ledger as L
+from steam import model as M
+from steam import package as B
+from steam import plan as PLAN
+from steam import protocol as P
+from steam import report as R
+
+T1 = "2026-11-30T00:00:00Z"
+T2 = "2026-12-01T00:00:00Z"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+
+def epoch(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+E1, E2 = epoch(T1), epoch(T2)
+
+
+def config_dict(batch_id, **overrides):
+    base = dict(
+        batch_id=batch_id, mode="bench", valid_from_utc="2020-01-01T00:00:00Z",
+        valid_until_utc="2035-01-01T00:00:00Z", max_calls=200, window_seconds=3600,
+        reserve_seconds=45, concurrency=1, review_min_gap_s=0.05, store_min_gap_s=0.05,
+        interrupt_at=None, plan_path=None, plan_sha256=None, fetch_catalog=False,
+        include_anchors=False)
+    base.update(overrides)
+    return base
+
+
+def review_wire(total, positive=None):
+    positive = total if positive is None else positive
+    return P.packed({"response": {"query_summary": {
+        "total_reviews": total, "total_positive": positive,
+        "total_negative": total - positive}}})
+
+
+def detail_wire(appid, name="A Cottage", released="12 Jan 2015", kind="game", soon=False):
+    data = dict(
+        steam_appid=appid, type=kind,
+        release_date=dict(date=released, coming_soon=soon), name=name,
+        short_description="An old farm.", about_the_game="<p>Explore a <b>farm</b>.</p>",
+        detailed_description="Repair the house near the farm.",
+        developers=["Studio"], publishers=["Company"], required_age="0",
+        genres=[dict(id="1", description="Adventure")],
+        categories=[dict(id=8, description="Single-player")])
+    return P.packed({str(appid): {"success": True, "data": data}})
+
+
+def html_wire(appid, tags=("Cozy",)):
+    body = "".join(f'<a class="app_tag"> {tag} </a>' for tag in tags)
+    return (f'<html lang="en"><title>Synthetic</title><link rel="canonical" '
+            f'href="https://{P.STORE}/app/{appid}/Synthetic/">'
+            f'<div class="popular_tags">{body}</div></html>').encode("utf-8")
+
+
+def simulate(folder, cfg, respond, limit=10000):
+    """Deterministic single-thread emulation of ``collect.work_batch`` on a v2 ledger."""
+    db = L.connect(folder)
+    try:
+        c = L.head(db)
+        width, start, mono0 = c["seq_width"], c["started"], c["mono"]
+        t = start
+        worker = L.worker_start(db, t)
+        pending_events = []
+        outcome = None
+        for _ in range(limit):
+            due = sorted((item for item in pending_events if item[0] <= t + 1e-12),
+                         key=lambda item: (item[0], item[1]))
+            for item in due:
+                L.finish(db, folder, item[2])
+                pending_events.remove(item)
+            stop = L.check_limits(db, t, mono0 + (t - start)) or L.halt_reason(db)
+            if stop:
+                outcome = stop
+                break
+            head = L.head(db)
+            pending = head["pending"]
+            if not pending_events and pending == 0:
+                outcome = "DONE"
+                break
+            free = cfg.concurrency - len(pending_events)
+            ready, wait = [], None
+            if free > 0:
+                ready, wait, pending = L.pick_many(db, t, free)
+            if ready:
+                for row, gap in ready:
+                    seq = L.reserve(db, row, worker, t, mono0 + (t - start), gap, pending)
+                    plan = respond(dict(row))
+                    latency = float(plan.get("latency", 0.0))
+                    finish = t + latency
+                    status = plan.get("status", 200)
+                    if status != 200:
+                        ev = L.event(seq, finish, status, f"HTTP_{status}", plan.get("retry"))
+                        L.save(folder, ev, None, width=width)
+                    else:
+                        wire = plan["wire"]
+                        result, body = P.decode(row["stage"], row["appid"], row["arg"],
+                                                wire, finish)
+                        ev = L.event(seq, finish, 200, result=result, wire=wire)
+                        L.save(folder, ev, body, width=width)
+                    pending_events.append((finish, seq, ev))
+                continue
+            if not pending_events:
+                if wait is None:
+                    outcome = "CHECK"
+                    break
+                t += max(wait, 1e-6)
+                continue
+            candidates = [item[0] for item in pending_events]
+            if wait is not None:
+                candidates.append(t + wait)
+            nxt = min(candidates)
+            if nxt <= t:
+                nxt = t + 1e-6
+            t = nxt
+        end_time = t
+        if pending_events:
+            end_time = max(end_time, max(item[0] for item in pending_events))
+        for _, _, ev in sorted(pending_events, key=lambda item: (item[0], item[1])):
+            L.finish(db, folder, ev)
+        if outcome is None:
+            outcome = "CHECK"
+        L.worker_stop(db, worker, outcome, end_time)
+        return outcome
+    finally:
+        db.close()
+
+
+def respond_fixture01(job):
+    appid, stage = job["appid"], job["stage"]
+    if stage == "review":
+        counts = {900001: (150, 100, 20), 900002: (220, 120, 30),
+                  900003: (50, 40, 10)}[appid]
+        return dict(latency=0.0, wire=review_wire(counts[P.LANGS.index(job["arg"])]))
+    if stage == "detail":
+        names = {900001: "A Cottage", 900002: "Second Farm", 900003: "Tiny Seed"}
+        return dict(latency=0.0, wire=detail_wire(appid, name=names[appid]))
+    if stage == "html":
+        tags = {900001: ("Cozy",), 900002: ("Cozy", "Town")}.get(appid, ("Tiny",))
+        return dict(latency=0.0, wire=html_wire(appid, tags))
+    raise AssertionError(stage)
+
+
+def respond_fixture02(job):
+    appid, stage = job["appid"], job["stage"]
+    if stage == "review":
+        counts = {900001: (80, 50, 5), 900004: (205, 110, 25)}[appid]
+        return dict(latency=0.0, wire=review_wire(counts[P.LANGS.index(job["arg"])]))
+    if stage == "detail":
+        names = {900001: "New Title", 900004: "Fresh Start"}
+        released = {900001: "12 Jan 2015", 900004: "03 Mar 2021"}[appid]
+        return dict(latency=0.0, wire=detail_wire(appid, name=names[appid], released=released))
+    if stage == "html":
+        tags = {900001: ("Indie",), 900004: ("Cozy", "City"),
+                900002: ("Town", "Market")}[appid]
+        return dict(latency=0.0, wire=html_wire(appid, tags))
+    raise AssertionError(stage)
+
+
+def respond_alt01(job):
+    """Same batch_id fixture-01 later in time with different content and digest."""
+    appid, stage = job["appid"], job["stage"]
+    assert appid == 900009
+    if stage == "review":
+        counts = (210, 120, 30)
+        return dict(latency=0.0, wire=review_wire(counts[P.LANGS.index(job["arg"])]))
+    if stage == "detail":
+        return dict(latency=0.0, wire=detail_wire(appid, name="Alternate Title"))
+    if stage == "html":
+        return dict(latency=0.0, wire=html_wire(appid, ("Alt",)))
+    raise AssertionError(stage)
+
+
+def make_package(folder, target, batch_id, start, cohorts, respond):
+    cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id=batch_id))
+    folder = Path(folder)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    L.create(folder, start, 0.0, config=cfg)
+    db = L.connect(folder)
+    try:
+        with db:
+            for cohort, ids, options in cohorts:
+                L.add_sample(db, cohort, ids, **options)
+    finally:
+        db.close()
+    outcome = simulate(folder, cfg, respond)
+    if outcome != "DONE":
+        raise AssertionError(f"fixture {batch_id} ended {outcome}")
+    return B.seal_shard(folder, target, script_commit=COMMIT)
+
+
+class R8Series(unittest.TestCase):
+    """R8: two sealed v2 shard archives -> cumulative v2 library -> replay/tamper/rebuild."""
+
+    @classmethod
+    def setUpClass(cls):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        cls.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.root = Path(cls.tmp.name)
+        cls.pkg1_zip = cls.root / "fixture-01.zip"
+        cls.pkg1_folder = cls.root / "ledger-fixture-01"
+        cls.pkg1 = make_package(
+            cls.pkg1_folder, cls.pkg1_zip, "fixture-01", E1,
+            [("bench_c1", [900001, 900002, 900003], {})], respond_fixture01)
+        cls.addClassCleanup(cls.pkg1.close)
+        cls.pkg2_zip = cls.root / "fixture-02.zip"
+        cls.pkg2_folder = cls.root / "ledger-fixture-02"
+        cls.pkg2 = make_package(
+            cls.pkg2_folder, cls.pkg2_zip, "fixture-02", E2,
+            [("update", [900001], {}), ("new", [900004], {}),
+             ("retry_gap", [900002], {"target_stages": ["html"]})], respond_fixture02)
+        cls.addClassCleanup(cls.pkg2.close)
+
+    def assertInvalid(self, code, func, *args, **kwargs):
+        with self.assertRaises(P.Invalid) as caught:
+            func(*args, **kwargs)
+        self.assertEqual(caught.exception.args[0], code)
+
+    def copy_tree(self, src, name):
+        dest = self.root / name
+        shutil.copytree(src, dest)
+        return dest
+
+    def rewrite_zip(self, src, dst, transform):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "x") as zout:
+            for name in zin.namelist():
+                data = transform(name, zin.read(name))
+                if data is not None:
+                    zout.writestr(name, data)
+        return dst
+
+    # ------------------------------------------------------------------
+    # R8 core: build, audit, replay zero-write, tamper rejection, rebuild.
+    # ------------------------------------------------------------------
+    def test_R8_build_series_replay_conflict_rebuild(self):
+        target = self.root / "series-out"
+        checksum = E.build_series([self.pkg1, self.pkg2], target, COMMIT)
+        self.assertEqual(len(checksum), 64)
+        manifest = E.audit_series(target, [self.pkg1, self.pkg2], checksum)
+        self.assertEqual(manifest["task"], "local-only-series")
+        self.assertEqual(manifest["series_format"], "steam-series-manifest-1")
+        self.assertEqual(manifest["schema"], M.SCHEMA_V2)
+        self.assertEqual(manifest["schema"], "rv-steam-local-2")
+        self.assertEqual(manifest["protocol"], PROTOCOL)
+        self.assertEqual(manifest["build_commit"], COMMIT)
+        self.assertTrue(manifest["series_id"].startswith("steam-series-"))
+        self.assertEqual(manifest["series_id"], E.series_id([self.pkg1, self.pkg2]))
+        self.assertEqual([b["batch_id"] for b in manifest["included_batches"]],
+                         ["fixture-01", "fixture-02"])
+        self.assertEqual([b["archive_sha256"] for b in manifest["included_batches"]],
+                         [self.pkg1.sha256, self.pkg2.sha256])
+        self.assertEqual(manifest["included_batches"][0]["period"],
+                         [P.iso(E1), P.iso(self.pkg1.control["stopped"])])
+        self.assertEqual(sorted(manifest["records"]), sorted(E.TABLES))
+        self.assertEqual(len(E.TABLES), 17)
+        self.assertEqual(manifest["records"]["games"], 3)
+        self.assertEqual(manifest["records"]["admissions"], 3)
+        self.assertEqual(manifest["records"]["registry"], 4)
+        self.assertFalse((target / "benchmark.json").exists())
+        self.assertEqual(sorted(p.name for p in target.iterdir()),
+                         sorted(["SHA256.txt", "csv", E.DB, E.MANIFEST, E.DICTIONARY]))
+
+        db = sqlite3.connect(target / E.DB)
+        self.addCleanup(db.close)
+        columns = [r[1] for r in db.execute("PRAGMA table_info(registry)")]
+        self.assertIn("catalog_present", columns)
+        self.assertIn("catalog_absent_since", columns)
+        self.assertIsNone(db.execute("SELECT catalog_present FROM registry LIMIT 1").fetchone()[0])
+        self.assertEqual(tuple(db.execute("SELECT name FROM details WHERE appid=900001").fetchone()),
+                         ("New Title",))
+        self.assertEqual(db.execute(
+            "SELECT batch_id FROM texts WHERE appid=900001 AND field='short_description'"
+        ).fetchone()[0], "fixture-02")
+        self.assertEqual(db.execute(
+            "SELECT first_batch FROM admissions WHERE appid=900001").fetchone()[0], "fixture-01")
+        self.assertEqual(db.execute(
+            "SELECT first_batch FROM admissions WHERE appid=900004").fetchone()[0], "fixture-02")
+        self.assertEqual(tuple(db.execute(
+            "SELECT decision,next_queue FROM registry WHERE appid=900003").fetchone()),
+            ("below_threshold", "rescan"))
+        evidence = json.loads(db.execute(
+            "SELECT first_evidence FROM admissions WHERE appid=900001").fetchone()[0])
+        self.assertEqual({key: value["batch_id"] for key, value in evidence.items()},
+                         {"all": "fixture-01", "english": "fixture-01",
+                          "schinese": "fixture-01", "detail": "fixture-01"})
+        active = [tuple(r) for r in db.execute(
+            "SELECT tag,tag_rank FROM tags WHERE appid=900002 AND active=1 ORDER BY tag_rank")]
+        self.assertEqual(active, [("Town", 1), ("Market", 2)])
+        self.assertEqual(tuple(db.execute(
+            "SELECT active,batch_id FROM tags WHERE appid=900002 AND tag='Cozy'").fetchone()),
+            (0, "fixture-01"))
+        self.assertEqual([tuple(r) for r in db.execute(
+            "SELECT origin,name FROM aliases WHERE appid=900001 ORDER BY name")],
+            [("appdetails", "A Cottage"), ("appdetails", "New Title")])
+        read_only = E.open_ro(target / E.DB)
+        try:
+            self.assertTrue(E.dictionary(read_only).decode("utf-8")
+                            .startswith("# Steam 累积库字段字典"))
+        finally:
+            read_only.close()
+
+        # (a) Replaying either shard writes zero rows.
+        before = db.total_changes
+        self.assertEqual(M.apply_bundle(db, self.pkg1, reindex_after=False), 0)
+        self.assertEqual(M.apply_bundle(db, self.pkg2, reindex_after=False), 0)
+        self.assertEqual(db.total_changes, before)
+        self.assertEqual(db.execute("SELECT count(*) FROM batches").fetchone()[0], 2)
+
+        # (b1) One changed body byte fails the archive digest or member digest.
+        def flip(name, data):
+            if name.startswith("raw/") and data:
+                return data[:-1] + bytes([data[-1] ^ 1])
+            return data
+        tampered = self.rewrite_zip(self.pkg1_zip, self.root / "tampered-body.zip", flip)
+        self.assertInvalid("ARCHIVE_HASH", B.verify_bundle, tampered, self.pkg1.sha256)
+        self.assertInvalid("MEMBER_HASH", B.verify_bundle, tampered, B.file_sha(tampered))
+
+        # (b2) A valid alternative archive reusing batch_id fixture-01 with another digest:
+        dfolder = self.root / "alt-01" / "ledger"
+        alt_zip = self.root / "alt-01" / "fixture-01-alt.zip"
+        alt = make_package(
+            dfolder, alt_zip, "fixture-01", E2 + 3600,
+            [("bench_c1", [900009], {})], respond_alt01)
+        self.addCleanup(alt.close)
+        self.assertNotEqual(alt.sha256, self.pkg1.sha256)
+        before = db.total_changes
+        self.assertInvalid("BATCH_CONFLICT", M.apply_bundle, db, alt, reindex_after=False)
+        self.assertEqual(db.total_changes, before)
+        self.assertEqual(db.execute("SELECT archive_sha256 FROM batches WHERE batch_id='fixture-01'")
+                         .fetchone()[0], self.pkg1.sha256)
+        # Auditing the release against a reswapped/alternate shard is refused too.
+        self.assertInvalid("BATCH_CONFLICT", E.audit_series, target, [self.pkg1, alt])
+
+        # (c) Rebuild from an empty database: per-table digests and every CSV row match.
+        rebuilt = E.rebuild_series(target, [self.pkg1, self.pkg2], manifest)
+        self.assertEqual(rebuilt["logical_tables"], len(E.TABLES))
+        self.assertTrue(rebuilt["byte_identical"])
+        self.assertEqual(rebuilt["sqlite_sha256"], B.file_sha(target / E.DB))
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            fresh_path = Path(tmp) / "fresh.sqlite"
+            counts = E.make_series_db(fresh_path, [self.pkg1, self.pkg2])
+            self.assertEqual(counts, manifest["records"])
+            fresh = E.open_ro(fresh_path)
+            try:
+                self.assertEqual(E.rows_digest(fresh), manifest["logical_sha256"])
+                for table in E.TABLES:
+                    self.assertEqual(E.csv_matches(fresh, table, target / "csv" / f"{table}.csv"),
+                                     counts[table])
+            finally:
+                fresh.close()
+
+        # Existing release directory is never overwritten or replaced.
+        manifest_sha = B.file_sha(target / E.MANIFEST)
+        self.assertInvalid("ALREADY_BUILT", E.build_series, [self.pkg1, self.pkg2], target, COMMIT)
+        self.assertEqual(B.file_sha(target / E.MANIFEST), manifest_sha)
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("S4_")], [])
+
+    # ------------------------------------------------------------------
+    # Audit rejections: missing shard, wrong digest, manifest/file tampering.
+    # ------------------------------------------------------------------
+    def test_audit_series_rejections(self):
+        target = self.root / "series-reject"
+        checksum = E.build_series([self.pkg1, self.pkg2], target, COMMIT)
+        self.assertInvalid("SERIES_BATCHES", E.audit_series, target, [self.pkg1])
+        self.assertInvalid("SERIES_EMPTY", E.audit_series, target, [])
+        self.assertInvalid("BATCH_CONFLICT", E.audit_series, target,
+                           [self.pkg1, self.pkg2, self.pkg2])
+        self.assertInvalid("OUT_OF_ORDER", E.audit_series, target, [self.pkg2, self.pkg1])
+        self.assertInvalid("MANIFEST_HASH", E.audit_series, target,
+                           [self.pkg1, self.pkg2], "0" * 64)
+
+        # Wrong archive digest recorded in the manifest (detached digest recomputed).
+        wrong = self.copy_tree(target, "series-wrong-sha")
+        mfile = wrong / E.MANIFEST
+        doc = json.loads(mfile.read_bytes())
+        doc["included_batches"][0]["archive_sha256"] = "0" * 64
+        mfile.write_bytes(P.packed(doc))
+        new_sha = B.file_sha(mfile)
+        (wrong / E.DETACHED).write_text(f"{new_sha}  {E.MANIFEST}\n", encoding="utf-8",
+                                        newline="\n")
+        self.assertInvalid("BATCH_CONFLICT", E.audit_series, wrong, [self.pkg1, self.pkg2])
+
+        # Manifest bytes changed without updating the detached digest.
+        stale = self.copy_tree(target, "series-stale-detached")
+        (stale / E.MANIFEST).write_bytes((stale / E.MANIFEST).read_bytes() + b"\n")
+        self.assertInvalid("MANIFEST_HASH", E.audit_series, stale, [self.pkg1, self.pkg2])
+
+        # A CSV file no longer matches the manifest inventory.
+        csv_bad = self.copy_tree(target, "series-csv-tamper")
+        csv_file = csv_bad / "csv" / "tags.csv"
+        csv_file.write_bytes(csv_file.read_bytes() + b"extra\r\n")
+        self.assertInvalid("FILE_HASH_csv/tags.csv", E.audit_series, csv_bad,
+                           [self.pkg1, self.pkg2])
+
+        # A missing packaged file is rejected.
+        missing = self.copy_tree(target, "series-missing-file")
+        (missing / "csv" / "gaps.csv").unlink()
+        self.assertInvalid("SERIES_FILES", E.audit_series, missing, [self.pkg1, self.pkg2])
+
+        # Manifest logical digests altered with a matching detached digest are caught.
+        logic_bad = self.copy_tree(target, "series-logic-bad")
+        mfile = logic_bad / E.MANIFEST
+        doc = json.loads(mfile.read_bytes())
+        doc["logical_sha256"]["games"] = "0" * 64
+        mfile.write_bytes(P.packed(doc))
+        new_sha = B.file_sha(mfile)
+        (logic_bad / E.DETACHED).write_text(f"{new_sha}  {E.MANIFEST}\n", encoding="utf-8",
+                                            newline="\n")
+        self.assertInvalid("LOGICAL_HASH", E.audit_series, logic_bad, [self.pkg1, self.pkg2])
+        self.assertEqual(checksum, B.file_sha(target / E.MANIFEST))
+
+    # ------------------------------------------------------------------
+    # New offline CLI commands (requires a clean committed worktree).
+    # ------------------------------------------------------------------
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "steam" / "verify.py"),
+             *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+
+    def test_verify_cli_series_commands(self):
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
+                                capture_output=True, text=True, encoding="utf-8").stdout.strip()
+        self.assertEqual(status, "", "new CLI commands require a clean committed worktree")
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                              capture_output=True, text=True, encoding="utf-8").stdout.strip()
+        self.assertRegex(head, r"^[0-9a-f]{40}$")
+
+        # An unsealed cli ledger for the seal-shard command.
+        cli_folder = self.root / "cli-ledger"
+        cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id="cli-shard"))
+        L.create(cli_folder, E1, 0.0, config=cfg)
+        db = L.connect(cli_folder)
+        try:
+            with db:
+                L.add_sample(db, "bench_c1", [920001])
+        finally:
+            db.close()
+
+        def respond_cli(job):
+            if job["stage"] == "review":
+                counts = (205, 120, 30)
+                return dict(latency=0.02, wire=review_wire(counts[P.LANGS.index(job["arg"])]))
+            if job["stage"] == "detail":
+                return dict(latency=0.02, wire=detail_wire(job["appid"], name="CLI Title"))
+            return dict(latency=0.02, wire=html_wire(job["appid"], ("Cozy", "Town")))
+
+        self.assertEqual(simulate(cli_folder, cfg, respond_cli), "DONE")
+        shard_zip = self.root / "cli-shard.zip"
+
+        proc = self.cli("seal-shard", "--ledger", str(cli_folder), "--target", str(shard_zip))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        sealed = json.loads(proc.stdout)
+        self.assertEqual(sealed["script_commit"], head)
+        self.assertEqual(sealed["archive_script_commit"], head)
+        self.assertEqual(sealed["batch_id"], "cli-shard")
+        self.assertEqual(sealed["attempts"], 5)
+        self.assertTrue(shard_zip.is_file())
+        again = self.cli("seal-shard", "--ledger", str(cli_folder), "--target", str(shard_zip))
+        self.assertEqual(again.returncode, 2)
+        self.assertTrue(again.stdout.startswith("STOP ALREADY_SEALED"), again.stdout)
+
+        proc = self.cli("metrics-shard", "--archive", str(shard_zip))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        metrics = json.loads(proc.stdout)
+        self.assertEqual(metrics["script_commit"], head)
+        self.assertEqual(metrics["batch_id"], "cli-shard")
+        self.assertEqual(metrics["archive_sha256"], B.file_sha(shard_zip))
+        self.assertEqual(metrics["concurrency"]["configured_concurrency"], 1)
+        self.assertEqual(metrics["concurrency"]["peak_concurrency"], 1)
+        self.assertEqual(metrics["concurrency"]["attempts"], 5)
+        self.assertEqual(metrics["concurrency"]["valid"], 5)
+
+        cli_target = self.root / "cli-series"
+        proc = self.cli("build-series", "--archive", str(self.pkg1_zip),
+                        "--archive", str(self.pkg2_zip), "--target", str(cli_target))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        built = json.loads(proc.stdout)
+        self.assertEqual(built["build_commit"], head)
+        self.assertEqual(built["script_commit"], head)
+        self.assertEqual(built["schema"], "rv-steam-local-2")
+        self.assertEqual(built["series_id"], E.series_id([self.pkg1, self.pkg2]))
+        self.assertTrue((cli_target / E.MANIFEST).is_file())
+        again = self.cli("build-series", "--archive", str(self.pkg1_zip),
+                         "--archive", str(self.pkg2_zip), "--target", str(cli_target))
+        self.assertEqual(again.returncode, 2)
+        self.assertTrue(again.stdout.startswith("STOP ALREADY_BUILT"), again.stdout)
+
+        proc = self.cli("audit-series", "--archive", str(self.pkg1_zip),
+                        "--archive", str(self.pkg2_zip), "--target", str(cli_target))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        audited = json.loads(proc.stdout)
+        self.assertEqual(audited["script_commit"], head)
+        self.assertEqual(audited["build_commit"], head)
+        self.assertEqual(audited["schema"], "rv-steam-local-2")
+        self.assertEqual(audited["records"]["games"], 3)
+        self.assertEqual(len(audited["included_batches"]), 2)
+
+        proc = self.cli("rebuild-series", "--archive", str(self.pkg1_zip),
+                        "--archive", str(self.pkg2_zip), "--target", str(cli_target))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rebuilt = json.loads(proc.stdout)
+        self.assertEqual(rebuilt["script_commit"], head)
+        self.assertEqual(rebuilt["rebuilt"]["logical_tables"], len(E.TABLES))
+        self.assertTrue(rebuilt["rebuilt"]["byte_identical"])
+
+        catalog = self.root / "catalog.json"
+        catalog.write_text(json.dumps([105, 101, 104, 102, 103]), encoding="utf-8")
+        plans_dir = self.root / "cli-plans"
+        proc = self.cli("plan", "--catalog", str(catalog), "--shard-size", "2",
+                        "--prefix", "cli-plan", "--out-dir", str(plans_dir))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        planned = json.loads(proc.stdout)
+        self.assertEqual(planned["kind"], "full-shards")
+        self.assertEqual(planned["shard_total"], 3)
+        self.assertEqual([p["count"] for p in planned["plans"]], [2, 2, 1])
+        self.assertEqual([p["first_appid"] for p in planned["plans"]], [101, 103, 105])
+        self.assertEqual(planned["script_commit"], head)
+        for item in planned["plans"]:
+            self.assertTrue(Path(item["path"]).is_file())
+        first_plan = plans_dir / "cli-plan-001.json"
+        proc = self.cli("plan", "--plan", str(first_plan))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        inspected = json.loads(proc.stdout)
+        self.assertEqual(inspected["kind"], "shard")
+        self.assertEqual(inspected["count"], 2)
+        self.assertEqual(inspected["plan_sha256"], B.file_sha(first_plan))
+        self.assertEqual(inspected["script_commit"], head)
+        again = self.cli("plan", "--catalog", str(catalog), "--shard-size", "2",
+                         "--prefix", "cli-plan", "--out-dir", str(plans_dir))
+        self.assertEqual(again.returncode, 2)
+        self.assertTrue(again.stdout.startswith("STOP PLAN_EXISTS"), again.stdout)
+
+        # Incremental plan against the newly built cumulative database (read-only).
+        all_catalog = self.root / "catalog-inc.json"
+        all_catalog.write_text(json.dumps([900001, 900002, 900004, 900099]), encoding="utf-8")
+        proc = self.cli("plan", "--db", str(cli_target / E.DB), "--catalog", str(all_catalog),
+                        "--batch-id", "cli-inc")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        incremental = json.loads(proc.stdout)
+        self.assertEqual(incremental["kind"], "incremental")
+        self.assertEqual(incremental["counts"],
+                         {"update": 3, "rescan": 1, "new": 1, "retry_gap": 0})
+        self.assertEqual(incremental["source"]["admissions"], 3)
+        self.assertEqual(incremental["script_commit"], head)
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.assertFalse((cli_target / (E.DB + suffix)).exists())
+
+
+def peak_working_set_mib():
+    """Process peak working set on Windows (includes SQLite C memory); None elsewhere."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t)]
+
+        kernel32 = ctypes.windll.kernel32
+        psapi = ctypes.windll.psapi
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters),
+                                               wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(),
+                                          ctypes.byref(counters), counters.cb):
+            return None
+        return round(counters.PeakWorkingSetSize / 1024 ** 2, 1)
+    except Exception:
+        return None
+
+
+VOCAB = (
+    "farm game world build play story indie action adventure cozy town market city river "
+    "forest mountain island harbor garden kitchen workshop engine puzzle mystery quest hero "
+    "journey magic sword shield dragon castle village trader harvest season winter summer "
+    "autumn spring night morning light shadow fire water earth wind stone wood iron gold "
+    "silver bronze copper crystal emerald ruby sapphire meadow orchard bakery tavern library "
+    "temple tower bridge road trail valley canyon desert ocean beach cave dungeon throne "
+    "kingdom empire colony station planet galaxy robot pilot captain sailor merchant farmer "
+    "builder painter singer dancer runner rider hunter gatherer explorer scholar teacher"
+).split()
+# Document prevalence of the five neutral probe words measured read-only on the signed
+# 138-title S1 sample: game 104/138, world 69/138, play 59/138, build 32/138, farm 1/138.
+# Synthetic probe words are injected at these rates over a filler vocabulary so the
+# benchmark does not saturate every query with nearly all 28k documents.
+PROBE_DOC_RATES = (("game", 0.75), ("world", 0.50), ("play", 0.43),
+                   ("build", 0.23), ("farm", 0.01))
+FILLER_VOCAB = tuple(word for word in VOCAB if word not in dict(PROBE_DOC_RATES))
+TAG_POOL = (
+    "Indie Action Adventure Cozy Story Rich Singleplayer Multiplayer RPG Simulation Strategy "
+    "Puzzle Platformer Horror Survival Fantasy Sci-Fi Pixel Graphics Atmospheric Relaxing "
+    "Funny Cute Colorful Sandbox Crafting Building Farming Open World Exploration Mystery "
+    "Dungeons Dragons Magic Music Rhythm Sports Racing Card Board Classic Retro 2D 3D "
+    "Early Access Free to Play Female Protagonist Space Aliens Robots Time Travel"
+).split()
+
+
+class ScaleOffline(unittest.TestCase):
+    """Full-scale offline benchmark; gated by RV_RUN_SCALE_OFFLINE=1 and auto-cleaned."""
+
+    @unittest.skipUnless(os.environ.get("RV_RUN_SCALE_OFFLINE") == "1",
+                         "set RV_RUN_SCALE_OFFLINE=1 to run the 28k full-scale offline benchmark")
+    def test_full_scale_offline_benchmark(self):
+        total_games = int(os.environ.get("RV_SCALE_GAMES", "28000"))
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        batch_id = "scale-fixture"
+        base_epoch = 1796000000.0
+        archive_sha = hashlib.sha256(b"scale-archive").hexdigest()
+        table_counts = {}
+
+        with tempfile.TemporaryDirectory(prefix="S4_scale_", dir=scratch) as tmp:
+            root = Path(tmp)
+            db_path = root / "steam.sqlite"
+            csv_dir = root / "csv"
+            csv_dir.mkdir()
+            rng = random.Random(20261222)
+            db = sqlite3.connect(db_path)
+            try:
+                started = time.perf_counter()
+                M.initialize(db, schema=M.SCHEMA_V2)
+                db.execute("PRAGMA synchronous=FULL")
+                schema_seconds = time.perf_counter() - started
+                db.execute("BEGIN")
+                db.execute("INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)",
+                           (batch_id, "Steam", M.SCHEMA_V2, PROTOCOL, COMMIT, archive_sha,
+                            P.iso(base_epoch), P.iso(base_epoch + 3600), "DONE"))
+                chunk = 250
+                load_start = time.perf_counter()
+                for first in range(1, total_games + 1, chunk):
+                    last = min(total_games, first + chunk - 1)
+                    observations, registry, admissions, details = [], [], [], []
+                    aliases, companies, classifications, texts = [], [], [], []
+                    tags, reviews, statuses, requests = [], [], [], []
+                    for i in range(first, last + 1):
+                        appid = 700000 + i
+                        stamp = P.iso(base_epoch + i)
+                        earlier = P.iso(base_epoch + i - 1)
+                        name = f"Synthetic Game {i:05d}"
+                        s_all, s_en, s_zh, s_detail, s_html = (
+                            (i - 1) * 5 + k for k in (1, 2, 3, 4, 5))
+                        total_all = 205 + (i % 90)
+                        total_en = 100 + (i % 30)
+                        total_zh = 15 + (i % 20)
+                        pos_all = int(total_all * 0.85)
+                        pos_en = total_en - (i % 5)
+                        pos_zh = total_zh - (i % 4)
+                        counts = {"all": (total_all, pos_all),
+                                  "english": (total_en, pos_en),
+                                  "schinese": (total_zh, pos_zh)}
+                        evidence = {
+                            "all": {"batch_id": batch_id, "seq": s_all, "at": stamp,
+                                    "counts": {"total_reviews": total_all,
+                                               "total_positive": pos_all,
+                                               "total_negative": total_all - pos_all}},
+                            "english": {"batch_id": batch_id, "seq": s_en, "at": stamp,
+                                        "counts": {"total_reviews": total_en,
+                                                   "total_positive": pos_en,
+                                                   "total_negative": total_en - pos_en}},
+                            "schinese": {"batch_id": batch_id, "seq": s_zh, "at": stamp,
+                                         "counts": {"total_reviews": total_zh,
+                                                    "total_positive": pos_zh,
+                                                    "total_negative": total_zh - pos_zh}},
+                            "detail": {"batch_id": batch_id, "seq": s_detail, "at": stamp,
+                                       "gate": "eligible", "type": "game",
+                                       "release": {"date": "12 Jan 2015",
+                                                   "coming_soon": False}}}
+                        observations.append((batch_id, "scale", appid, stamp,
+                                             hashlib.sha256(f"obs-{appid}".encode()).hexdigest(),
+                                             "all", "eligible", "admitted"))
+                        registry.append((appid, name, None, None, 1700000000 + i, i,
+                                         stamp, stamp, batch_id, "scale", "all", "eligible",
+                                         "admitted", "update",
+                                         f"https://{P.STORE}/app/{appid}/?l=english", 1, None))
+                        admissions.append((appid, "all", total_all, total_en, total_zh,
+                                           batch_id, "scale", stamp,
+                                           P.packed(evidence).decode()))
+                        details.append((appid, name, "game", 0, "12 Jan 2015", "2015-01-12",
+                                        "0",
+                                        '{"adult_signal_sources":[],"content_descriptors":null,'
+                                        '"ratings":null}', None, 0, 0, 0, stamp, batch_id,
+                                        s_detail))
+                        aliases.append((appid, name, "appdetails", stamp, stamp, batch_id,
+                                        s_detail))
+                        if i % 5 == 0:
+                            aliases.append((appid, f"Old Title {i:05d}", "appdetails",
+                                            earlier, earlier, batch_id, s_detail))
+                        companies.append((appid, "developers", 1, f"Studio {i % 500}",
+                                          batch_id, s_detail))
+                        if i % 7 == 0:
+                            companies.append((appid, "developers", 2, "Second Studio",
+                                              batch_id, s_detail))
+                        companies.append((appid, "publishers", 1, f"Publisher {i % 300}",
+                                          batch_id, s_detail))
+                        classifications.extend([
+                            (appid, "genres", 1, "1", "Action", batch_id, s_detail),
+                            (appid, "genres", 2, "23", "Indie", batch_id, s_detail),
+                            (appid, "categories", 1, "2", "Single-player", batch_id, s_detail),
+                            (appid, "categories", 2, "22", "Steam Achievements", batch_id,
+                             s_detail),
+                            (appid, "categories", 3, "23", "Steam Cloud", batch_id, s_detail)])
+                        fields = [[rng.choice(FILLER_VOCAB) for _ in range(16)],
+                                  [rng.choice(FILLER_VOCAB) for _ in range(105)],
+                                  [rng.choice(FILLER_VOCAB) for _ in range(70)],
+                                  [rng.choice(FILLER_VOCAB) for _ in range(75)]]
+                        for word, rate in PROBE_DOC_RATES:
+                            if rng.random() < rate:
+                                which = rng.choices((0, 1, 3), weights=(1, 3, 4))[0]
+                                fields[which].insert(
+                                    rng.randrange(len(fields[which]) + 1), word)
+                        short = " ".join(fields[0])
+                        about_a = " ".join(fields[1])
+                        detail_a = " ".join(fields[2])
+                        detail_b = " ".join(fields[3])
+                        for field, raw, plain in (
+                                ("short_description", short, short),
+                                ("about_the_game", f"<p>{about_a}</p>", about_a),
+                                ("detailed_description",
+                                 f"<p>{detail_a}</p><p>{detail_b}</p>",
+                                 detail_a + "\n" + detail_b)):
+                            missing = int(field == "detailed_description" and i % 100 == 0)
+                            texts.append((appid, field, raw, plain,
+                                          f"/{appid}/data/{field}", stamp, batch_id, s_detail,
+                                          missing))
+                        start_tag = i % (len(TAG_POOL) - 10)
+                        for rank in range(1, 11):
+                            tag = TAG_POOL[(start_tag + rank) % len(TAG_POOL)]
+                            tags.append((appid, tag, rank, 1, stamp, batch_id, s_html, stamp,
+                                         batch_id, s_html))
+                        if i % 2 == 0:
+                            tags.append((appid, "Legacy Tag", 11, 0, earlier, batch_id,
+                                         s_html, earlier, batch_id, s_html))
+                        for lang, seq in (("all", s_all), ("english", s_en),
+                                          ("schinese", s_zh)):
+                            total, positive = counts[lang]
+                            negative = total - positive
+                            reviews.append((appid, lang, total, positive, negative,
+                                            positive / total, "OK", stamp, batch_id, seq))
+                        for stage, arg, seq in (
+                                ("review", "all", s_all), ("review", "english", s_en),
+                                ("review", "schinese", s_zh), ("detail", "english", s_detail),
+                                ("html", "english", s_html)):
+                            statuses.append((appid, stage, arg, "OK", None, stamp, batch_id,
+                                             seq, stamp, batch_id, seq))
+                        for stage, arg, seq in (
+                                ("review", "all", s_all), ("review", "english", s_en),
+                                ("review", "schinese", s_zh), ("detail", "english", s_detail),
+                                ("html", "english", s_html)):
+                            wire_sha = hashlib.sha256(f"wire-{seq}".encode()).hexdigest()
+                            body_sha = hashlib.sha256(f"body-{seq}".encode()).hexdigest()
+                            requests.append((batch_id, seq, "scale", appid, stage, arg, 1,
+                                             200, None, stamp, 800 + seq % 400, wire_sha,
+                                             f"raw/{seq:06d}.body", body_sha))
+                    db.executemany("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)",
+                                   observations)
+                    db.executemany("INSERT INTO registry VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   registry)
+                    db.executemany("INSERT INTO admissions VALUES(?,?,?,?,?,?,?,?,?)", admissions)
+                    db.executemany("INSERT INTO details VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   details)
+                    db.executemany("INSERT INTO aliases VALUES(?,?,?,?,?,?,?)", aliases)
+                    db.executemany("INSERT INTO companies VALUES(?,?,?,?,?,?)", companies)
+                    db.executemany("INSERT INTO classifications VALUES(?,?,?,?,?,?,?)",
+                                   classifications)
+                    db.executemany("INSERT INTO texts VALUES(?,?,?,?,?,?,?,?,?)", texts)
+                    db.executemany("INSERT INTO tags VALUES(?,?,?,?,?,?,?,?,?,?)", tags)
+                    db.executemany("INSERT INTO reviews VALUES(?,?,?,?,?,?,?,?,?,?)", reviews)
+                    db.executemany("INSERT INTO stage_status VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                   statuses)
+                    db.executemany("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   requests)
+                db.execute(E.GAPS_SQL)
+                db.commit()
+                load_seconds = time.perf_counter() - load_start
+                for table in E.TABLES:
+                    table_counts[table] = db.execute(
+                        f"SELECT count(*) FROM {table}").fetchone()[0]
+                db_bytes_before = db_path.stat().st_size
+                reindex_start = time.perf_counter()
+                M.reindex(db)
+                reindex_seconds = time.perf_counter() - reindex_start
+                db_bytes = db_path.stat().st_size
+            finally:
+                db.close()
+
+            ro = E.open_ro(db_path)
+            try:
+                words = ("farm", "game", "world", "build", "play")
+                timings, hits = [], 0
+                for i in range(50):
+                    word = words[i % len(words)]
+                    t = time.perf_counter()
+                    found = M.locate(ro, word, limit=5)
+                    timings.append((time.perf_counter() - t) * 1000)
+                    hits += len(found)
+                p50 = statistics.median(timings)
+                p95 = R.pct(timings, .95)
+                match_docs = {}
+                for word in words:
+                    filt = "{" + " ".join(M.FIELDS) + '} : "' + word + '"'
+                    match_docs[word] = ro.execute(
+                        "SELECT count(*) FROM game_fts WHERE game_fts MATCH ?",
+                        (filt,)).fetchone()[0]
+                csv_start = time.perf_counter()
+                csv_detail = {}
+                for table in E.TABLES:
+                    t = time.perf_counter()
+                    path = csv_dir / f"{table}.csv"
+                    rows = E.write_table(ro, table, path)
+                    csv_detail[table] = dict(rows=rows, bytes=path.stat().st_size,
+                                             seconds=round(time.perf_counter() - t, 3))
+                    self.assertEqual(rows, table_counts[table])
+                csv_seconds = time.perf_counter() - csv_start
+                digest_start = time.perf_counter()
+                logical = E.rows_digest(ro)
+                digest_seconds = time.perf_counter() - digest_start
+                self.assertEqual(len(logical), len(E.TABLES))
+            finally:
+                ro.close()
+            peak_mib = peak_working_set_mib()
+            readings = dict(
+                games=total_games, tables=len(E.TABLES),
+                schema_seconds=round(schema_seconds, 3),
+                load_seconds=round(load_seconds, 3),
+                build_seconds=round(schema_seconds + load_seconds, 3),
+                db_bytes_before_reindex=db_bytes_before,
+                db_bytes=db_bytes, db_mib=round(db_bytes / 1024 ** 2, 1),
+                reindex_seconds=round(reindex_seconds, 3),
+                locate_lookups=50, locate_p50_ms=round(p50, 3),
+                locate_p95_ms=round(p95, 3), locate_max_ms=round(max(timings), 3),
+                locate_hits=hits, locate_match_docs=match_docs,
+                locate_first5_ms=[round(t, 3) for t in timings[:5]],
+                csv_seconds=round(csv_seconds, 3),
+                csv_total_bytes=sum(v["bytes"] for v in csv_detail.values()),
+                csv_total_mib=round(sum(v["bytes"] for v in csv_detail.values()) / 1024 ** 2, 1),
+                csv_total_rows=sum(v["rows"] for v in csv_detail.values()),
+                csv_tables=csv_detail,
+                logical_digest_seconds=round(digest_seconds, 3),
+                table_counts=table_counts,
+                peak_working_set_mib=peak_mib)
+            print("SCALE_OFFLINE_READINGS=" + P.packed(readings).decode())
+            ScaleOffline.last_readings = readings
+            self.assertLess(p95, 100.0, "locate P95 gate is 100 ms")
+            if peak_mib is not None:
+                self.assertLess(peak_mib, 2048.0, "peak working set gate is 2 GiB")
+
+
+if __name__ == "__main__":
+    unittest.main()

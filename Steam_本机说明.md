@@ -63,3 +63,38 @@ FROM games WHERE first_cohort = 'random' GROUP BY first_route;
 本次唯一联网入口是固定授权的 `steam/collect.py`。目录鉴权只在本机进程内读取，直接向官方目录服务发送专用 HTTPS 请求头。其余请求匿名，不跟随跳转。只读进度命令为 `python -I -B -X utf8 steam/collect.py status`。关闭后剩余次数不结转，禁止再启。不得用删除账本、复制程序、回滚代码或修改系统时间重新取得预算。
 
 封存仅在试跑终态、原采集源码未变、原包目标不存在时由本批施工执行。压缩包校验通过才从 .part 改为正式原包文件名。小样先在 _scratch 独立位置建库、校验、导出，全部通过才移入本机交付目录。异常暂存件予以隔离，原包与已验结果禁止覆盖。代码回退仅按回执选择已验证版本，数据回退单独按归档摘要执行，二者均不得触发联网。
+
+## v2 分片与多批累积库（离线）
+
+以下命令属于 B2–B4 的 v2 分片与多批系列工具，全部在本机离线运行，不访问网络、不读取凭据，也不改动原始账本与已有归档。执行前要求 git 工作树干净，输出中的 `script_commit` 是当场读取的真实 `git rev-parse HEAD`，不再写死旧提交号。旧命令 `seal`、`metrics`、`build`、`audit`、`rebuild`、`find` 与 `交付/Steam_本机小样_20261222/` 的用法和输出保持不变；下方新命令与旧小样互不影响。
+
+```powershell
+# 1. 计划：按目录 AppID 切全量分片，或检查一份已有 plan.json；加 --db 可产出增量/补采清单
+python -I -B -X utf8 steam/verify.py plan --catalog plans\catalog_ids.json --shard-size 5000 --prefix full --out-dir plans
+python -I -B -X utf8 steam/verify.py plan --plan plans\full-001.json
+python -I -B -X utf8 steam/verify.py plan --db 交付\Steam_累积_<series_id>\steam.sqlite --catalog plans\catalog_ids.json --batch-id incremental --out-dir plans
+
+# 2. 封存单个 v2 分片原包（只新建；已有同名目标或索引冲突即拒绝）
+python -I -B -X utf8 steam/verify.py seal-shard --ledger _scratch\<batch_id> --target 归档\<batch_id>\<batch_id>.zip --index 归档\<batch_id>\<batch_id>.shards.jsonl
+
+# 3. 校验单个 v2 分片并输出并发与吞吐指标
+python -I -B -X utf8 steam/verify.py metrics-shard --archive 归档\<batch_id>\<batch_id>.zip
+
+# 4. 多批累积：按时间顺序传入分片原包，建库、写清单、输出发布目录；已有目录拒绝覆盖
+python -I -B -X utf8 steam/verify.py build-series --archive 归档\<batch1>\<batch1>.zip --archive 归档\<batch2>\<batch2>.zip --target 交付\Steam_累积_<series_id>
+
+# 5. 独立审计（重新流式验每个分片并核对累积库、血缘、清单与全部 CSV/字典）
+python -I -B -X utf8 steam/verify.py audit-series --archive 归档\<batch1>\<batch1>.zip --archive 归档\<batch2>\<batch2>.zip --target 交付\Steam_累积_<series_id>
+
+# 6. 从空库按同一批有序分片重建，并与发布清单、CSV、字典与 SQLite 比对
+python -I -B -X utf8 steam/verify.py rebuild-series --archive 归档\<batch1>\<batch1>.zip --archive 归档\<batch2>\<batch2>.zip --target 交付\Steam_累积_<series_id>
+```
+
+- `plan`：`--catalog` 指向 JSON 数组的 AppID 清单。默认按 `--shard-size` 切连续分片，`--seeds 1,2,4 --size <每组数量>` 生成 1/2/4 路基准抽样单，`--db` 读取上一版只读 SQLite 生成 `update`/`rescan`/`new` 与可选 `retry_gap` 清单。`--out-dir` 只新建计划文件，同名文件已存在即 `PLAN_EXISTS`；`--plan <文件>` 只校验规范 JSON 并回显摘要与条数。
+- `seal-shard`：把已关闭的 v2 账本流式封为一个 `steam-batch-evidence-2` 分片 ZIP，并写 `<zip>.sha256` 侧边摘要与可追加索引。可加 `--shard-id`、`--shard-index`、`--shard-total`、`--index`、`--shard-limit`。目标、侧边摘要或临时 `.part` 已存在时报 `ALREADY_SEALED`，不覆盖、不留下半成品。
+- `metrics-shard`：独立流式验包后输出该分片的并发档位、实测峰值并发、重叠次数、分通道有效响应率与错误计数。可加 `--archive-sha` 钉住整包摘要。
+- `build-series`：按 `--archive` 出现顺序合入各分片原包。每个分片是独立批次，`batch_id` 必须唯一且时间不重叠；乱序报 `OUT_OF_ORDER`，同 `batch_id` 异摘要报 `BATCH_CONFLICT`。产物先在同级临时目录建库、逐表核对、独立审计，全部通过后才改名为目标目录；目标目录已存在报 `ALREADY_BUILT`，失败会清理临时件且不留下目标目录。未指定 `--target` 时默认写入 `交付\Steam_累积_<series_id>\`，`<series_id>` 形如 `steam-series-` 加 16 位十六进制，由有序的 `batch_id` 与 `archive_sha256` 稳定推导，同一组归档重复构建得到同一标识。本机施工与离线测试一律显式给临时目标，不写真实 `交付` 目录。
+- 累积库结构为 `rv-steam-local-2`：在旧 `rv-steam-local-1` 基础上为 `registry` 增加可空列 `catalog_present` 与 `catalog_absent_since`，仅在合入含完整目录且终态 `DONE` 的批次后保守更新，未见只作疑似下架信号，不删库不改准入。`manifest.json` 记录 `schema`、`build_commit`、`series_id`、有序 `included_batches`（每项含 `batch_id`、相对归档路径 `archive`、`archive_sha256`、整包字节数、`period`、`mode`、`script_commit`、`config_sha256`、`shard_id`、分片序号与总数、`plan_sha256` 等）、各表行数 `records`、逻辑摘要 `logical_sha256` 与文件清单；`SHA256.txt` 旁置校验清单本身。发布目录包含 `steam.sqlite`、`字段字典.md`、`manifest.json`、`SHA256.txt` 与 `csv/` 下 17 份 CSV。
+- `audit-series`：重新流式验每个分片原包，逐项核对 `batches`、`requests`、`admissions.first_evidence`、`details`、`companies`、`classifications`、`texts`、`reviews`、`tags`、`aliases`、`stage_status` 与 `observations` 的引用：每条记录都按自身 `(batch_id, seq)` 回到所属分片包核对原文、摘要与字段，不用单包序号猜测。随后核对全部表逻辑摘要、SQLite 完整性、FTS 内容、字典、CSV 逐行与清单文件哈希。`--manifest-sha` 可钉住清单摘要。分片缺失、乱序、摘要不符、清单或文件被改动分别以 `SERIES_BATCHES`、`OUT_OF_ORDER`、`BATCH_CONFLICT`、`MANIFEST_HASH`、`FILE_HASH_*`、`LOGICAL_HASH` 等错误码拒绝。
+- `rebuild-series`：先执行与 `audit-series` 相同的独立审计，再在 `_scratch` 临时目录用同一批分片从空库重建，核对全部表逻辑摘要、17 份 CSV 逐行、字段字典与 SQLite 文件摘要，输出 `rebuilt.logical_tables`、`rebuilt.sqlite_sha256` 与 `rebuilt.byte_identical`；结束后自动移除临时副本，不改发布目录。
+- 新命令成功时向标准输出打印一行规范 JSON 并退出 0；任何拒收打印 `STOP <错误码>` 并退出 2，现场保持原样。旧小样核验仍按上文 `audit`、`rebuild`、`metrics`、`find` 与固定双摘要执行。全量规模离线压测默认跳过，需要时显式设 `RV_RUN_SCALE_OFFLINE=1` 再运行单元测试，产物只写 `_scratch` 临时目录并自动清理。
