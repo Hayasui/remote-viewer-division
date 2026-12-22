@@ -7,7 +7,10 @@ import shutil
 import sqlite3
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import date
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 from . import PROTOCOL, RUN, SCHEMA
@@ -461,8 +464,8 @@ def rebuild(root, bundle, manifest):
 
 
 # ---------------------------------------------------------------------------
-# Multi-batch series (B4): cumulative schema-v2 database from ordered v2 shard
-# archives, cross-package lineage, versioned release directory and offline rebuild.
+# Cumulative schema-v2 database from ordered v2 shards, optionally preceded by
+# the one signed S1-local archive. The original v1 evidence stays unchanged.
 # The legacy single-batch functions above are untouched and never call this path.
 # ---------------------------------------------------------------------------
 
@@ -492,9 +495,52 @@ def _archive_ref(path):
         return resolved.as_posix()
 
 
+# Pinned in Steam_本机批次回执_20261222.md. Never take this value from a CLI argument.
+S1_SHA256 = "6c3cc965154d74237fc7c3414df05dc10249241ff4e73fce22b4862eae8eca0d"
+
+
+@dataclass
+class _S1Baseline(B.Evidence):
+    path: Path
+
+    @property
+    def batch_id(self):
+        return self.manifest["batch"]
+
+    def close(self):
+        # v1 is fully read into memory and holds no open ZIP handle.
+        self.bodies.clear()
+        self.catalog.clear()
+
+
+def open_s1_baseline():
+    """Only the pinned S1 sample can seed a mixed series. Re-run all v1 checks."""
+    P.require(B.BUNDLE.is_file(), "ARCHIVE_MISSING")
+    P.require(B.file_sha(B.BUNDLE) == S1_SHA256, "ARCHIVE_HASH")
+    evidence = B.load_pinned(S1_SHA256)
+    P.require(evidence.control["status"] == "DONE", "S1_INCOMPLETE")
+    return _S1Baseline(**vars(evidence), path=B.BUNDLE)
+
+
+def _series_inputs(bundles):
+    items = list(bundles)
+    P.require(bool(items), "SERIES_EMPTY")
+    for index, bundle in enumerate(items):
+        manifest = bundle.manifest
+        if isinstance(bundle, _S1Baseline):
+            P.require(index == 0 and len(items) > 1, "S1_POSITION")
+            P.require(bundle.path == B.BUNDLE and bundle.sha256 == S1_SHA256, "ARCHIVE_HASH")
+            P.require(manifest.get("format") == B.FORMAT_V1 and bundle.batch_id == RUN
+                      and bundle.control["status"] == "DONE", "S1_BASELINE")
+        else:
+            P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
+                      "SERIES_V2_ONLY")
+    return items
+
+
 def _bundle_batch_id(bundle):
     manifest = bundle.manifest
-    batch = manifest.get("batch_id") if isinstance(manifest, dict) else None
+    batch = bundle.batch_id if isinstance(bundle, _S1Baseline) else manifest.get("batch_id")
     P.require(isinstance(batch, str) and bool(batch) and batch == bundle.control.get("run"),
               "BATCH_ID")
     return batch
@@ -503,14 +549,10 @@ def _bundle_batch_id(bundle):
 def series_id(bundles):
     """Stable release identity derived only from the ordered (batch_id, archive_sha256)."""
     pairs = []
-    for bundle in bundles:
-        manifest = bundle.manifest
-        P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
-                  "SERIES_V2_ONLY")
+    for bundle in _series_inputs(bundles):
         P.require(isinstance(bundle.sha256, str) and bool(re.fullmatch("[0-9a-f]{64}", bundle.sha256)),
                   "ARCHIVE_HASH")
         pairs.append([_bundle_batch_id(bundle), bundle.sha256])
-    P.require(bool(pairs), "SERIES_EMPTY")
     return SERIES_ID_PREFIX + P.digest(P.packed(pairs))[:16]
 
 
@@ -523,12 +565,9 @@ def series_target(release_id, base=None):
 
 
 def _ordered_bundles(bundles):
-    """Validate v2 shard readers, unique batch ids, non-overlapping chronological order."""
+    """Validate input formats, unique batch ids and non-overlapping chronological order."""
     ordered, seen = [], {}
-    for bundle in list(bundles):
-        manifest = bundle.manifest
-        P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
-                  "SERIES_V2_ONLY")
+    for bundle in _series_inputs(bundles):
         batch = _bundle_batch_id(bundle)
         P.require(isinstance(bundle.sha256, str) and
                   bool(re.fullmatch("[0-9a-f]{64}", bundle.sha256)), "ARCHIVE_HASH")
@@ -538,7 +577,6 @@ def _ordered_bundles(bundles):
         P.require(batch not in seen, "BATCH_CONFLICT")
         seen[batch] = bundle
         ordered.append(bundle)
-    P.require(bool(ordered), "SERIES_EMPTY")
     for previous, current in zip(ordered, ordered[1:]):
         P.require(float(current.control["started"]) >= float(previous.control["stopped"]),
                   "OUT_OF_ORDER")
@@ -546,15 +584,13 @@ def _ordered_bundles(bundles):
 
 
 def _verified_series(bundles):
-    """Independently re-verify every shard archive (streaming) before an audit or replay."""
-    items = list(bundles)
-    P.require(bool(items), "SERIES_EMPTY")
+    """Reopen every original with its own verifier before checking the release."""
     fresh = []
     try:
-        for bundle in items:
-            manifest = bundle.manifest
-            P.require(isinstance(manifest, dict) and manifest.get("format") == B.FORMAT_V2,
-                      "SERIES_V2_ONLY")
+        for bundle in _series_inputs(bundles):
+            if isinstance(bundle, _S1Baseline):
+                fresh.append(open_s1_baseline())
+                continue
             path = Path(bundle.path)
             P.require(path.is_file(), "ARCHIVE_MISSING")
             fresh.append(B.verify_bundle(path, bundle.sha256))
@@ -567,6 +603,14 @@ def _verified_series(bundles):
 
 def _batch_record(bundle):
     manifest, control = bundle.manifest, bundle.control
+    if isinstance(bundle, _S1Baseline):
+        # The legacy archive never had a v2 plan, config or shard identity.
+        return dict(batch_id=bundle.batch_id, archive=_archive_ref(bundle.path),
+                    archive_sha256=bundle.sha256, archive_bytes=bundle.path.stat().st_size,
+                    period=manifest["period"], mode=manifest["task"],
+                    script_commit=manifest["script_commit"], config_sha256=None,
+                    concurrency=1, shard_id=None, shard_index=None, shard_total=None,
+                    plan_sha256=None, schema=manifest["sample_schema"])
     return dict(batch_id=manifest["batch_id"], archive=_archive_ref(bundle.path),
                 archive_sha256=bundle.sha256, archive_bytes=Path(bundle.path).stat().st_size,
                 period=[P.iso(control["started"]), P.iso(control["stopped"])],
@@ -759,13 +803,16 @@ def check_lineage_series(db, bundle_map):
         else:
             P.require(s["last_good_batch"] is None and s["last_good_at"] is None, "STATUS_REF")
 
-    for r in db.execute("SELECT * FROM tags ORDER BY appid,tag"):
-        attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "TAG_REF")
-        P.require(attempt["appid"] == r["appid"] and attempt["stage"] == "html" and
+    # Parse the same source page once per group, including historical inactive tags.
+    rows = db.execute("SELECT * FROM tags ORDER BY appid,batch_id,seq")
+    for (appid, batch, seq), group in groupby(rows, itemgetter("appid", "batch_id", "seq")):
+        attempt = _link_attempt(indexes, batch, seq, "TAG_REF")
+        P.require(attempt["appid"] == appid and attempt["stage"] == "html" and
                   not attempt["error"], "TAG_REF")
-        P.require(r["last_seen_at"] == P.iso(attempt["finished"]), "TAG_REF")
-        tags = P.store_tags(bundle_map[r["batch_id"]].body(attempt), r["appid"])
-        P.require(r["tag"] in tags, "TAG_REF")
+        stamp = P.iso(attempt["finished"])
+        tags = P.store_tags(bundle_map[batch].body(attempt), appid)
+        for r in group:
+            P.require(r["last_seen_at"] == stamp and r["tag"] in tags, "TAG_REF")
     for r in db.execute("""SELECT appid,last_good_batch,last_good_seq FROM stage_status
                             WHERE stage='html' AND last_good_batch IS NOT NULL
                               AND last_good_seq IS NOT NULL ORDER BY appid"""):
@@ -835,7 +882,7 @@ def check_links_series(db, bundle_map):
 
 
 def make_series_db(path, bundles):
-    """Create a cumulative schema-v2 database from ordered verified v2 shards."""
+    """Create a cumulative schema-v2 database from ordered verified archives."""
     ordered, bundle_map = _ordered_bundles(bundles)
     path = Path(path)
     P.require(not path.exists(), "EXISTING_DATABASE")
@@ -846,7 +893,8 @@ def make_series_db(path, bundles):
         for bundle in ordered:
             M.apply_bundle(db, bundle, reindex_after=False)
             control = bundle.control
-            if int(control.get("fetch_catalog") or 0) == 1 and control["status"] == "DONE":
+            has_catalog = isinstance(bundle, _S1Baseline) or control.get("fetch_catalog") == 1
+            if has_catalog and control["status"] == "DONE":
                 present = sorted(bundle.catalog)
                 P.require(bool(present), "CATALOG_EMPTY")
                 M.apply_catalog_snapshot(db, _bundle_batch_id(bundle),

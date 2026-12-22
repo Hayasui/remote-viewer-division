@@ -226,6 +226,8 @@ def series_check(args):
     P.require(bool(paths), "ARCHIVE_REQUIRED")
     readers = []
     try:
+        if args.s1_baseline:
+            readers.append(E.open_s1_baseline())
         for path in paths:
             readers.append(open_v2_archive(path))
         identity = E.series_id(readers)
@@ -324,6 +326,8 @@ def main():
     # v2 shard / multi-batch series options (ignored by the legacy commands above).
     ap.add_argument("--archive", action="append", dest="archives",
                     help="v2 shard ZIP; repeat in series order for series commands")
+    ap.add_argument("--s1-baseline", action="store_true",
+                    help="Prepend the pinned local S1 archive to one or more v2 series inputs")
     ap.add_argument("--ledger", help="v2 ledger folder to seal (seal-shard)")
     ap.add_argument("--target", help="Shard ZIP target (seal-shard) or release directory")
     ap.add_argument("--index", help="Append-only shard index path (seal-shard)")
@@ -346,6 +350,9 @@ def main():
     ap.add_argument("--out-dir", help="Directory to write new plan files (never overwrites)")
     args = ap.parse_args()
     try:
+        if args.s1_baseline:
+            P.require(args.command in ("build-series", "audit-series", "rebuild-series")
+                      and args.archive_sha is None, "S1_SERIES_ONLY")
         result = series_check(args) if args.command in SERIES_COMMANDS else check(args)
         print(P.packed(result).decode())
     except (P.Invalid, KeyError, sqlite3.Error, ValueError, TypeError, OSError,

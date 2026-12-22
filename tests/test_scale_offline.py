@@ -1,7 +1,8 @@
 """B4 offline tests: multi-batch series build, cross-package lineage, R8 and scale.
 
-Everything uses synthetic v2 ledgers and archives in temporary folders under
-``_scratch``. No network, no credentials, no writes to the real S1-local ledger,
+Synthetic v2 ledgers and archives live in temporary folders under ``_scratch``.
+Only the mixed-series test reads the pinned S1 archive, when available.
+No network, no credentials, no writes to the real S1-local ledger,
 ``归档/`` or ``交付/``. The heavy ~28k full-scale benchmark runs only when the
 environment variable ``RV_RUN_SCALE_OFFLINE=1`` is set.
 """
@@ -20,6 +21,7 @@ import unittest
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -216,6 +218,77 @@ def make_package(folder, target, batch_id, start, cohorts, respond):
     if outcome != "DONE":
         raise AssertionError(f"fixture {batch_id} ended {outcome}")
     return B.seal_shard(folder, target, script_commit=COMMIT)
+
+
+@unittest.skipUnless(B.BUNDLE.is_file(), "requires the local S1 archive (not in Git)")
+class S1MixedSeries(unittest.TestCase):
+    def test_pinned_baseline_update_and_gap_rebuild(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        first = E.open_s1_baseline()
+        self.addCleanup(first.close)
+        self.assertEqual(first.manifest["format"], B.FORMAT_V1)
+        self.assertEqual(first.batch_id, "steam-local-20261222")
+        self.assertEqual(first.sha256,
+                         "6c3cc965154d74237fc7c3414df05dc10249241ff4e73fce22b4862eae8eca0d")
+
+        def respond(job):
+            if job["stage"] == "review":
+                return dict(wire=review_wire(10))
+            if job["stage"] == "detail":
+                return dict(wire=detail_wire(job["appid"], name="Synthetic rename"))
+            self.assertEqual(job["stage"], "html")
+            return dict(wire=html_wire(job["appid"]))
+
+        start = epoch("2026-12-23T00:00:00Z")
+        update = make_package(root / "update", root / "update.zip", "b6-update", start,
+                              [("update", [413150], {})], respond)
+        self.addCleanup(update.close)
+        gap = make_package(root / "gap", root / "gap.zip", "b6-gap", start + 3600,
+                           [("retry_gap", [825300], {"target_stages": ["html"]})], respond)
+        self.addCleanup(gap.close)
+        series = [first, update, gap]
+        target = root / "mixed"
+        checksum = E.build_series(series, target, COMMIT)
+        manifest = E.audit_series(target, series, checksum)
+        self.assertEqual([b["batch_id"] for b in manifest["included_batches"]],
+                         [first.batch_id, "b6-update", "b6-gap"])
+        base = manifest["included_batches"][0]
+        self.assertEqual(base["archive_sha256"], first.sha256)
+        self.assertEqual(base["schema"], first.manifest["sample_schema"])
+        self.assertTrue(all(base[k] is None for k in
+                            ("config_sha256", "plan_sha256", "shard_id", "shard_index", "shard_total")))
+        db = E.open_ro(target / E.DB)
+        try:
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM admissions WHERE first_batch=?", (first.batch_id,)
+            ).fetchone()[0], 138)
+            self.assertEqual(db.execute(
+                "SELECT total FROM reviews WHERE appid=413150 AND language='all'"
+            ).fetchone()[0], 10)
+            self.assertEqual(db.execute(
+                "SELECT batch_id FROM tags WHERE appid=825300 AND active=1"
+            ).fetchone()[0], "b6-gap")
+            present = {r[0] for r in db.execute("SELECT appid FROM registry WHERE catalog_present=1")}
+            self.assertEqual(present, {s["appid"] for s in first.samples} & first.catalog.keys())
+        finally:
+            db.close()
+        rebuilt = E.rebuild_series(target, series, manifest)
+        self.assertEqual(rebuilt["logical_tables"], len(E.TABLES))
+
+        for bad in ([first], [update, first], [first, first, update]):
+            with self.assertRaisesRegex(P.Invalid, "^S1_POSITION$"):
+                E.build_series(bad, root / "wrong-order", COMMIT)
+            self.assertFalse((root / "wrong-order").exists())
+        tampered = root / B.BUNDLE.name
+        shutil.copyfile(B.BUNDLE, tampered)
+        with tampered.open("ab") as stream:
+            stream.write(b"changed")
+        with patch.object(B, "BUNDLE", tampered), self.assertRaisesRegex(P.Invalid, "^ARCHIVE_HASH$"):
+            E.open_s1_baseline()
 
 
 class R8Series(unittest.TestCase):
