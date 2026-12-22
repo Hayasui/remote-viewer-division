@@ -66,6 +66,10 @@ FROM games WHERE first_cohort = 'random' GROUP BY first_route;
 
 ## v2 分片与多批累积库（离线）
 
+**首批原包接入（B6.1）**。默认仍按顺序接收 v2 分片。若要把首批原包作为基线，在 `build-series`、`audit-series` 和 `rebuild-series` 三条命令中都加 `--s1-baseline`，其余 `--archive` 仅列后续 v2 包，至少一份。不要把首批 ZIP 再传入 `--archive`。原包按已签 SHA-256 和原 v1 规则复验，不转换、不改写。新目标须为独立目录。
+
+混合库保留每个原包的真实批号，首批无分片编号、配置摘要及计划摘要，清单中相应字段为空。完整目录按时间顺序与所有实际采样 ID 核对，目录名称可早于第一次采样。回查时按 `aliases` 中 `origin='directory'` 的批号和序号找目录页。未见保留旧值，不能据此判下架。首次准入证据显式保留原批号。
+
 以下命令属于 B2–B4 的 v2 分片与多批系列工具，全部在本机离线运行，不访问网络、不读取凭据，也不改动原始账本与已有归档。执行前要求 git 工作树干净，输出中的 `script_commit` 是当场读取的真实 `git rev-parse HEAD`，不再写死旧提交号。旧命令 `seal`、`metrics`、`build`、`audit`、`rebuild`、`find` 与 `交付/Steam_本机小样_20261222/` 的用法和输出保持不变；下方新命令与旧小样互不影响。
 
 ```powershell
