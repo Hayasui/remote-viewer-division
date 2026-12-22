@@ -7,22 +7,29 @@ The only access to real artifacts is the read-only legacy ``metrics`` parity che
 import hashlib
 import json
 import os
+from collections import Counter
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from steam import batch as BATCH
+from steam import collect as C
 from steam import ledger as L
 from steam import package as B
+from steam import plan as PLAN
 from steam import protocol as P
 from steam import report as R
+from steam import verify as V
 
 ROOT = Path(__file__).resolve().parents[1]
 VALID_FROM = "2020-01-01T00:00:00Z"
@@ -860,6 +867,522 @@ class ShardedArchiveTests(unittest.TestCase):
         self.assertIn("seed", bundle.manifest)
         self.assertEqual(metrics["projection"]["bootstrap"]["seed"],
                          bundle.manifest["seed"])
+
+
+class Stage2OfflinePatchTests(unittest.TestCase):
+    """Stage-2 regressions: F3 block event, F4 settlement, F7a handle reuse, F8 plan, F10.3."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=L.BASE / "_scratch")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def assertInvalid(self, code, func, *args, **kwargs):
+        with self.assertRaises(P.Invalid) as caught:
+            func(*args, **kwargs)
+        self.assertEqual(caught.exception.args[0], code)
+
+    def make_past_ledger(self, base, cfg, start, mono0, window_s, ids):
+        """A crashed RUNNING ledger: retry_gap html jobs reserved but never saved."""
+        folder, marker = C.batch_paths(cfg)
+        self.assertEqual(folder.parent, base.parent.resolve())
+        L.create(folder, start, mono0, config=cfg, window_s=window_s)
+        L.persist(marker, C._marker_payload(cfg.batch_id, cfg.config_sha256, start, mono0))
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", list(ids), target_stages=["html"])
+            worker = L.worker_start(db, start + 1.0)
+            for offset, _appid in enumerate(ids):
+                now = start + 1.0 + offset * 0.5
+                ready, _, pending = L.pick_many(db, now, 1)
+                row, gap = ready[0]
+                L.reserve(db, row, worker, now, mono0 + 1.0 + offset * 0.5, gap, pending)
+        finally:
+            db.close()
+        return folder, marker, start + window_s  # deadline
+
+    # ------------------------------------------------------------------
+    # F3: the shared stop_dispatch event closes the 429/os.fsync race.
+    # ------------------------------------------------------------------
+    def test_f3_block_event_closes_fsync_dispatch_race(self):
+        base = self.root / "steam-synthetic-base"
+        with patch.object(L, "AREA", base):
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id="b2-fsync-race", mode="bench", concurrency=4, max_calls=20,
+                review_min_gap_s=0.02, store_min_gap_s=0.02))
+            folder, _marker = C.begin_batch(cfg)
+            db = L.connect(folder)
+            try:
+                with db:
+                    L.add_sample(db, "update", [1001, 1002])
+                    L.add_sample(db, "retry_gap", [2001, 2002, 2003, 2004],
+                                 target_stages=["html"])
+            finally:
+                db.close()
+
+            def respond(job):
+                if job["stage"] == "html" and job["appid"] == 2001:
+                    return dict(latency=0.0, status=429, retry=5)
+                if job["stage"] == "review":
+                    return dict(latency=0.4, status=200, wire=review_wire(150))
+                if job["stage"] == "detail":
+                    return dict(latency=0.4, status=200, wire=detail_wire(job["appid"]))
+                return dict(latency=0.4, status=200, wire=html_wire(job["appid"]))
+
+            lock = threading.Lock()
+            transport_calls = []  # (stage, arg, appid) recorded at fake-transport entry
+            second_entered = threading.Event()
+
+            def transport(job, tls, control):
+                with lock:
+                    transport_calls.append((job["stage"], job["arg"], job["appid"]))
+                if job["stage"] == "html" and job["appid"] == 2001:
+                    # The 429 is only stamped once a companion request is already in
+                    # flight, like a real overlap; this keeps the overlap deterministic.
+                    second_entered.wait(timeout=5.0)
+                else:
+                    second_entered.set()
+                plan = respond(job)
+                time.sleep(plan["latency"])
+                if plan["status"] != 200:
+                    return plan["status"], plan.get("retry"), None
+                return 200, None, plan["wire"]
+
+            real_save = L.save
+
+            def slow_save(folder_, ev, body=None, width=4):
+                time.sleep(0.08)  # emulates the NTFS fsync window after the 429 is stamped
+                return real_save(folder_, ev, body, width=width)
+
+            # The contract is about reservations (``started`` instants), not about when
+            # the OS happens to schedule a worker thread. Record every reserve() call.
+            real_reserve = L.reserve
+            reserved_now = []
+
+            def spy_reserve(db_, job_, worker_, now_, mono_, gap_, pending_):
+                reserved_now.append(now_)
+                return real_reserve(db_, job_, worker_, now_, mono_, gap_, pending_)
+
+            with patch.object(L, "save", side_effect=slow_save), \
+                    patch.object(L, "reserve", side_effect=spy_reserve):
+                code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                                   verbose=False)
+            self.assertEqual(code, 2)
+            db = L.connect(folder, readonly=True)
+            try:
+                self.assertEqual(L.status(db)["state"], "BLOCKED")
+                rows = [dict(r) for r in db.execute(
+                    """SELECT t.*, j.state AS job_state, j.result AS job_result
+                       FROM trace t JOIN jobs j ON j.id=t.job ORDER BY t.seq""")]
+            finally:
+                db.close()
+            blocked = [r for r in rows if r["http"] == 429]
+            self.assertEqual(len(blocked), 1)
+            block_finished = blocked[0]["finished"]
+            # Deterministic F3 contract: no reservation (and hence no ledger row) was made
+            # after the block completed, including during the slowed-down fsync window.
+            self.assertEqual(len(reserved_now), len(rows))
+            self.assertEqual([r["started"] for r in rows], reserved_now)
+            self.assertTrue(all(r["started"] <= block_finished for r in rows), rows)
+            self.assertTrue(all(t <= block_finished for t in reserved_now), reserved_now)
+            self.assertGreaterEqual(len(rows), 2)
+            # A worker that reached the transport only after the event was set must skip
+            # the external call and settle locally as retryable INTERRUPTED. Threads that
+            # entered the transport before the block (normal case) finish normally.
+            interrupted = [r for r in rows if r["error"] == "INTERRUPTED"]
+            delivered = [r for r in rows if r["error"] != "INTERRUPTED"]
+            for row in interrupted:
+                self.assertEqual(row["try_no"], 1)
+                self.assertIsNone(row["http"])
+                self.assertIsNone(row["artifact"])
+                self.assertIsNone(row["bytes"])
+                self.assertIsNone(row["sha256"])
+                self.assertIsNone(row["job_result"])
+                self.assertEqual(row["job_state"], "wait")  # try 1: retryable locally
+                self.assertGreaterEqual(row["finished"], row["started"])
+            key = lambda r: (r["stage"], r["arg"], r["appid"])  # noqa: E731
+            self.assertEqual(Counter(map(key, delivered)), Counter(transport_calls))
+            self.assertEqual(len(transport_calls) + len(interrupted), len(rows))
+            target = self.root / "fsync-race.zip"
+            reader = B.seal_shard(folder, target, script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            self.assertEqual(reader.control["status"], "BLOCKED")
+            verified = B.verify_bundle(target, reader.sha256)
+            self.addCleanup(verified.close)
+            self.assertEqual(verified.sha256, reader.sha256)
+            self.assertEqual(R.concurrency_metrics(verified)["starts_after_block"], 0)
+            # No local settlement pretends to have a response or a redirect target.
+            for path in (folder / "events").iterdir():
+                self.assertNotIn("location", path.read_text(encoding="utf-8").lower())
+
+    def test_f3_pre_settled_interrupted_skips_transport_and_seals(self):
+        # Part A: a worker reaching attempt() after stop is set never calls the transport.
+        job = dict(id=1, cohort="bench_c1", appid=4242, stage="html", arg="english")
+        stop = threading.Event()
+        stop.set()
+        calls = []
+
+        def forbidden(*_args):
+            calls.append(1)
+            raise AssertionError("transport must not be called after stop is set")
+
+        ev, body = C.attempt(job, 7, None, None, forbidden, stop=stop)
+        self.assertEqual(calls, [])
+        self.assertIsNone(body)
+        self.assertEqual(set(ev), {"seq", "finished", "http", "error", "retry_after",
+                                   "wire_bytes", "wire_sha", "artifact", "bytes", "sha256",
+                                   "result"})
+        self.assertEqual((ev["seq"], ev["error"], ev["http"], ev["result"], ev["artifact"]),
+                         (7, "INTERRUPTED", None, None, None))
+        self.assertNotIn("location", P.packed(ev).decode().lower())
+        # A clear event reaches the transport; a block response sets the event.
+        open_stop = threading.Event()
+        ev_ok, body_ok = C.attempt(job, 8, None, None,
+                                   lambda *_: (200, None, html_wire(4242)), stop=open_stop)
+        self.assertEqual((calls, ev_ok["error"], open_stop.is_set()), ([], None, False))
+        self.assertTrue(body_ok)
+        blocking = threading.Event()
+        ev_429, _ = C.attempt(job, 9, None, None, lambda *_: (429, 5, None), stop=blocking)
+        self.assertTrue(blocking.is_set())
+        self.assertEqual((ev_429["http"], ev_429["error"]), (429, "HTTP_429"))
+
+        # Part B: such a local INTERRUPTED settlement is a valid retryable record that
+        # seals and verifies like the crash-recovery settlement.
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b2-local-interrupted", mode="bench", concurrency=1, max_calls=5,
+            review_min_gap_s=0.02, store_min_gap_s=0.02))
+        folder = self.root / "local-interrupted-ledger"
+        start = time.time() - 1000.0
+        L.create(folder, start, time.monotonic() - 1000.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [2401], target_stages=["html"])
+            worker = L.worker_start(db, start + 1.0)
+            now = time.time()
+            ready, _, pending = L.pick_many(db, now, 1)
+            row, gap = ready[0]
+            self.assertEqual((row["stage"], row["appid"]), ("html", 2401))
+            seq = L.reserve(db, row, worker, now, time.monotonic(), gap, pending)
+            stop2 = threading.Event()
+            stop2.set()
+            ev2, body2 = C.attempt(dict(row), seq, None, L.head(db), forbidden, stop=stop2)
+            self.assertEqual((ev2["seq"], ev2["error"], ev2["http"], ev2["result"]),
+                             (seq, "INTERRUPTED", None, None))
+            self.assertIsNone(body2)
+            self.assertEqual(calls, [])
+            self.assertGreaterEqual(ev2["finished"], now)
+            L.save(folder, ev2, body2, width=L.head(db)["seq_width"])
+            L.finish(db, folder, ev2)
+            probe = [dict(r) for r in db.execute("SELECT * FROM trace")]
+            self.assertEqual((probe[0]["try_no"], probe[0]["error"], probe[0]["http"],
+                              probe[0]["artifact"]), (1, "INTERRUPTED", None, None))
+            job_row = dict(db.execute("SELECT state,due FROM jobs").fetchone())
+            self.assertEqual(job_row["state"], "wait")
+            self.assertAlmostEqual(job_row["due"], ev2["finished"] + 30.0, places=6)
+            self.assertEqual(L.status(db)["pending"], 1)
+            L.worker_stop(db, worker, "TIME", time.time())
+        finally:
+            db.close()
+        target = self.root / "local-interrupted.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "TIME")
+        self.assertEqual((reader.attempts[0]["error"], reader.attempts[0]["try_no"],
+                          reader.attempts[0]["http"]), ("INTERRUPTED", 1, None))
+        verified = B.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertEqual(verified.sha256, reader.sha256)
+
+    # ------------------------------------------------------------------
+    # F4: clamped INTERRUPTED settlement and strictly offline close-abandoned.
+    # ------------------------------------------------------------------
+    def test_f4_resume_past_deadline_clamps_interrupted_and_seals(self):
+        base = self.root / "steam-synthetic-base"
+        with patch.object(L, "AREA", base):
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id="b4-resume-clamp", mode="retry_gap", concurrency=1, max_calls=5,
+                window_seconds=300, reserve_seconds=45,
+                review_min_gap_s=0.02, store_min_gap_s=0.02))
+            now = time.time()
+            start = now - 400.0
+            mono0 = time.monotonic() - 400.0
+            folder, _marker, deadline = self.make_past_ledger(base, cfg, start, mono0, 300,
+                                                               [501])
+            self.assertLess(deadline, now)  # deadline already passed, grant window still open
+            code = C.run_batch(folder, cfg, transport=lambda *a: (_ for _ in ()).throw(
+                AssertionError("no network while resuming a closed window")),
+                hard_timer=False, verbose=False)
+            self.assertEqual(code, 0)
+            db = L.connect(folder, readonly=True)
+            try:
+                summary = L.status(db)
+                rows = [dict(r) for r in db.execute("SELECT * FROM trace")]
+                self.assertEqual(summary["state"], "TIME")
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["error"], "INTERRUPTED")
+                self.assertLessEqual(rows[0]["finished"], deadline)
+                self.assertGreaterEqual(rows[0]["finished"], rows[0]["started"])
+                self.assertAlmostEqual(rows[0]["finished"], deadline, places=6)
+                self.assertEqual(db.execute("SELECT state FROM jobs").fetchone()[0], "wait")
+            finally:
+                db.close()
+            target = self.root / "resume-clamp.zip"
+            reader = B.seal_shard(folder, target, script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            self.assertEqual(reader.control["status"], "TIME")
+            verified = B.verify_bundle(target, reader.sha256)
+            self.addCleanup(verified.close)
+            self.assertEqual(verified.attempts[0]["error"], "INTERRUPTED")
+
+    def test_f4_close_abandoned_settles_after_deadline_and_grant_window(self):
+        base = self.root / "steam-synthetic-base"
+        now = time.time()
+        with patch.object(L, "AREA", base):
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id="b4-abandoned", mode="retry_gap", concurrency=2, max_calls=10,
+                window_seconds=300, reserve_seconds=45,
+                valid_from_utc=P.iso(now - 1000.0), valid_until_utc=P.iso(now - 400.0),
+                review_min_gap_s=0.02, store_min_gap_s=0.02))
+            start = now - 1000.0
+            folder, _marker, deadline = self.make_past_ledger(base, cfg, start, 0.0, 300,
+                                                               [601, 602])
+            self.assertLess(deadline, now)
+            self.assertLess(cfg.valid_until_epoch, now)
+            # No grant window remains: the ordinary resume path would refuse GRANT_WINDOW.
+            self.assertInvalid("GRANT_WINDOW", cfg.check_window, now)
+            db = L.connect(folder, readonly=True)
+            try:
+                self.assertEqual(L.head(db)["status"], "RUNNING")
+                self.assertEqual(db.execute("SELECT count(*) FROM attempts WHERE finished IS NULL"
+                                            ).fetchone()[0], 2)
+            finally:
+                db.close()
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "steam" / "verify.py"),
+                 "close-abandoned", "--ledger", str(folder)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertEqual((result["status"], result["changed"], result["attempts"]),
+                             ("TIME", True, 2))
+            self.assertEqual(result["script_commit"], V.worktree_head())
+            again = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "steam" / "verify.py"),
+                 "close-abandoned", "--ledger", str(folder)],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertEqual(json.loads(again.stdout)["changed"], False)
+            target = self.root / "abandoned.zip"
+            reader = B.seal_shard(folder, target, script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            self.assertEqual(reader.control["status"], "TIME")
+            verified = B.verify_bundle(target, reader.sha256)
+            self.addCleanup(verified.close)
+            self.assertEqual(len(verified.attempts), 2)
+            for row in verified.attempts:
+                self.assertEqual(row["error"], "INTERRUPTED")
+                self.assertLessEqual(row["finished"], deadline)
+                self.assertGreaterEqual(row["finished"], row["started"])
+
+    # ------------------------------------------------------------------
+    # F7a: BundleReader lazily opens and reuses one read-only ZipFile.
+    # ------------------------------------------------------------------
+    def test_f7a_bundle_reader_reuses_one_zip_handle(self):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b2-reuse", mode="bench", concurrency=1, max_calls=10,
+            review_min_gap_s=0.02, store_min_gap_s=0.02))
+        folder = self.root / "reuse-ledger"
+        L.create(folder, time.time() - 1000.0, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "update", [1001])
+        finally:
+            db.close()
+        self.assertEqual(simulate(folder, cfg, plain_responder(latency=0.005)), "DONE")
+        target = self.root / "reuse.zip"
+        sealed = B.seal_shard(folder, target, script_commit=COMMIT)
+        sealed_sha = sealed.sha256
+        sealed.close()
+        reader = B.verify_bundle(target, sealed_sha)
+        self.addCleanup(reader.close)
+        self.assertIsNone(reader._zip)  # lazy: nothing open until the first member read
+        with patch.object(B.zipfile, "ZipFile", wraps=zipfile.ZipFile) as factory:
+            good = [a for a in reader.attempts if not a["error"]]
+            self.assertGreaterEqual(len(good), 3)
+            for attempt in good:
+                reader.body(attempt)
+            for name, data in reader.iter_bodies():
+                self.assertEqual(P.digest(data), reader.records[name]["sha256"])
+            with reader.open_body(good[0]["artifact"]) as stream:
+                self.assertEqual(len(stream.read()), good[0]["bytes"])
+            self.assertEqual(factory.call_count, 1)  # one handle for every read above
+            reader.close()
+            self.assertIsNone(reader._zip)
+            self.assertEqual(len(reader.body(good[0])), good[0]["bytes"])
+            self.assertEqual(factory.call_count, 2)  # released, then lazily reopened
+
+    # ------------------------------------------------------------------
+    # F8: plan.json <-> sample equivalence and the embedded plan copy.
+    # ------------------------------------------------------------------
+    def retamper(self, src, dst, edits):
+        with zipfile.ZipFile(src, "r") as zin:
+            members = {name: zin.read(name) for name in zin.namelist()}
+        for name, editor in edits.items():
+            members[name] = editor(members[name])
+        doc = json.loads(members["manifest.json"])
+        for item in doc["files"]:
+            if item["file"] in edits:
+                data = members[item["file"]]
+                item["bytes"] = len(data)
+                item["sha256"] = P.digest(data)
+        doc["uncompressed_bytes"] = sum(item["bytes"] for item in doc["files"])
+        members["manifest.json"] = P.packed(doc)
+        with zipfile.ZipFile(dst, "x") as zout:
+            for name, data in members.items():
+                zout.writestr(name, data)
+        return dst
+
+    def edit_jsonl(self, data, change):
+        rows = [P.parse_json(line) for line in data.splitlines()]
+        change(rows)
+        return b"\n".join(P.packed(row) for row in rows) + b"\n"
+
+    def test_f8_plan_equivalence_and_embedded_plan_copy(self):
+        base = self.root / "steam-synthetic-base"
+        with patch.object(L, "AREA", base):
+            # (a) seal uses the embedded ledger plan.json even after cfg.plan_path is gone.
+            plan = PLAN.plan_full_shards([1001, 1002], 2, batch_prefix="f8s")[0]
+            plan_path = plan.write(self.root / "f8s-plan.json")
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id=plan.batch_id, mode="shard", concurrency=1, max_calls=10,
+                review_min_gap_s=0.02, store_min_gap_s=0.02,
+                plan_path=str(plan_path), plan_sha256=plan.sha256))
+            folder, _marker = C.begin_batch(cfg, require_plan=True)
+            self.assertTrue((folder / "plan.json").is_file())
+            transport = lambda job, tls, control: (
+                200, None, review_wire(50))  # noqa: E731
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+            self.assertEqual(code, 0)
+            plan_path.unlink()
+            self.assertFalse(plan_path.exists())
+            reader = B.seal_shard(folder, self.root / "f8-embedded.zip",
+                                  script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            self.assertEqual(reader.manifest["plan_sha256"], plan.sha256)
+            self.assertEqual(reader.records["plan.json"]["sha256"], plan.sha256)
+            verified = B.verify_bundle(self.root / "f8-embedded.zip", reader.sha256)
+            self.addCleanup(verified.close)
+
+            # (b) a plan-1 retry_gap ledger with one unstarted job for tamper fixtures.
+            item = dict(cohort="retry_gap", force_full=0, target_stages=["html"])
+            document = dict(
+                schema=PLAN.PLAN_SCHEMA, kind="retry_gap", batch_id="f8gap",
+                mode="retry_gap", counts={"retry_gap": 2},
+                overlaps=[dict(appid=8101, also_in=[]), dict(appid=8102, also_in=[])],
+                items=[dict(ordinal=1, appid=8101, **item),
+                       dict(ordinal=2, appid=8102, **item)])
+            data = P.packed(document)
+            gap_path = self.root / "f8gap.json"
+            gap_path.write_bytes(data)
+            cfg2 = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id="f8gap", mode="retry_gap", concurrency=1, max_calls=1,
+                review_min_gap_s=0.02, store_min_gap_s=0.02,
+                plan_path=str(gap_path), plan_sha256=P.digest(data)))
+            folder2, _ = C.begin_batch(cfg2, require_plan=True)
+            gap_transport = lambda job, tls, control: (  # noqa: E731
+                200, None, html_wire(job["appid"]))
+            code2 = C.run_batch(folder2, cfg2, transport=gap_transport, hard_timer=False,
+                                verbose=False)
+            self.assertEqual(code2, 0)
+            probe = L.connect(folder2, readonly=True)
+            try:
+                self.assertEqual(L.status(probe)["state"], "COUNT")
+            finally:
+                probe.close()
+            good_zip = self.root / "f8gap.zip"
+            sealed = B.seal_shard(folder2, good_zip, script_commit=COMMIT)
+            good_sha = sealed.sha256
+            sealed.close()
+            checked = B.verify_bundle(good_zip, good_sha)
+            self.addCleanup(checked.close)
+            self.assertEqual([a["appid"] for a in checked.attempts], [8101])
+            self.assertEqual(checked.jobs[1]["state"], "queued")
+
+            def swap_appid(rows):
+                for row in rows:
+                    if row["appid"] == 8102:
+                        row["appid"] = 8199
+
+            def swap_tokens(rows):
+                for row in rows:
+                    if row["appid"] == 8102 and "target_stages" in row:
+                        row["target_stages"] = '["detail"]'
+
+            def swap_stage(rows):
+                for row in rows:
+                    if row["appid"] == 8102:
+                        row["stage"] = "detail"
+
+            bad_appid = self.retamper(good_zip, self.root / "f8-bad-appid.zip", {
+                "index/sample.jsonl": lambda d: self.edit_jsonl(d, swap_appid),
+                "index/jobs.jsonl": lambda d: self.edit_jsonl(d, swap_appid)})
+            self.assertInvalid("PLAN_MISMATCH", B.verify_bundle, bad_appid)
+            bad_stages = self.retamper(good_zip, self.root / "f8-bad-stages.zip", {
+                "index/sample.jsonl": lambda d: self.edit_jsonl(d, swap_tokens),
+                "index/jobs.jsonl": lambda d: self.edit_jsonl(d, swap_stage)})
+            self.assertInvalid("PLAN_MISMATCH", B.verify_bundle, bad_stages)
+            # verify.py plan --plan now runs the full structural validator.
+            self.assertInvalid("PLAN_ITEM", V._inspect_plan,
+                               self._broken_plan(document))
+            self.assertEqual(V._inspect_plan(gap_path)["count"], 2)
+
+    def _broken_plan(self, document):
+        broken = json.loads(json.dumps(document))
+        del broken["items"][1]["appid"]
+        path = self.root / "broken-plan.json"
+        path.write_bytes(P.packed(broken))
+        return path
+
+    # ------------------------------------------------------------------
+    # F10.3: paused multi-worker intervals are excluded from batch/span rates.
+    # ------------------------------------------------------------------
+    def test_f10_3_concurrency_metrics_exclude_worker_pauses_and_split_items(self):
+        def row(seq, stage, started, finished, error=None, http=200, gap=0.1):
+            return dict(seq=seq, job=seq, stage=stage, arg="english", appid=9000 + seq,
+                        started=started, finished=finished, error=error, http=http, gap=gap,
+                        bytes=None)
+        workers = [dict(id=1, started=0.0, ended=10.0, outcome="PAUSE_TEST"),
+                   dict(id=2, started=15.0, ended=25.0, outcome="DONE")]
+        rows = [row(1, "review", 1.0, 4.0), row(2, "html", 2.0, 5.0),
+                row(3, "review", 16.0, 20.0), row(4, "html", 21.0, 21.5, "HTTP_302", 302),
+                row(5, "review", 22.0, 22.5, "HTTP_503", 503)]
+        bundle = SimpleNamespace(control=dict(started=0.0, stopped=25.0, concurrency=2),
+                                 attempts=rows, workers=workers)
+        m = R.concurrency_metrics(bundle)
+        self.assertAlmostEqual(m["pause_seconds"], 5.0, places=6)
+        # batch window 25 s minus the 5 s gap between worker 1 and worker 2.
+        self.assertAlmostEqual(m["batch_seconds"], 20.0, places=6)
+        # span 1.0 .. 22.5 = 21.5 s minus the same 5.0 s pause inside it.
+        self.assertAlmostEqual(m["span_seconds"], 16.5, places=6)
+        self.assertAlmostEqual(m["active_seconds"], 9.0, places=6)  # [1,5]+[16,20]+.5+.5
+        self.assertAlmostEqual(m["overlap_seconds"], 2.0, places=6)
+        self.assertEqual(m["overlap_count"], 1)
+        self.assertAlmostEqual(m["valid_per_min"], 3 * 60 / 16.5, places=6)
+        self.assertAlmostEqual(m["batch_valid_per_min"], 3 * 60 / 20.0, places=6)
+        self.assertAlmostEqual(m["lanes"]["review"]["span_seconds"], 16.5, places=6)
+        self.assertAlmostEqual(m["lanes"]["store"]["span_seconds"], 14.5, places=6)
+        self.assertAlmostEqual(m["lanes"]["review"]["batch_valid_per_min"], 2 * 60 / 20.0,
+                               places=6)
+        # F6 split: the 302 is an item anomaly, the 503 a system failure.
+        self.assertEqual((m["valid"], m["failed"], m["item_failed"], m["system_failed"]),
+                         (3, 2, 1, 1))
+        self.assertEqual(m["item_error_counts"], {"HTTP_302": 1})
+        self.assertAlmostEqual(m["item_failure_ratio"], 0.2, places=6)
+        self.assertEqual(m["error_counts"], {"HTTP_302": 1, "HTTP_503": 1})
 
 
 if __name__ == "__main__":

@@ -149,11 +149,11 @@ class IncrementalSamples(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        M.initialize(self.db, schema=M.SCHEMA_V2)
+        M.initialize(self.db, schema=M.SCHEMA_V3)
         with self.db:
             for name, stamp in (("fixture-01", T1), ("fixture-02", T2), ("fixture-03", T3)):
                 self.db.execute("INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)",
-                                (name, "fixture", M.SCHEMA_V2, PROTOCOL, "fixture",
+                                (name, "fixture", M.SCHEMA_V3, PROTOCOL, "fixture",
                                  "synthetic", stamp, stamp, "DONE"))
 
     def one(self, sql, params=()):
@@ -483,6 +483,73 @@ class IncrementalSamples(unittest.TestCase):
         self.assertFalse(M.apply(self.db, only_html))
         self.assertEqual(self.db.total_changes, before)
 
+    def test_f2_not_started_keeps_prior_failure_and_success_states(self):
+        # (2) Three HTTP_302 html failures, then a batch where those html jobs were never sent.
+        targets = (900011, 900012, 900013)
+        for appid in targets:
+            self.assertTrue(M.apply(self.db, full_obs(appid, T1, "fixture-01",
+                                                      (250, 130, 10), html_failure="HTTP_302")))
+        before = self.rows("""SELECT appid,status,failure,checked_at,batch_id,seq FROM stage_status
+                              WHERE stage='html' ORDER BY appid""")
+        self.assertEqual([r[1:] for r in before],
+                         [("RETRY", "HTTP_302", T1, "fixture-01", 5)] * 3)
+        for appid in targets:
+            obs = M.Observation("fixture-02", "fixture", appid, T2, {},
+                                (M.Reading("html", "english", T2, None, None, "NOT_STARTED"),))
+            self.assertTrue(M.apply(self.db, obs))
+        after = self.rows("""SELECT appid,status,failure,checked_at,batch_id,seq FROM stage_status
+                             WHERE stage='html' ORDER BY appid""")
+        self.assertEqual(after, before)  # the HTTP_302 evidence is not erased
+        for appid in targets:
+            row = self.one("SELECT decision,next_queue,type_gate FROM registry WHERE appid=?",
+                           (appid,))
+            self.assertEqual(row, ("retained", "update", "eligible"))
+        # (3) An update batch stopped by COUNT: review/all succeeded, the rest never started.
+        appid = 900021
+        self.assertTrue(M.apply(self.db, full_obs(appid, T1, "fixture-01", (250, 120, 10))))
+        good = self.rows("""SELECT stage,arg,status,failure,checked_at,batch_id,seq FROM stage_status
+                            WHERE appid=? ORDER BY stage,arg""", (appid,))
+        self.assertEqual(len(good), 5)
+        self.assertTrue(all(r[2] == "OK" and r[3] is None for r in good))
+        update = M.Observation("fixture-02", "update", appid, T2, {}, (
+            M.Reading("review", "all", T2, 1, make_stats(150)),
+            M.Reading("review", "english", T2, None, None, "NOT_STARTED"),
+            M.Reading("review", "schinese", T2, None, None, "NOT_STARTED"),
+            M.Reading("detail", "english", T2, None, None, "NOT_STARTED")))
+        self.assertTrue(M.apply(self.db, update))
+        self.assertEqual(self.rows("SELECT field,missing_latest FROM texts WHERE appid=? "
+                                   "ORDER BY field", (appid,)),
+                         [("about_the_game", 0), ("detailed_description", 0),
+                          ("short_description", 0)])
+        status = {tuple(r[:2]): tuple(r[2:]) for r in self.rows(
+            """SELECT stage,arg,status,failure,checked_at,batch_id,seq FROM stage_status
+               WHERE appid=?""", (appid,))}
+        self.assertEqual(status[("review", "all")],
+                         ("OK", None, T2, "fixture-02", 1))
+        self.assertEqual(status[("review", "english")],
+                         ("OK", None, T1, "fixture-01", 2))
+        self.assertEqual(status[("review", "schinese")],
+                         ("OK", None, T1, "fixture-01", 3))
+        self.assertEqual(status[("detail", "english")],
+                         ("OK", None, T1, "fixture-01", 4))
+        self.assertEqual(status[("html", "english")],
+                         ("OK", None, T1, "fixture-01", 5))
+        self.assertEqual(self.one("""SELECT route,type_gate,decision,next_queue FROM registry
+                                     WHERE appid=?""", (appid,)),
+                         ("all", "eligible", "retained", "update"))
+        # A not-started review language falls back to the stored route instead of 'unknown'.
+        appid2 = 900022
+        self.assertTrue(M.apply(self.db, full_obs(appid2, T1, "fixture-01", (250, 120, 10))))
+        partial = M.Observation("fixture-02", "update", appid2, T2, {}, (
+            M.Reading("review", "all", T2, 1, make_stats(150)),
+            M.Reading("review", "english", T2, None, None, "NOT_STARTED"),
+            M.Reading("review", "schinese", T2, None, None, "NOT_STARTED"),
+            M.Reading("detail", "english", T2, None, None, "NOT_STARTED")))
+        self.assertTrue(M.apply(self.db, partial))
+        self.assertEqual(self.one("""SELECT route,type_gate,decision,next_queue FROM registry
+                                     WHERE appid=?""", (appid2,)),
+                         ("all", "eligible", "retained", "update"))
+
     def test_v1_single_batch_evidence_layout_is_unchanged(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
@@ -513,7 +580,7 @@ class MergeTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
-        M.initialize(self.db, schema=M.SCHEMA_V2)
+        M.initialize(self.db, schema=M.SCHEMA_V3)
 
     def one(self, sql, params=()):
         row = self.db.execute(sql, params).fetchone()
@@ -526,7 +593,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(
             self.one("""SELECT batch_id,source,schema_version,protocol,source_commit,
                                archive_sha256,started_at,stopped_at,outcome FROM batches"""),
-            ("series-01", "Steam", M.SCHEMA_V2, PROTOCOL, COMMIT, bundle.sha256,
+            ("series-01", "Steam", M.SCHEMA_V3, PROTOCOL, COMMIT, bundle.sha256,
              P.iso(E1), P.iso(E1), "DONE"))
         self.assertEqual(self.one("SELECT count(*) FROM requests"), (5,))
         before = self.db.total_changes

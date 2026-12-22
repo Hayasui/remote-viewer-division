@@ -12,6 +12,9 @@ from . import PROTOCOL, SCHEMA
 from . import protocol as P
 
 SCHEMA_V2 = "rv-steam-local-2"
+SCHEMA_V3 = "rv-steam-local-3"
+# Schemas that carry the multi-batch capability (catalog presence columns). v1 stays frozen.
+CAPABILITY_SCHEMAS = (SCHEMA_V2, SCHEMA_V3)
 
 FIELDS = ("short_description", "about_the_game", "detailed_description")
 SOFTWARE = frozenset(s.casefold() for s in (
@@ -134,12 +137,26 @@ _V2_NEW = ("    store_url TEXT NOT NULL,\n"
 if DDL.count(_V2_TAIL) != 1:
     raise RuntimeError("v1 registry DDL shape changed")
 DDL_V2 = DDL.replace(_V2_TAIL, _V2_NEW)
+# v3 only appends one nullable registry column naming the catalog batch that supplied
+# directory_name / catalog_seq / catalog_row; v1 and v2 DDL stay byte-identical.
+_V3_NEW = ("    store_url TEXT NOT NULL,\n"
+           "    catalog_present INTEGER CHECK(catalog_present IN (0,1)),\n"
+           "    catalog_absent_since TEXT,\n"
+           "    catalog_batch_id TEXT REFERENCES batches\n) STRICT;")
+DDL_V3 = DDL.replace(_V2_TAIL, _V3_NEW)
 
 
 def _schema(db):
     """Return the initialized model schema of ``db`` from its registry columns."""
     columns = {row[1] for row in db.execute("PRAGMA table_info(registry)")}
+    if "catalog_batch_id" in columns:
+        return SCHEMA_V3
     return SCHEMA_V2 if "catalog_present" in columns else SCHEMA
+
+
+def _multibatch(db):
+    """True for the v2/v3 capability schemas; the frozen v1 path never enters here."""
+    return _schema(db) in CAPABILITY_SCHEMAS
 
 
 class Plain(HTMLParser):
@@ -239,8 +256,8 @@ def observations(bundle):
 def initialize(db, *, schema=SCHEMA):
     """Initialize a fresh model database. Default remains the unchanged v1 schema."""
     db.row_factory = sqlite3.Row
-    P.require(schema in (SCHEMA, SCHEMA_V2), "SCHEMA")
-    db.executescript(DDL if schema == SCHEMA else DDL_V2)
+    P.require(schema in (SCHEMA, SCHEMA_V2, SCHEMA_V3), "SCHEMA")
+    db.executescript(DDL if schema == SCHEMA else DDL_V2 if schema == SCHEMA_V2 else DDL_V3)
 
 
 def _bundle_rows(bundle, batch_id):
@@ -288,6 +305,13 @@ def _alias(db, obs, name, origin, stamp, seq):
 
 
 def _status(db, obs, step):
+    if step.failure == "NOT_STARTED" and _multibatch(db):
+        # F2: a queued-never-sent request carries no evidence. Never let it overwrite an
+        # existing status/failure/seq of an earlier batch; only seed a missing row.
+        exists = db.execute("SELECT 1 FROM stage_status WHERE appid=? AND stage=? AND arg=?",
+                            (obs.appid, step.stage, step.arg)).fetchone()
+        if exists is not None:
+            return
     if step.failure == "NOT_STARTED":
         status = "NOT_STARTED"
     elif step.failure:
@@ -467,12 +491,19 @@ def apply(db, obs):
     P.require(all((s.failure is None) == (s.value is not None) for s in obs.readings),
               "FAILURE_PAYLOAD")
     ok = {k: v for k, v in steps.items() if not v.failure}
-    v2 = _schema(db) == SCHEMA_V2
+    schema = _schema(db)
+    v2 = schema in CAPABILITY_SCHEMAS
+    v3 = schema == SCHEMA_V3
     has_reviews = any(stage == "review" for stage, _ in steps)
-    prior_row = db.execute("SELECT route,type_gate FROM registry WHERE appid=?",
-                           (obs.appid,)).fetchone()
+    prior_row = db.execute(
+        "SELECT route,type_gate,decision,next_queue FROM registry WHERE appid=?",
+        (obs.appid,)).fetchone()
     prior_route = None if prior_row is None else prior_row[0]
     prior_gate = None if prior_row is None else prior_row[1]
+    # F2: NOT_STARTED readings carry no evidence; on v2/v3 they never downgrade a row.
+    not_started = [r for r in obs.readings if r.failure == "NOT_STARTED"] if v2 else []
+    pending_reviews = any(r.stage == "review" for r in not_started)
+    pending_detail = any(r.stage == "detail" for r in not_started)
     stored = _stored_reviews(db, obs.appid)
     evidence = {}
     counts = []
@@ -518,18 +549,22 @@ def apply(db, obs):
             route = prior_route
         else:
             route = from_stored
+    if pending_reviews and route == "unknown" and prior_route is not None:
+        route = prior_route
     detail = ok.get(("detail", "english"))
     html = ok.get(("html", "english"))
     if detail:
         P.require(detail.value["steam_appid"] == obs.appid, "CROSS_APP")
         gate = P.type_gate(detail.value, date.fromisoformat(detail.at[:10]))
-    elif ("detail", "english") in steps:
+    elif ("detail", "english") in steps and not pending_detail:
         gate = "unknown"
     else:
         gate = prior_gate if prior_gate is not None else "not_checked"
     existing = db.execute("SELECT 1 FROM admissions WHERE appid=?", (obs.appid,)).fetchone()
     decision, queue = _choose(existing, route, gate, any(
         r.failure == "NOT_STARTED" for r in obs.readings))
+    if v2 and prior_row is not None and not_started and route == "unknown":
+        decision, queue = prior_row[2], prior_row[3]
     if decision == "admitted" and detail is None:
         # Never invent detail evidence: wait for a real detail reading before admitting.
         decision, queue = "detail_unknown", "rescan"
@@ -538,10 +573,10 @@ def apply(db, obs):
     with db:
         db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)",
                    (*key, obs.at, incoming, route, gate, decision))
-        db.execute("""INSERT INTO registry(appid,directory_name,catalog_seq,catalog_row,
+        registry_sql = """INSERT INTO registry(appid,directory_name,catalog_seq,catalog_row,
                       last_modified,price_change_number,first_seen_at,checked_at,batch_id,
-                      cohort,route,type_gate,decision,next_queue,store_url)
-                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                      cohort,route,type_gate,decision,next_queue,store_url%s)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?%s)
                       ON CONFLICT(appid) DO UPDATE SET
                       directory_name=coalesce(excluded.directory_name,registry.directory_name),
                       catalog_seq=coalesce(excluded.catalog_seq,registry.catalog_seq),
@@ -549,13 +584,22 @@ def apply(db, obs):
                       last_modified=coalesce(excluded.last_modified,registry.last_modified),
                       price_change_number=coalesce(excluded.price_change_number,
                                                    registry.price_change_number),
-                      checked_at=excluded.checked_at,batch_id=excluded.batch_id,
+                      %schecked_at=excluded.checked_at,batch_id=excluded.batch_id,
                       cohort=excluded.cohort,route=excluded.route,type_gate=excluded.type_gate,
-                      decision=excluded.decision,next_queue=excluded.next_queue""",
-                   (obs.appid, cat.get("name"), cat.get("seq"), cat.get("position"),
-                    cat.get("last_modified"), cat.get("price_change_number"),
-                    cat.get("at", obs.at), obs.at, obs.batch, obs.cohort, route, gate,
-                    decision, queue, f"https://{P.STORE}/app/{obs.appid}/?l=english"))
+                      decision=excluded.decision,next_queue=excluded.next_queue"""
+        registry_values = (
+            obs.appid, cat.get("name"), cat.get("seq"), cat.get("position"),
+            cat.get("last_modified"), cat.get("price_change_number"),
+            cat.get("at", obs.at), obs.at, obs.batch, obs.cohort, route, gate,
+            decision, queue, f"https://{P.STORE}/app/{obs.appid}/?l=english")
+        if v3:
+            db.execute(registry_sql % (
+                ",catalog_batch_id", ",?",
+                "catalog_batch_id=coalesce(excluded.catalog_batch_id,"
+                "registry.catalog_batch_id),"),
+                registry_values + (obs.batch if cat else None,))
+        else:
+            db.execute(registry_sql % ("", "", ""), registry_values)
         _alias(db, obs, cat.get("name"), "directory", cat.get("at"), cat.get("seq"))
         for step in obs.readings:
             _status(db, obs, step)
@@ -575,7 +619,7 @@ def apply(db, obs):
                         P.packed(record).decode()))
         if detail:
             _metadata(db, obs, detail, queue == "update")
-        elif ("detail", "english") in steps and existing:
+        elif ("detail", "english") in steps and existing and not pending_detail:
             db.execute("UPDATE texts SET missing_latest=1 WHERE appid=?", (obs.appid,))
         if html and queue == "update":
             _tags(db, obs, html)
@@ -592,7 +636,7 @@ def apply_catalog_snapshot(db, batch_id, observed_at, present_appids):
     in any snapshot (``NULL``) stay ``NULL``. Admissions, decisions, queues, texts and
     tags are never touched.
     """
-    P.require(_schema(db) == SCHEMA_V2, "SCHEMA_V2_REQUIRED")
+    P.require(_schema(db) in CAPABILITY_SCHEMAS, "SCHEMA_V2_REQUIRED")
     P.require(isinstance(batch_id, str) and bool(batch_id), "BATCH_ID")
     P.require(db.execute("SELECT 1 FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
               is not None, "BATCH_UNKNOWN")

@@ -68,7 +68,7 @@ FROM games WHERE first_cohort = 'random' GROUP BY first_route;
 
 **首批原包接入（B6.1）**。默认仍按顺序接收 v2 分片。若要把首批原包作为基线，在 `build-series`、`audit-series` 和 `rebuild-series` 三条命令中都加 `--s1-baseline`，其余 `--archive` 仅列后续 v2 包，至少一份。不要把首批 ZIP 再传入 `--archive`。原包按已签 SHA-256 和原 v1 规则复验，不转换、不改写。新目标须为独立目录。
 
-混合库保留每个原包的真实批号，首批无分片编号、配置摘要及计划摘要，清单中相应字段为空。完整目录按时间顺序与所有实际采样 ID 核对，目录名称可早于第一次采样。回查时按 `aliases` 中 `origin='directory'` 的批号和序号找目录页。未见保留旧值，不能据此判下架。首次准入证据显式保留原批号。
+混合库保留每个原包的真实批号，首批无分片编号、配置摘要及计划摘要，清单中相应字段为空。完整目录的判定与投影不再区分是否带 `--s1-baseline`：凡存在无错误 `stage='catalog' AND arg='tail'` 尝试的批次（含混合基线首批，以及尾目录已确认但后续阶段撞 `CHECK`/`COUNT`/`TIME` 的非 `DONE` 批次）都按时间顺序参与目录投影与目录在位更新；`fetch_catalog=1` 但 tail 未成功的批次视为不完整目录，跳过投影、不更新 `catalog_present`，也不再让整条序列崩盘。完整目录与所有已登记行按时间顺序核对，目录名称可早于第一次采样。回查目录字段以 `registry.catalog_batch_id` 与该行 `catalog_seq`、`catalog_row` 为准，指向该批原包目录页；`aliases` 中 `origin='directory'` 的批号和序号同样可回查目录页。未见保留旧值，不能据此判下架。首次准入证据显式保留原批号。
 
 以下命令属于 B2–B4 的 v2 分片与多批系列工具，全部在本机离线运行，不访问网络、不读取凭据，也不改动原始账本与已有归档。执行前要求 git 工作树干净，输出中的 `script_commit` 是当场读取的真实 `git rev-parse HEAD`，不再写死旧提交号。旧命令 `seal`、`metrics`、`build`、`audit`、`rebuild`、`find` 与 `交付/Steam_本机小样_20261222/` 的用法和输出保持不变；下方新命令与旧小样互不影响。
 
@@ -92,13 +92,29 @@ python -I -B -X utf8 steam/verify.py audit-series --archive 归档\<batch1>\<bat
 
 # 6. 从空库按同一批有序分片重建，并与发布清单、CSV、字典与 SQLite 比对
 python -I -B -X utf8 steam/verify.py rebuild-series --archive 归档\<batch1>\<batch1>.zip --archive 归档\<batch2>\<batch2>.zip --target 交付\Steam_累积_<series_id>
+
+# 7. 严格离线结算滞留的未关闭账本（不联网、不读凭据、不要求授权窗口），再按需 seal-shard
+python -I -B -X utf8 steam/verify.py close-abandoned --ledger _scratch\<batch_id>
 ```
 
-- `plan`：`--catalog` 指向 JSON 数组的 AppID 清单。默认按 `--shard-size` 切连续分片，`--seeds 1,2,4 --size <每组数量>` 生成 1/2/4 路基准抽样单，`--db` 读取上一版只读 SQLite 生成 `update`/`rescan`/`new` 与可选 `retry_gap` 清单。`--out-dir` 只新建计划文件，同名文件已存在即 `PLAN_EXISTS`；`--plan <文件>` 只校验规范 JSON 并回显摘要与条数。
-- `seal-shard`：把已关闭的 v2 账本流式封为一个 `steam-batch-evidence-2` 分片 ZIP，并写 `<zip>.sha256` 侧边摘要与可追加索引。可加 `--shard-id`、`--shard-index`、`--shard-total`、`--index`、`--shard-limit`。目标、侧边摘要或临时 `.part` 已存在时报 `ALREADY_SEALED`，不覆盖、不留下半成品。
-- `metrics-shard`：独立流式验包后输出该分片的并发档位、实测峰值并发、重叠次数、分通道有效响应率与错误计数。可加 `--archive-sha` 钉住整包摘要。
+- `plan`：`--catalog` 指向 JSON 数组的 AppID 清单。默认按 `--shard-size` 切连续分片，`--seeds 1,2,4 --size <每组数量>` 生成 1/2/4 路基准抽样单，`--db` 读取上一版只读 SQLite 生成 `update`/`rescan`/`new` 与可选 `retry_gap` 清单。`--out-dir` 只新建计划文件，同名文件已存在即 `PLAN_EXISTS`；`--plan <文件>` 做完整结构校验（规范 JSON、字段、cohort、序号连续性、AppID 唯一、汇总字段，含 `retry_gap` 与 `bench`）并回显摘要与条数，拒收码与 `collect.py` 的计划校验一致。
+- `seal-shard`：把已关闭的 v2 账本流式封为一个 `steam-batch-evidence-2` 分片 ZIP，并写 `<zip>.sha256` 侧边摘要与可追加索引。可加 `--shard-id`、`--shard-index`、`--shard-total`、`--index`、`--shard-limit`。目标、侧边摘要或临时 `.part` 已存在时报 `ALREADY_SEALED`，不覆盖、不留下半成品。计划摘要非空时优先读取并校验账本目录内写一次的 `plan.json`，缺失时才回退 `cfg.plan_path` 的外部计划文件。验包对 `rv-steam-plan-1` 计划同时做完整结构校验，并逐行核对计划 `items` 与 `index/sample.jsonl` 的 `(cohort, ordinal, appid, force_full, target_stages)` 等价（按多重集合比较），不一致报 `PLAN_MISMATCH`。
+- `metrics-shard`：独立流式验包后输出该分片的并发档位、实测峰值并发、重叠次数、分通道有效响应率与错误计数。可加 `--archive-sha` 钉住整包摘要。`concurrency` 块的 `batch_seconds`、`span_seconds` 与各通道 `span_seconds` 已扣除多 worker 间的暂停间隔（与 `estimate.pause_overlaps` 同口径），新增 `pause_seconds` 单列；`active_seconds` 等既有字段保留。错误按类拆分：`item_failed`、`item_error_counts`、`item_failure_ratio` 只统计单品阶段（`stage != "catalog"`）的 `HTTP_302`、`HTTP_404`、`DETAIL_UNAVAILABLE`，`system_failed` 为其余失败，`errors`/`error_counts` 仍为全量。
+- `close-abandoned`：严格离线结算滞留账本，不联网、不读凭据、不检查授权时间窗。对状态未关闭的 v2 账本在独占锁内先恢复（无事件文件的在途尝试记为 `INTERRUPTED`，`finished` 钳位到不晚于 `control.deadline` 且不早于该尝试 `started`），再以 `TIME` 关闭，使其可直接 `seal-shard` 并通过 `verify_bundle`。已关闭账本原样返回 `changed=false`；没有该批次的 `marker` 也能结算，`marker` 不被改动。
 - `build-series`：按 `--archive` 出现顺序合入各分片原包。每个分片是独立批次，`batch_id` 必须唯一且时间不重叠；乱序报 `OUT_OF_ORDER`，同 `batch_id` 异摘要报 `BATCH_CONFLICT`。产物先在同级临时目录建库、逐表核对、独立审计，全部通过后才改名为目标目录；目标目录已存在报 `ALREADY_BUILT`，失败会清理临时件且不留下目标目录。未指定 `--target` 时默认写入 `交付\Steam_累积_<series_id>\`，`<series_id>` 形如 `steam-series-` 加 16 位十六进制，由有序的 `batch_id` 与 `archive_sha256` 稳定推导，同一组归档重复构建得到同一标识。本机施工与离线测试一律显式给临时目标，不写真实 `交付` 目录。
-- 累积库结构为 `rv-steam-local-2`：在旧 `rv-steam-local-1` 基础上为 `registry` 增加可空列 `catalog_present` 与 `catalog_absent_since`，仅在合入含完整目录且终态 `DONE` 的批次后保守更新，未见只作疑似下架信号，不删库不改准入。`manifest.json` 记录 `schema`、`build_commit`、`series_id`、有序 `included_batches`（每项含 `batch_id`、相对归档路径 `archive`、`archive_sha256`、整包字节数、`period`、`mode`、`script_commit`、`config_sha256`、`shard_id`、分片序号与总数、`plan_sha256` 等）、各表行数 `records`、逻辑摘要 `logical_sha256` 与文件清单；`SHA256.txt` 旁置校验清单本身。发布目录包含 `steam.sqlite`、`字段字典.md`、`manifest.json`、`SHA256.txt` 与 `csv/` 下 17 份 CSV。
+- 累积库结构为 `rv-steam-local-3`：在 `rv-steam-local-2`（`registry` 的 `catalog_present`、`catalog_absent_since`）基础上再增加可空列 `catalog_batch_id`，记录该行 `directory_name`、`catalog_seq`、`catalog_row` 真正来自哪一批的目录页或目录快照，消除跨批 `(batch_id, catalog_seq)` 错指与空白目录名断链；空白目录名不写 `aliases` 但仍保留来源批号。`catalog_present` 仅在合入目录完整（存在无错误 tail 尝试）的批次后保守更新，未见只作疑似下架信号，不删库不改准入。`rv-steam-local-2` 与 `rv-steam-local-1` 库结构仍可被读取与校验，v1 旧小样命令与输出不变；冻结交付的 `交付\Steam_累积验证_20261222\` 是 `9fceaed` 基线的 `rv-steam-local-2` 产物，不拿新代码复跑或覆盖。`manifest.json` 记录 `schema`、`build_commit`、`series_id`、有序 `included_batches`（每项含 `batch_id`、相对归档路径 `archive`、`archive_sha256`、整包字节数、`period`、`mode`、`script_commit`、`config_sha256`、`shard_id`、分片序号与总数、`plan_sha256` 等）、各表行数 `records`、逻辑摘要 `logical_sha256` 与文件清单；`SHA256.txt` 旁置校验清单本身。发布目录包含 `steam.sqlite`、`字段字典.md`、`manifest.json`、`SHA256.txt` 与 `csv/` 下 17 份 CSV。
 - `audit-series`：重新流式验每个分片原包，逐项核对 `batches`、`requests`、`admissions.first_evidence`、`details`、`companies`、`classifications`、`texts`、`reviews`、`tags`、`aliases`、`stage_status` 与 `observations` 的引用：每条记录都按自身 `(batch_id, seq)` 回到所属分片包核对原文、摘要与字段，不用单包序号猜测。随后核对全部表逻辑摘要、SQLite 完整性、FTS 内容、字典、CSV 逐行与清单文件哈希。`--manifest-sha` 可钉住清单摘要。分片缺失、乱序、摘要不符、清单或文件被改动分别以 `SERIES_BATCHES`、`OUT_OF_ORDER`、`BATCH_CONFLICT`、`MANIFEST_HASH`、`FILE_HASH_*`、`LOGICAL_HASH` 等错误码拒绝。
 - `rebuild-series`：先执行与 `audit-series` 相同的独立审计，再在 `_scratch` 临时目录用同一批分片从空库重建，核对全部表逻辑摘要、17 份 CSV 逐行、字段字典与 SQLite 文件摘要，输出 `rebuilt.logical_tables`、`rebuilt.sqlite_sha256` 与 `rebuilt.byte_identical`；结束后自动移除临时副本，不改发布目录。
 - 新命令成功时向标准输出打印一行规范 JSON 并退出 0；任何拒收打印 `STOP <错误码>` 并退出 2，现场保持原样。旧小样核验仍按上文 `audit`、`rebuild`、`metrics`、`find` 与固定双摘要执行。全量规模离线压测默认跳过，需要时显式设 `RV_RUN_SCALE_OFFLINE=1` 再运行单元测试，产物只写 `_scratch` 临时目录并自动清理。
+
+## B7 前离线修补的采集口径（2026-12-22 阶段 2 默认值）
+
+以下只作用于 v2 账本在线采集与验包，v1 旧小样路径不变；阈值均为工程默认值，**可在 B7 授权单调整**。
+
+- **单品异常与系统故障分离**：`ledger.ITEM_ERRORS = ("HTTP_302", "HTTP_404", "DETAIL_UNAVAILABLE")`，只适用于单品阶段（`stage != "catalog"`）。目录请求（`stage == "catalog"`）仍按原规则：首次失败进入 30 秒后唯一重试，第二次目录尝试仍失败即 `CHECK`；目录 302 不因本条而改变。
+- **单品异常一次即终态**：单品阶段命中上述三类错误时 `try_no=1` 即把任务置 `failed`，不进入 `wait`/`due`，不做 30 秒后的第二次自动重试，不增加 `pending`。仍不跟随跳转，事件只记固定错误码，继续**不记录 302 `Location`**，不新增脱敏路径字段。
+- **独立单品熔断**：`ledger.ITEM_BREAKER_CONSECUTIVE = 8`。同一批内按完成顺序（`finished DESC, seq DESC`）连续 8 次单品异常即 `CHECK`。一次成功或任何非单品异常的完成（含系统错误、5xx、传输错误）打断该连续计数；`INTERRUPTED` 不参与该计数（既不计数也不打断）。验包同步按新口径核对任务状态：单次单品异常对应的任务必须为 `failed`。
+- **系统故障连续 3 错**：`halt_reason` 统计连续 3 错时排除本地 `INTERRUPTED` 结算与单品异常；401/403/429 与 `CHALLENGE`、`SECRET_GUARD`、`TLS`、`CREDENTIAL`、`INTERNAL` 仍立即 `BLOCKED`；传输、超时与 5xx 等其余系统错误连续 3 次仍 `CHECK`。
+- **并发阻断竞态**：`work_batch` 内共享 `threading.Event`（`stop_dispatch`）。工作线程收到 401/403/429 或阻断类错误时先置位、再取完成时间；主线程先取派发起始时刻、再检查该事件，置位后不再 `reserve`，保证所有已发请求的 `started` 不晚于阻断完成时间。若某工作线程在阻断前已被预留并提交、但真正进入传输前发现该事件已置位，则**不再发起外部请求**，直接按崩溃恢复同形的本地结算记一条 `error='INTERRUPTED'`、`http` 为空、无响应体、无 `Location`（首次尝试任务回 `wait` 可重试，第二次则 `failed`），仍可正常封包与验包；该记录不计入系统连错与单品熔断。
+- **未开始不毁旧状态**：`NOT_STARTED`（任务排队但从未发送）在 v2/v3 库中不覆盖既有 `stage_status`，不把存量游戏 `texts.missing_latest` 置 1，不把已有 `registry` 行的 route/type_gate/decision/next_queue 降级；首次出现的未开始项仍记 `decision='not_started'`、`next_queue='new'`，`plan_incremental` 会把仍在目录内的这类行重新并入 `new` 队列。
+- **片间闸门不在在线循环**：系统残余失败率 ≤1%、HTML 302/单品失败率 ≤10%、磁盘与封包指标属阶段 4 的离线检查，不写进 `collect.py`。以上阈值只在 `steam/ledger.py` 常量与本说明维护，调整时同步单测。

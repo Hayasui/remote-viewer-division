@@ -109,11 +109,31 @@ def get_once(job, tls, control):
         keys = ()
 
 
-def attempt(job, seq, tls, control, transport=get_once):
-    """Only safe status codes escape the transport boundary."""
+BLOCK_HTTP = (401, 403, 429)
+
+
+def attempt(job, seq, tls, control, transport=get_once, stop=None):
+    """Only safe status codes escape the transport boundary.
+
+    F3: ``stop`` is an optional shared ``threading.Event``. It is set *before* the
+    completion timestamp of any 401/403/429 or ``BLOCK_ERRORS`` result is taken, so the
+    main thread can refuse to reserve any request that could start after the block.
+    A worker that reaches this function after the event is already set skips the
+    transport entirely and records a local ``INTERRUPTED`` settlement (the journal
+    keeps the earlier reservation; the job becomes retryable ``wait`` on try 1 or
+    ``failed`` on try 2, and the block still closes the batch).
+    """
     code = retry = wire = None
+    if stop is not None and stop.is_set():
+        # F3: the block was already observed before this worker thread reached the
+        # transport (it was reserved earlier, while the blocker was still in flight).
+        # Do not issue the external request; settle locally as the retryable
+        # INTERRUPTED record used by crash recovery. No response, no Location.
+        return L.event(seq, time.time(), None, "INTERRUPTED"), None
     try:
         code, retry, wire = transport(job, tls, control)
+        if stop is not None and code in BLOCK_HTTP:
+            stop.set()
         completed = time.time()
         if code != 200:
             return L.event(seq, completed, code, f"HTTP_{code}", retry), None
@@ -129,6 +149,8 @@ def attempt(job, seq, tls, control, transport=get_once):
         reason = "TRANSPORT"
     except Exception:
         reason = "INTERNAL"
+    if stop is not None and (code in BLOCK_HTTP or reason in L.BLOCK_ERRORS):
+        stop.set()
     return L.event(seq, time.time(), code, reason, retry, wire=wire), None
 
 
@@ -430,9 +452,10 @@ def begin_batch(cfg, *, now=None, mono=None, require_plan=False, check_credentia
     return folder, marker
 
 
-def _perform(job, seq, tls, control, folder, width, transport):
+def _perform(job, seq, tls, control, folder, width, transport, stop=None):
     """Worker-thread part: network transport or fake, then write-once evidence files."""
-    ev, body = attempt(job, seq, tls, control, get_once if transport is None else transport)
+    ev, body = attempt(job, seq, tls, control, get_once if transport is None else transport,
+                       stop=stop)
     L.save(folder, ev, body, width=width)
     return ev
 
@@ -454,11 +477,14 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     inflight = {}
     outcome = None
     send = get_once if transport is None else transport
+    # F3: workers raise this before stamping a block result; the main thread never
+    # reserves a request after it could have started later than the block completion.
+    stop_dispatch = threading.Event()
 
     def submit(row, seq, control_snapshot):
         job = {key: row[key] for key in ("id", "cohort", "appid", "stage", "arg")}
         future = executor.submit(_perform, job, seq, tls, control_snapshot,
-                                 folder, width, send)
+                                 folder, width, send, stop_dispatch)
         inflight[future] = (job, seq)
 
     def harvest(futures):
@@ -519,11 +545,19 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
             ready, wait = [], None
             if free > 0:
                 ready, wait, pending = L.pick_many(db, now, free)
+            if stop_dispatch.is_set():
+                ready = []  # F3: a block was observed; only drain remains
             if ready:
                 try:
                     for row, gap in ready:
-                        seq = L.reserve(db, row, worker, time.time(), time.monotonic(),
-                                        gap, pending)
+                        if stop_dispatch.is_set():
+                            break
+                        started, started_mono = time.time(), time.monotonic()
+                        # Capture the start instant first, then re-check: if the event is
+                        # still clear, any later block timestamp is strictly after it.
+                        if stop_dispatch.is_set():
+                            break
+                        seq = L.reserve(db, row, worker, started, started_mono, gap, pending)
                         submit(row, seq, dict(L.head(db)))
                 except Invalid as exc:
                     code = exc.args[0] if exc.args else "CHECK"

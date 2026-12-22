@@ -829,6 +829,31 @@ class ConcurrencyTests(BatchCase):
         workers = [dict(r) for r in db.execute("SELECT * FROM workers ORDER BY id")]
         self.assertEqual(workers[0]["outcome"], "ABNORMAL")
         self.assertEqual(workers[1]["start_used"], 4)
+        # F1 regression: three local INTERRUPTED settlements must not count as a 3-error
+        # system streak. Resume the crashed batch and finish the retries as try_no=2.
+        with db:
+            db.execute("UPDATE jobs SET due=0 WHERE state='wait'")  # the 30 s delay elapsed
+        db.close()
+        transport = FakeTransport(simple_responder(latency=0.01))
+        code = C.run_batch(folder, cfg, transport=transport, hard_timer=False, verbose=False)
+        self.assertEqual(code, 0)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        self.assertIn(L.status(db)["state"], ("DONE", "COUNT"))
+        rows = self.attempts(db)
+        crashed = [r for r in rows if r["error"] == "INTERRUPTED"]
+        self.assertEqual(len(crashed), 3)
+        for row in crashed:
+            self.assertEqual(row["try_no"], 1)
+            retried = [r for r in rows if r["job"] == row["job"] and r["try_no"] == 2]
+            self.assertEqual(len(retried), 1)
+            self.assertIsNone(retried[0]["error"])
+            self.assertEqual(retried[0]["http"], 200)
+        # No duplicate writes: one row per (job, try_no) and a gapless seq sequence.
+        self.assertEqual(len({(r["job"], r["try_no"]) for r in rows}), len(rows))
+        self.assertEqual([r["seq"] for r in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual(db.execute("SELECT count(*) FROM attempts").fetchone()[0], len(rows))
+        self.assertGreater(len(rows), 4)
 
     def test_interrupt_drains_inflight_then_resumes(self):
         cfg = make_config(batch_id="b1-pause", mode="shard", concurrency=2, max_calls=6,
@@ -856,6 +881,231 @@ class ConcurrencyTests(BatchCase):
         self.assertEqual(L.status(db)["state"], "COUNT")
         self.assertTrue(all(r["finished"] is not None and r["error"] is None for r in rows))
         self.assertEqual([r["seq"] for r in rows], [1, 2, 3, 4, 5, 6])
+
+
+class OfflinePatchTests(BatchCase):
+    """Stage-2 regressions: F6a challenge detection and F6b single-item anomalies."""
+
+    def seed_retry(self, db, cohorts):
+        with db:
+            for appid, tokens in cohorts:
+                L.add_sample(db, "retry_gap", [appid], target_stages=tokens)
+
+    def drive(self, cfg, cohorts, respond):
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        self.seed_retry(db, cohorts)
+        transport = FakeTransport(respond)
+        code = C.run_batch(folder, cfg, transport=transport, hard_timer=False, verbose=False)
+        return code, folder, db, transport
+
+    # ---------------- F6a ----------------
+    def test_f6a_normal_page_with_scary_title_extracts_tags(self):
+        page = (b'<html lang="en"><title>Access Denied on Steam</title>'
+                b'<link rel="canonical" href="https://store.steampowered.com/app/555/'
+                b'Just-A-Moment/">'
+                b'<div class="popular_tags"><a class="app_tag"> Cozy </a>'
+                b'<a class="app_tag"> Town </a></div></html>')
+        self.assertEqual(P.store_tags(page, 555), ["Cozy", "Town"])
+        for title in ("Just a moment...", "Too Many Requests", "Please solve CAPTCHA"):
+            bare = f'<html lang="en"><head><title>{title}</title></head><body>x</body></html>'.encode()
+            with self.assertRaises(P.Invalid) as caught:
+                P.store_tags(bare, 555)
+            self.assertEqual(caught.exception.args[0], "CHALLENGE")
+        # A challenge form is refused even when a canonical link is present.
+        forged = page.replace(b"</html>", b'<div id="challenge-form"></div></html>')
+        with self.assertRaises(P.Invalid) as caught:
+            P.store_tags(forged, 555)
+        self.assertEqual(caught.exception.args[0], "CHALLENGE")
+        # A real-looking normal page with a challenge-looking title now succeeds end to end.
+        cfg = make_config(batch_id="b1-f6a-ok", mode="retry_gap", concurrency=1,
+                          max_calls=5, review_min_gap_s=0.03, store_min_gap_s=0.04)
+        code, folder, db, _ = self.drive(
+            cfg, [(555, ["html"])], lambda job: dict(latency=0.0, status=200, wire=page))
+        self.assertEqual(code, 0)
+        rows = self.attempts(db)
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["error"])
+        self.assertEqual(rows[0]["http"], 200)
+        self.assertEqual(L.status(db)["state"], "DONE")
+        # A challenge interstitial without normal canonical still blocks the batch.
+        cfg2 = make_config(batch_id="b1-f6a-block", mode="retry_gap", concurrency=1,
+                           max_calls=5, review_min_gap_s=0.03, store_min_gap_s=0.04)
+        bare = b'<html lang="en"><head><title>Just a moment...</title></head><body>x</body></html>'
+        code2, _, db2, _ = self.drive(
+            cfg2, [(556, ["html"])], lambda job: dict(latency=0.0, status=200, wire=bare))
+        self.assertEqual(code2, 2)
+        self.assertEqual(L.status(db2)["state"], "BLOCKED")
+        self.assertEqual(self.attempts(db2)[0]["error"], "CHALLENGE")
+
+    # ---------------- F6b: single-item anomalies ----------------
+    def anomaly_responder(self, outcomes, latency=0.0):
+        def respond(job):
+            kind = outcomes[job["appid"]]
+            if kind == "DETAIL_UNAVAILABLE":
+                wire = P.packed({str(job["appid"]): {"success": False}})
+                return dict(latency=latency, status=200, wire=wire)
+            if kind == "OK":
+                return dict(latency=latency, status=200, wire=html_wire(job["appid"]))
+            return dict(latency=latency, status=int(kind), retry=None)
+        return respond
+
+    def test_f6b_item_anomalies_are_terminal_and_never_trip_three_error_check(self):
+        outcomes = {2001: "302", 2002: "404", 2003: "DETAIL_UNAVAILABLE"}
+        cfg = make_config(batch_id="b1-f6b-item", mode="retry_gap", concurrency=1,
+                          max_calls=10, review_min_gap_s=0.03, store_min_gap_s=0.04)
+        code, folder, db, _ = self.drive(
+            cfg, [(2001, ["html"]), (2002, ["html"]), (2003, ["detail"])],
+            self.anomaly_responder(outcomes))
+        self.assertEqual(code, 0)
+        self.assertEqual(L.status(db)["state"], "DONE")
+        rows = self.attempts(db)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(sorted(r["appid"] for r in rows), [2001, 2002, 2003])
+        expected = {2001: ("HTTP_302", 302), 2002: ("HTTP_404", 404),
+                    2003: ("DETAIL_UNAVAILABLE", 200)}
+        for row in rows:
+            self.assertEqual((row["error"], row["http"]), expected[row["appid"]])
+            self.assertEqual(row["try_no"], 1)
+            self.assertIsNone(row["artifact"])
+            self.assertIsNone(row["bytes"])
+        jobs = [dict(r) for r in db.execute("SELECT * FROM jobs ORDER BY id")]
+        self.assertTrue(all(j["state"] == "failed" for j in jobs), jobs)
+        self.assertTrue(all(j["result"] is None for j in jobs))
+        # No 30 s waiting state and no pending count for terminal item anomalies.
+        self.assertEqual(self.control(db)["pending"], 0)
+        self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE state IN ('wait','queued')"
+                                    ).fetchone()[0], 0)
+        # Still no redirect following and no Location field of any kind is recorded.
+        for path in (folder / "events").iterdir():
+            text = path.read_text(encoding="utf-8").lower()
+            self.assertNotIn("location", text)
+            self.assertEqual(set(json.loads(path.read_text(encoding="utf-8"))),
+                             {"seq", "finished", "http", "error", "retry_after", "wire_bytes",
+                              "wire_sha", "artifact", "bytes", "sha256", "result"})
+
+    def test_f6b_eight_consecutive_item_anomalies_trip_check_and_success_breaks_run(self):
+        outcomes = {2100 + n: "302" for n in range(1, 9)}
+        cfg = make_config(batch_id="b1-f6b-eight", mode="retry_gap", concurrency=1,
+                          max_calls=20, review_min_gap_s=0.03, store_min_gap_s=0.01)
+        code, _, db, _ = self.drive(
+            cfg, [(2100 + n, ["html"]) for n in range(1, 9)],
+            self.anomaly_responder(outcomes, latency=0.005))
+        self.assertEqual(code, 2)
+        self.assertEqual(L.status(db)["state"], "CHECK")
+        rows = self.attempts(db)
+        self.assertEqual(len(rows), 8)
+        self.assertTrue(all(r["error"] == "HTTP_302" and r["try_no"] == 1 for r in rows))
+        self.assertEqual(self.control(db)["pending"], 0)
+        # 4 anomalies, one success, 4 anomalies: the success breaks the run, DONE.
+        outcomes2 = {2200 + n: ("OK" if n == 5 else "302") for n in range(1, 10)}
+        cfg2 = make_config(batch_id="b1-f6b-break", mode="retry_gap", concurrency=1,
+                           max_calls=20, review_min_gap_s=0.03, store_min_gap_s=0.01)
+        code2, _, db2, _ = self.drive(
+            cfg2, [(2200 + n, ["html"]) for n in range(1, 10)],
+            self.anomaly_responder(outcomes2, latency=0.005))
+        self.assertEqual(code2, 0)
+        self.assertEqual(L.status(db2)["state"], "DONE")
+        rows2 = self.attempts(db2)
+        self.assertEqual(len(rows2), 9)
+        self.assertEqual(sum(1 for r in rows2 if r["error"] is None), 1)
+
+    def test_f6b_block_responses_still_block_and_system_errors_still_check(self):
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                cfg = make_config(batch_id=f"b1-f6b-{status}", mode="retry_gap", concurrency=1,
+                                  max_calls=5, review_min_gap_s=0.03, store_min_gap_s=0.04)
+                code, _, db, _ = self.drive(
+                    cfg, [(2301, ["html"])],
+                    lambda job, s=status: dict(latency=0.0, status=s, retry=5))
+                self.assertEqual(code, 2)
+                self.assertEqual(L.status(db)["state"], "BLOCKED")
+                self.assertEqual(self.attempts(db)[0]["http"], status)
+        # Transport / 5xx: three consecutive system errors still CHECK.
+        cfg = make_config(batch_id="b1-f6b-503", mode="retry_gap", concurrency=1,
+                          max_calls=10, review_min_gap_s=0.03, store_min_gap_s=0.04)
+        code, _, db, _ = self.drive(
+            cfg, [(2401, ["html"]), (2402, ["html"]), (2403, ["html"]), (2404, ["html"])],
+            lambda job: dict(latency=0.0, status=503, retry=None))
+        self.assertEqual(code, 2)
+        self.assertEqual(L.status(db)["state"], "CHECK")
+        rows = self.attempts(db)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all(r["error"] == "HTTP_503" and r["try_no"] == 1 for r in rows))
+
+    def test_f6b_catalog_302_keeps_original_retry_and_check_rule(self):
+        cfg = make_config(batch_id="b1-f6b-cat", mode="sample", concurrency=1, max_calls=5,
+                          fetch_catalog=True, include_anchors=False,
+                          review_min_gap_s=0.03, store_min_gap_s=0.04)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        worker = L.worker_start(db, time.time())
+        now = time.time()
+        ready, _, pending = L.pick_many(db, now, 1)
+        row, gap = ready[0]
+        self.assertEqual((row["stage"], row["arg"]), ("catalog", "page"))
+        seq = L.reserve(db, row, worker, now, time.monotonic(), gap, pending)
+        L.finish(db, folder, L.event(seq, now + 0.1, 302, "HTTP_302", 0))
+        job = dict(db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+        # Catalog 302 still waits for its one retry and does not CHECK on the first try.
+        self.assertEqual((job["state"], job["due"]), ("wait", now + 0.1 + 30))
+        self.assertIsNone(L.halt_reason(db))
+        with db:
+            db.execute("UPDATE jobs SET due=0 WHERE id=?", (row["id"],))
+            db.execute("UPDATE lane_state SET last_started=0 WHERE lane='catalog'")
+        later = time.time() + 1.0
+        ready, _, pending = L.pick_many(db, later, 1)
+        row2, gap = ready[0]
+        self.assertEqual(row2["state"], "wait")
+        seq2 = L.reserve(db, row2, worker, later, time.monotonic() + 5.0, gap, pending)
+        L.finish(db, folder, L.event(seq2, later + 0.1, 302, "HTTP_302", 0))
+        rows = self.attempts(db)
+        self.assertEqual([(r["try_no"], r["error"]) for r in rows],
+                         [(1, "HTTP_302"), (2, "HTTP_302")])
+        self.assertEqual(L.halt_reason(db), "CHECK")
+
+    def test_f6b_interrupted_does_not_participate_in_item_or_system_streaks(self):
+        cfg = make_config(batch_id="b1-f6b-sql", mode="retry_gap", concurrency=1,
+                          max_calls=30, review_min_gap_s=0.03, store_min_gap_s=0.04)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [2500 + n for n in range(1, 12)],
+                         target_stages=["html"])
+        worker = L.worker_start(db, time.time())
+        jobs = [r["id"] for r in db.execute("SELECT id FROM jobs ORDER BY id")]
+
+        def put(seq, error, http, finished, stage="html", try_no=1):
+            db.execute("""INSERT INTO attempts(seq,job,worker,try_no,started,gap,pending,finished,
+                          http,error) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                       (seq, jobs[(seq - 1) % len(jobs)], worker, try_no, finished - 0.1, 0.04,
+                        0, finished, http, error))
+        # INTERRUPTED does not participate: 3 item anomalies, one INTERRUPTED settlement
+        # and 4 more anomalies are 7 in the run, not 8; the 8th real anomaly trips CHECK.
+        with db:
+            for n in range(1, 4):
+                put(n, "HTTP_302", 302, 100.0 + n)
+            put(4, "INTERRUPTED", None, 104.5, try_no=2)
+            for n in range(5, 9):
+                put(n, "HTTP_302", 302, 100.0 + n)
+            self.assertIsNone(L.halt_reason(db))
+            put(9, "HTTP_302", 302, 110.0)
+            self.assertEqual(L.halt_reason(db), "CHECK")
+        # System streak: INTERRUPTED is skipped; three real system errors still CHECK.
+        with db:
+            db.execute("DELETE FROM attempts")
+            put(1, "HTTP_502", 502, 100.0)
+            put(2, "HTTP_502", 502, 100.1)
+            put(3, "INTERRUPTED", None, 100.2)
+            self.assertIsNone(L.halt_reason(db))
+            put(4, "HTTP_502", 502, 100.3)
+            self.assertEqual(L.halt_reason(db), "CHECK")
+            db.execute("DELETE FROM attempts")
+            for seq, error in enumerate(("HTTP_302", "HTTP_404", "DETAIL_UNAVAILABLE"), 1):
+                put(seq, error, 200, 100.0 + seq)
+            for seq in range(4, 6):
+                put(seq, "HTTP_502", 502, 100.0 + seq)
+            # Item anomalies are not system errors: only two system errors so far.
+            self.assertIsNone(L.halt_reason(db))
+            put(7, "HTTP_502", 502, 100.9)
+            self.assertEqual(L.halt_reason(db), "CHECK")
 
 
 if __name__ == "__main__":

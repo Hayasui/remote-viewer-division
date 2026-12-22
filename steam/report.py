@@ -259,18 +259,33 @@ def concurrency_metrics(bundle):
                   else 1)
     duration = c["stopped"] - c["started"]
     sweep = B.scan_overlap(rows)
-    span = (max(r["finished"] for r in rows) - min(r["started"] for r in rows)
-            if rows else 0.0)
+    workers = bundle.workers
+    raw_span = (max(r["finished"] for r in rows) - min(r["started"] for r in rows)
+                if rows else 0.0)
+    # F10.3: multi-worker pause intervals are not active throughput time. Subtract them
+    # from batch/span windows exactly as estimate() does via pause_overlaps.
+    pause_batch = pause_overlaps(workers, c["started"], c["stopped"]) if rows else 0.0
+    pause_span = (pause_overlaps(workers, min(r["started"] for r in rows),
+                                 max(r["finished"] for r in rows)) if rows else 0.0)
+    span = max(0.0, raw_span - pause_span)
+    duration = max(0.0, duration - pause_batch)
     good = [r for r in rows if not r["error"]]
     bad = [r for r in rows if r["error"]]
     count = len(rows)
     errors = Counter(r["error"] for r in bad)
+    # F6: single-item anomalies are counted apart from transfer/service failures.
+    item_errors = Counter(r["error"] for r in bad
+                          if r["stage"] != "catalog" and r["error"] in L.ITEM_ERRORS)
+    item_failed = sum(item_errors.values())
     lanes = {}
     for lane in ("catalog", "review", "store"):
         group = [r for r in rows if L.lane(r["stage"]) == lane]
         lane_good = [r for r in group if not r["error"]]
-        lane_span = (max(r["finished"] for r in group) - min(r["started"] for r in group)
-                     if group else 0.0)
+        lane_raw = (max(r["finished"] for r in group) - min(r["started"] for r in group)
+                    if group else 0.0)
+        lane_pause = (pause_overlaps(workers, min(r["started"] for r in group),
+                                     max(r["finished"] for r in group)) if group else 0.0)
+        lane_span = max(0.0, lane_raw - lane_pause)
         lane_sweep = B.scan_overlap(group)
         lanes[lane] = dict(
             attempts=len(group), valid=len(lane_good), failed=len(group) - len(lane_good),
@@ -291,8 +306,13 @@ def concurrency_metrics(bundle):
         configured_concurrency=configured, peak_concurrency=sweep["peak"],
         overlap_count=sweep["overlap_count"], overlap_seconds=sweep["overlap_seconds"],
         active_seconds=sweep["active_seconds"], batch_seconds=duration,
-        span_seconds=span, attempts=count, valid=len(good), failed=len(bad),
+        span_seconds=span, pause_seconds=pause_batch, attempts=count, valid=len(good),
+        failed=len(bad),
         valid_per_min=rpm(len(good), span), batch_valid_per_min=rpm(len(good), duration),
+        item_failed=item_failed, system_failed=len(bad) - item_failed,
+        item_failure_ratio=item_failed / count if count else None,
+        item_error_counts={str(k): v for k, v in sorted(item_errors.items(),
+                                                        key=lambda kv: str(kv[0]))},
         serial_equivalent_seconds=service,
         serial_equivalent_valid_per_min=rpm(len(good), service),
         error_counts=error_counts,

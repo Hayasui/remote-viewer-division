@@ -38,6 +38,11 @@ INTERRUPT_AT = 100
 CLOSED = ("DONE", "TIME", "COUNT", "BLOCKED", "CHECK", "CLOCK")
 CATALOG_GAP = 4.0
 BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
+# F6b (B7 default, adjustable in the B7 authorization): single-item anomalies below are
+# terminal on try_no=1 (no 30 s retry), never count toward the 3-error system CHECK and
+# never trigger BLOCKED. Only consecutive item anomalies trip the item breaker.
+ITEM_ERRORS = ("HTTP_302", "HTTP_404", "DETAIL_UNAVAILABLE")
+ITEM_BREAKER_CONSECUTIVE = 8
 PLAN_FILE = "plan.json"
 TARGET_TOKENS = {
     "review:all": ("review", "all"),
@@ -788,11 +793,18 @@ def finish(db, folder, ev):
                        (packed(ev["result"]).decode(), job["id"]))
             advance(db, folder, job, ev["result"])
         else:
-            state = "wait" if row["try_no"] == 1 else "failed"
-            due = ev["finished"] + max(30, ev["retry_after"] or 0)
-            db.execute("UPDATE jobs SET state=?,due=? WHERE id=?", (state, due, job["id"]))
-            if state == "wait" and is_v2(db):
-                db.execute("UPDATE control SET pending=pending+1 WHERE singleton=1")
+            v2 = is_v2(db)
+            if v2 and job["stage"] != "catalog" and ev["error"] in ITEM_ERRORS:
+                # F6b: a single-item anomaly is final on its first attempt. No second
+                # automatic retry, no wait/due and no pending increment.
+                db.execute("UPDATE jobs SET state='failed',due=? WHERE id=?",
+                           (ev["finished"], job["id"]))
+            else:
+                state = "wait" if row["try_no"] == 1 else "failed"
+                due = ev["finished"] + max(30, ev["retry_after"] or 0)
+                db.execute("UPDATE jobs SET state=?,due=? WHERE id=?", (state, due, job["id"]))
+                if state == "wait" and v2:
+                    db.execute("UPDATE control SET pending=pending+1 WHERE singleton=1")
 
 
 def halt_reason(db):
@@ -813,14 +825,27 @@ def halt_reason(db):
         LIMIT 1""", BLOCK_ERRORS).fetchone()
     if blocked:
         return "BLOCKED"
-    recent = db.execute("""SELECT * FROM trace WHERE finished IS NOT NULL
-                           ORDER BY finished DESC, seq DESC LIMIT 3""").fetchall()
-    if not recent:
-        return None
-    last = recent[0]
-    if last["stage"] == "catalog" and last["error"] and last["try_no"] == 2:
+    # Catalog faults keep their own rule: a failed second catalog attempt is fatal.
+    cat = db.execute("""SELECT error,try_no FROM trace WHERE finished IS NOT NULL
+                        AND stage='catalog' ORDER BY finished DESC, seq DESC LIMIT 1""").fetchone()
+    if cat is not None and cat["error"] and cat["try_no"] == 2:
         return "CHECK"
+    # F1 + F6b: the 3-error system streak ignores local INTERRUPTED settlements (F1) and
+    # single-item anomalies (F6b). A success still breaks the streak.
+    marks = ",".join("?" * len(ITEM_ERRORS))
+    recent = db.execute(f"""SELECT error FROM trace WHERE finished IS NOT NULL
+        AND coalesce(error,'') != 'INTERRUPTED'
+        AND NOT (stage != 'catalog' AND coalesce(error,'') IN ({marks}))
+        ORDER BY finished DESC, seq DESC LIMIT 3""", ITEM_ERRORS).fetchall()
     if len(recent) == 3 and all(row["error"] for row in recent):
+        return "CHECK"
+    # F6b item breaker: consecutive single-item anomalies in completion order. Any
+    # success or non-item completion breaks the run; INTERRUPTED does not participate.
+    tail = db.execute("""SELECT stage,error FROM trace WHERE finished IS NOT NULL
+        AND coalesce(error,'') != 'INTERRUPTED'
+        ORDER BY finished DESC, seq DESC LIMIT ?""", (ITEM_BREAKER_CONSECUTIVE,)).fetchall()
+    if len(tail) == ITEM_BREAKER_CONSECUTIVE and all(
+            row["stage"] != "catalog" and row["error"] in ITEM_ERRORS for row in tail):
         return "CHECK"
     return None
 
@@ -851,7 +876,12 @@ def _restore_v2(db, folder, now):
                 result, _ = decode(r["stage"], r["appid"], r["arg"], body, ev["finished"])
                 require(result == ev["result"], "ORPHAN_CONFLICT")
         else:
-            ev = event(r["seq"], now, error="INTERRUPTED")
+            # F4: local settlement of an unsaved in-flight attempt is clamped into the
+            # authorized window: never after the deadline, never before its own start.
+            settled = min(now, c["deadline"])
+            if settled < r["started"]:
+                settled = r["started"]
+            ev = event(r["seq"], settled, error="INTERRUPTED")
             save(folder, ev, width=width)
         finish(db, folder, ev)
 

@@ -68,10 +68,19 @@ class Parsers(unittest.TestCase):
 
     def test_html(self):
         self.assertEqual(P.store_tags(page(), 42), [f"Tag {k}" for k in range(20)])
-        for raw in [page(43), page(n=0), page()[:-10], page().replace(b'lang="en"', b'lang="ru"'),
-                    page().replace(b"Sample", b"Captcha")]:
+        for raw in [page(43), page(n=0), page()[:-10], page().replace(b'lang="en"', b'lang="ru"')]:
             with self.assertRaises(P.Invalid):
                 P.store_tags(raw, 42)
+        # F6a: a normal page with a valid canonical link is recognised first; title words
+        # such as "Captcha" no longer reject it. The challenge signal needs the form id or
+        # a missing normal canonical.
+        self.assertEqual(P.store_tags(page().replace(b"Sample", b"Captcha"), 42),
+                         [f"Tag {k}" for k in range(20)])
+        with self.assertRaises(P.Invalid):
+            P.store_tags(page().replace(b"</html>", b'<div id="captcha"></div></html>'), 42)
+        with self.assertRaises(P.Invalid):
+            P.store_tags(b'<html lang="en"><title>Just a moment...</title>'
+                         b'<body>x</body></html>', 42)
 
     def test_detail_identity_and_date(self):
         with self.assertRaises(P.Invalid):

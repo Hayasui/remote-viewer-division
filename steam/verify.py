@@ -11,10 +11,12 @@ import sys
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from steam import collect as C
 from steam import export as E
 from steam import ledger as L
 from steam import model as M
@@ -27,7 +29,7 @@ MODULES = ("__init__", "protocol", "ledger", "collect", "package", "model", "exp
            "report", "verify")
 LEGACY_COMMANDS = ("seal", "metrics", "build", "audit", "rebuild", "find")
 SERIES_COMMANDS = ("seal-shard", "plan", "metrics-shard", "build-series", "audit-series",
-                   "rebuild-series")
+                   "rebuild-series", "close-abandoned")
 
 
 def revision():
@@ -100,18 +102,53 @@ def _write_plan(plan, out_dir):
 
 
 def _inspect_plan(path):
+    """F8: full structural validation of an existing plan.json, mirroring collect.load_plan."""
     file = Path(path)
     P.require(file.is_file(), "PLAN_MISSING")
     data = file.read_bytes()
     doc = P.parse_json(data)
     P.require(doc.get("schema") == PLAN.PLAN_SCHEMA, "PLAN_SCHEMA")
     P.require(P.packed(doc) == data, "PLAN_MISMATCH")
-    items = doc.get("items")
-    P.require(isinstance(items, list), "PLAN_MISMATCH")
+    mode = doc.get("mode")
+    P.require(isinstance(mode, str) and mode in B.PLAN_MODES and doc.get("kind") == mode,
+              "PLAN_MODE")
+    P.require(isinstance(doc.get("batch_id"), str) and bool(doc["batch_id"]), "PLAN_BATCH_ID")
+    identity = SimpleNamespace(mode=mode, batch_id=doc["batch_id"])
+    items = C.validate_plan(doc, identity)
     return dict(plan=str(file), schema=doc["schema"], kind=doc.get("kind"),
-                batch_id=doc.get("batch_id"), mode=doc.get("mode"),
+                batch_id=doc.get("batch_id"), mode=mode,
                 plan_sha256=P.digest(data), count=len(items),
                 counts=doc.get("counts") if isinstance(doc.get("counts"), dict) else None)
+
+
+def _close_abandoned(folder, commit):
+    """F4b: strictly offline settlement of a lingering open batch ledger.
+
+    No network, no credentials, no authorization-window requirement: restores the ledger
+    (unsaved in-flight attempts become clamped ``INTERRUPTED`` retryable records) and
+    closes it with ``TIME`` through a worker row that owns no attempt, so the ledger can
+    be sealed and verified. An already closed ledger is reported unchanged.
+    """
+    folder = Path(folder)
+    P.require(folder.is_dir() and (folder / "ledger.sqlite").is_file(), "LEDGER_MISSING")
+    with L.exclusive(folder):
+        db = L.connect(folder)
+        try:
+            P.require(L.is_v2(db), "LEDGER_VERSION")
+            before = L.head(db)
+            if before["status"] in L.CLOSED:
+                return dict(ledger=str(folder), batch_id=before["run"],
+                            status=before["status"], changed=False,
+                            attempts=L.used(db), script_commit=commit)
+            L.restore(db, folder, time.time())
+            worker = L.worker_start(db, time.time())
+            L.worker_stop(db, worker, "TIME", time.time())
+            after = L.head(db)
+            return dict(ledger=str(folder), batch_id=after["run"], status=after["status"],
+                        changed=True, attempts=L.used(db), stopped=P.iso(after["stopped"]),
+                        script_commit=commit)
+        finally:
+            db.close()
 
 
 def _plan_command(args, commit):
@@ -179,6 +216,9 @@ def series_check(args):
     """Offline v2 shard and multi-batch series commands. Never opens a credential."""
     command = args.command
     commit = worktree_head()
+    if command == "close-abandoned":
+        P.require(args.ledger, "ARGS_REQUIRED")
+        return _close_abandoned(args.ledger, commit)
     if command == "plan":
         return _plan_command(args, commit)
     paths = args.archives or []

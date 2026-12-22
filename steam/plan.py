@@ -215,7 +215,10 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
 
     * ``update``: every ``admissions`` row (``force_full=1``);
     * ``rescan``: ``registry.next_queue='rescan'`` (excluded rows are never promoted);
-    * ``new``: catalog IDs absent from the historical ``registry``;
+    * ``new``: catalog IDs absent from the historical ``registry``, plus never-started
+      rows (``registry.next_queue='new' AND decision='not_started'``) that are still in
+      the catalog, so an interrupted shard is recovered in full instead of being sunk
+      into ``unclassified``;
     * ``retry_gap``: only when ``gap_filter`` (e.g. ``{"stage":"html","failure":"HTTP_302"}``)
       is given explicitly; never folded into the regular queues.
 
@@ -254,6 +257,7 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
     P.require(admitted_set <= registry_ids, "PLAN_DB_SHAPE")
     update_ids = sorted(admitted_set)
     rescan_ids, excluded, unclassified = [], [], []
+    never_started = set()
     for appid, queue, decision in registry:
         if appid in admitted_set:
             continue
@@ -261,9 +265,12 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
             rescan_ids.append(appid)
         elif queue == "excluded":
             excluded.append(dict(appid=appid, decision=decision))
+        elif queue == "new" and decision == "not_started":
+            never_started.add(appid)
         else:
             unclassified.append(dict(appid=appid, next_queue=queue, decision=decision))
-    new_ids = [appid for appid in catalog if appid not in registry_ids]
+    new_ids = sorted(appid for appid in catalog
+                     if appid not in registry_ids or appid in never_started)
     absent = sorted(registry_ids - catalog_set)
 
     tokens_by_appid = defaultdict(set)

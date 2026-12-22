@@ -74,6 +74,7 @@ LABELS = {
     "next_queue": "update 存量，new 新项，rescan 复扫，excluded 有证据排除。失败另见 gaps",
     "catalog_present": "最近一次含完整目录的批次是否见到该 AppID，1 见到，0 未见，空为尚未做过完整目录对比。未见只作疑似下架信号",
     "catalog_absent_since": "首次在完整目录中未见到的时间，重新出现时清空",
+    "catalog_batch_id": "该行目录字段（directory_name、catalog_seq、catalog_row）真正来自哪一批的目录页或目录快照，catalog_seq 与 catalog_row 指向该批原包内的目录请求与页内序位；空为尚未取得目录信息",
     "first_route": "首次过线渠道，全语言优先，其次英语、简中",
     "first_all": "首次全语言总评数（条）", "first_english": "首次英语总评数（条）",
     "first_schinese": "首次简中总评数（条）", "first_batch": "首次准入或首次见标签的批次",
@@ -147,17 +148,20 @@ def dictionary(db):
         "默认检索联接 default_games。不导出 FTS 内部影子表。",
         "",
     ]
-    if M._schema(db) == M.SCHEMA_V2:
+    if M._schema(db) in M.CAPABILITY_SCHEMAS:
         sections[0] = "# Steam 累积库字段字典"
-        sections[2] = (f"结构版本 `{M.SCHEMA_V2}`，采集协议 `{PROTOCOL}`。多批分片原包按批准顺序合入，"
+        sections[2] = (f"结构版本 `{M._schema(db)}`，采集协议 `{PROTOCOL}`。多批分片原包按批准顺序合入，"
                        "仅限本机复核，未作正式跨项目发布。")
         sections[-1:-1] = [
             "- 多批累积库保留全部分片原包的批次与请求。回查原文按 batch_id 与 seq 定位到对应分片原包，"
             "不能只查第一个包。manifest.json 的 included_batches 按合入顺序记录每片的 batch_id、"
             "相对归档路径、archive_sha256 与期间。",
-            "- catalog_present 与 catalog_absent_since 只在含完整目录的批次合入后更新。"
+            "- catalog_present 与 catalog_absent_since 只在含完整目录（存在无错误的目录 tail 尝试）的批次合入后更新。"
             "1 为最近一次完整目录见到，0 为之后未见，空为尚未做过完整目录对比。"
             "未见只作疑似下架信号，不删库，不改准入或队列。",
+            "- catalog_batch_id 记录该行 directory_name、catalog_seq、catalog_row 真正来自哪一批的目录页或目录快照；"
+            "catalog_seq 与 catalog_row 须配合 catalog_batch_id 回查该批原包，不能与 registry.batch_id 混用。"
+            "纯分片序列与混合基线序列统一按完整目录批次时间顺序投影目录字段。",
         ]
     for table, (desc, order) in TABLES.items():
         sections.extend([f"## {table}", "", desc + "。", "", f"导出排序为 `{order}`。", "",
@@ -469,7 +473,7 @@ def rebuild(root, bundle, manifest):
 # The legacy single-batch functions above are untouched and never call this path.
 # ---------------------------------------------------------------------------
 
-SERIES_SCHEMA = M.SCHEMA_V2
+SERIES_SCHEMA = M.SCHEMA_V3
 SERIES_TASK = "local-only-series"
 SERIES_FORMAT = "steam-series-manifest-1"
 SERIES_ID_PREFIX = "steam-series-"
@@ -651,16 +655,33 @@ def _link_attempt(indexes, batch_id, seq, code):
 
 
 def _complete_catalog(bundle):
-    requested = isinstance(bundle, _S1Baseline) or bundle.control.get("fetch_catalog") == 1
-    return requested and bundle.control["status"] == "DONE"
+    """F5: the directory is complete iff a successful ``catalog/tail`` attempt exists.
+
+    The batch outcome (DONE/COUNT/TIME/CHECK/...) no longer decides completeness: a batch
+    that confirmed the tail and then stopped early still carries a complete catalog. A
+    ``fetch_catalog=1`` batch whose tail never succeeded is incomplete and is skipped
+    without aborting the series.
+    """
+    if isinstance(bundle, _S1Baseline):
+        return True
+    if bundle.control.get("fetch_catalog") != 1:
+        return False
+    return any(attempt["stage"] == "catalog" and attempt["arg"] == "tail" and
+               not attempt["error"] and attempt.get("finished") is not None
+               for attempt in bundle.attempts)
 
 
-def _project_mixed_catalogs(db, ordered):
-    """An ID discovered by the directory batch may only be sampled in a later plan."""
+def _project_catalogs(db, ordered):
+    """F5: unified directory projection over every complete-catalog batch, in order.
+
+    Runs for pure v2 series and for mixed ``--s1-baseline`` series alike, after every
+    bundle has been applied: each complete catalog snapshot/listing updates catalog
+    presence and the directory fields of every registered AppID, recording the batch
+    that supplied them in ``catalog_batch_id``.
+    """
     registered = [r[0] for r in db.execute("SELECT appid FROM registry ORDER BY appid")]
     for bundle in ordered:
         if not _complete_catalog(bundle):
-            P.require(not bundle.control.get("fetch_catalog"), "S1_CATALOG_INCOMPLETE")
             continue
         batch = _bundle_batch_id(bundle)
         M.apply_catalog_snapshot(db, batch, P.iso(bundle.control["stopped"]), bundle.catalog)
@@ -675,29 +696,40 @@ def _project_mixed_catalogs(db, ordered):
                 db.execute("""UPDATE registry SET directory_name=?,catalog_seq=?,catalog_row=?,
                               last_modified=coalesce(?,last_modified),
                               price_change_number=coalesce(?,price_change_number),
-                              first_seen_at=min(first_seen_at,?) WHERE appid=?""",
+                              first_seen_at=min(first_seen_at,?),catalog_batch_id=?
+                              WHERE appid=?""",
                            (item["name"], item["seq"], item["position"], item.get("last_modified"),
-                            item.get("price_change_number"), stamp, appid))
+                            item.get("price_change_number"), stamp, batch, appid))
                 if item["name"].strip():
                     db.execute("""INSERT INTO aliases VALUES(?,?,'directory',?,?,?,?)
                                   ON CONFLICT(appid,name,origin) DO UPDATE SET
                                   first_seen_at=min(aliases.first_seen_at,excluded.first_seen_at),
                                   last_seen_at=excluded.last_seen_at,batch_id=excluded.batch_id,
-                                  seq=excluded.seq""",
+                                  seq=excluded.seq
+                                  WHERE excluded.last_seen_at >= aliases.last_seen_at""",
                                (appid, item["name"], stamp, stamp, batch, item["seq"]))
 
 
 def _check_directory_sources(db, bundles):
-    """Reconcile each field and the first absence against ordered original pages."""
+    """Reconcile each directory field, its source batch and the first absence.
+
+    F5: audited identically for pure v2 and ``--s1-baseline`` series against the ordered
+    original pages: ``catalog_present`` / ``catalog_absent_since`` / ``catalog_batch_id``
+    are checked for every registry row, not only in mixed mode.
+    """
     bundles = list(bundles)
-    mixed = isinstance(bundles[0], _S1Baseline)
     fields = ("name", "seq", "position", "last_modified", "price_change_number")
     registered = {r[0] for r in db.execute("SELECT appid FROM registry")}
-    expected, presence = {}, {}
+    sampled = {}
+    expected, presence, sources = {}, {}, {}
     for bundle in bundles:
-        snapshot = mixed and _complete_catalog(bundle)
-        ids = registered if snapshot else (s["appid"] for s in bundle.samples)
-        for appid in ids:
+        batch = _bundle_batch_id(bundle)
+        snapshot = _complete_catalog(bundle)
+        if snapshot:
+            sampled[batch] = registered
+        else:
+            sampled.setdefault(batch, {s["appid"] for s in bundle.samples})
+        for appid in sampled[batch]:
             item = bundle.catalog.get(appid)
             if snapshot:
                 if item is not None:
@@ -707,13 +739,15 @@ def _check_directory_sources(db, bundles):
             if item is not None:
                 values = expected.setdefault(appid, {})
                 values.update((k, item[k]) for k in fields if item.get(k) is not None)
+                sources[appid] = batch
     for row in db.execute("""SELECT appid,directory_name,catalog_seq,catalog_row,
-                              last_modified,price_change_number,catalog_present,catalog_absent_since
-                              FROM registry"""):
+                              last_modified,price_change_number,catalog_present,
+                              catalog_absent_since,catalog_batch_id
+                              FROM registry ORDER BY appid"""):
         values = expected.get(row[0], {})
         P.require(tuple(row)[1:6] == tuple(values.get(k) for k in fields), "DIRECTORY_PROOF")
-        if mixed:
-            P.require(tuple(row)[6:] == presence.get(row[0], (None, None)), "DIRECTORY_PROOF")
+        P.require(tuple(row)[6:8] == presence.get(row[0], (None, None)), "DIRECTORY_PROOF")
+        P.require(row[8] == sources.get(row[0]), "DIRECTORY_PROOF")
 
 
 def _detail_lists(history, first, bundle_map, indexes, appid, latest):
@@ -749,6 +783,7 @@ def check_lineage_series(db, bundle_map):
     P.require(set(bundle_map) == {_bundle_batch_id(b) for b in bundle_map.values()},
               "SERIES_BATCHES")
     indexes, detail_history, first_details = {}, {}, {}
+    batch_order = {batch: order for order, batch in enumerate(bundle_map)}
     for batch, bundle in bundle_map.items():
         table = {}
         for attempt in bundle.attempts:
@@ -757,6 +792,12 @@ def check_lineage_series(db, bundle_map):
             if attempt["stage"] == "detail" and not attempt["error"]:
                 detail_history.setdefault(attempt["appid"], []).append((batch, attempt["seq"]))
         indexes[batch] = table
+    # F10.1: concurrent attempts of one batch finish out of seq order. The model keeps the
+    # observation with the latest completion time, so the latest detail is the last in
+    # (batch order, finished, seq) order, not the highest seq.
+    for history in detail_history.values():
+        history.sort(key=lambda item: (batch_order[item[0]],
+                                       indexes[item[0]][item[1]]["finished"], item[1]))
     _check_batches(db, bundle_map)
 
     _check_directory_sources(db, bundle_map.values())
@@ -890,9 +931,13 @@ def check_lineage_series(db, bundle_map):
         tags = P.store_tags(bundle_map[batch].body(attempt), appid)
         for r in group:
             P.require(r["last_seen_at"] == stamp and r["tag"] in tags, "TAG_REF")
-    for r in db.execute("""SELECT appid,last_good_batch,last_good_seq FROM stage_status
-                            WHERE stage='html' AND last_good_batch IS NOT NULL
-                              AND last_good_seq IS NOT NULL ORDER BY appid"""):
+    # F10.2: only admitted titles own tag rows; an unadmitted title whose HTML was
+    # fetched through retry_gap has a good stage_status but no tags, so restrict the
+    # evidence loop to admissions exactly like the tags table itself.
+    for r in db.execute("""SELECT s.appid,s.last_good_batch,s.last_good_seq FROM stage_status s
+                            JOIN admissions a ON a.appid=s.appid
+                            WHERE s.stage='html' AND s.last_good_batch IS NOT NULL
+                              AND s.last_good_seq IS NOT NULL ORDER BY s.appid"""):
         attempt = _link_attempt(indexes, r["last_good_batch"], r["last_good_seq"], "TAGS_EVIDENCE")
         actual = [(x[0], x[1]) for x in db.execute("""SELECT tag_rank,tag FROM tags
                    WHERE appid=? AND active=1 ORDER BY tag_rank""", (r["appid"],))]
@@ -967,17 +1012,10 @@ def make_series_db(path, bundles):
     try:
         db.execute("PRAGMA synchronous=FULL")
         M.initialize(db, schema=SERIES_SCHEMA)
-        mixed = isinstance(ordered[0], _S1Baseline)
         for bundle in ordered:
             M.apply_bundle(db, bundle, reindex_after=False)
-            control = bundle.control
-            if not mixed and _complete_catalog(bundle):
-                present = sorted(bundle.catalog)
-                P.require(bool(present), "CATALOG_EMPTY")
-                M.apply_catalog_snapshot(db, _bundle_batch_id(bundle),
-                                         P.iso(control["stopped"]), present)
-        if mixed:
-            _project_mixed_catalogs(db, ordered)
+        # F5: one unified projection for pure v2 and mixed --s1-baseline series alike.
+        _project_catalogs(db, ordered)
         M.reindex(db)
         with db:
             db.execute(GAPS_SQL)

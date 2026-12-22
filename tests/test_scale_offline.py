@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from steam import PROTOCOL
 from steam import batch as BATCH
+from steam import collect as C
 from steam import export as E
 from steam import ledger as L
 from steam import model as M
@@ -383,8 +384,8 @@ class R8Series(unittest.TestCase):
         manifest = E.audit_series(target, [self.pkg1, self.pkg2], checksum)
         self.assertEqual(manifest["task"], "local-only-series")
         self.assertEqual(manifest["series_format"], "steam-series-manifest-1")
-        self.assertEqual(manifest["schema"], M.SCHEMA_V2)
-        self.assertEqual(manifest["schema"], "rv-steam-local-2")
+        self.assertEqual(manifest["schema"], M.SCHEMA_V3)
+        self.assertEqual(manifest["schema"], "rv-steam-local-3")
         self.assertEqual(manifest["protocol"], PROTOCOL)
         self.assertEqual(manifest["build_commit"], COMMIT)
         self.assertTrue(manifest["series_id"].startswith("steam-series-"))
@@ -621,7 +622,7 @@ class R8Series(unittest.TestCase):
         built = json.loads(proc.stdout)
         self.assertEqual(built["build_commit"], head)
         self.assertEqual(built["script_commit"], head)
-        self.assertEqual(built["schema"], "rv-steam-local-2")
+        self.assertEqual(built["schema"], "rv-steam-local-3")
         self.assertEqual(built["series_id"], E.series_id([self.pkg1, self.pkg2]))
         self.assertTrue((cli_target / E.MANIFEST).is_file())
         again = self.cli("build-series", "--archive", str(self.pkg1_zip),
@@ -635,7 +636,7 @@ class R8Series(unittest.TestCase):
         audited = json.loads(proc.stdout)
         self.assertEqual(audited["script_commit"], head)
         self.assertEqual(audited["build_commit"], head)
-        self.assertEqual(audited["schema"], "rv-steam-local-2")
+        self.assertEqual(audited["schema"], "rv-steam-local-3")
         self.assertEqual(audited["records"]["games"], 3)
         self.assertEqual(len(audited["included_batches"]), 2)
 
@@ -775,12 +776,12 @@ class ScaleOffline(unittest.TestCase):
             db = sqlite3.connect(db_path)
             try:
                 started = time.perf_counter()
-                M.initialize(db, schema=M.SCHEMA_V2)
+                M.initialize(db, schema=M.SCHEMA_V3)
                 db.execute("PRAGMA synchronous=FULL")
                 schema_seconds = time.perf_counter() - started
                 db.execute("BEGIN")
                 db.execute("INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)",
-                           (batch_id, "Steam", M.SCHEMA_V2, PROTOCOL, COMMIT, archive_sha,
+                           (batch_id, "Steam", M.SCHEMA_V3, PROTOCOL, COMMIT, archive_sha,
                             P.iso(base_epoch), P.iso(base_epoch + 3600), "DONE"))
                 chunk = 250
                 load_start = time.perf_counter()
@@ -1000,6 +1001,302 @@ class ScaleOffline(unittest.TestCase):
             self.assertLess(p95, 100.0, "locate P95 gate is 100 ms")
             if peak_mib is not None:
                 self.assertLess(peak_mib, 2048.0, "peak working set gate is 2 GiB")
+
+
+class F2RecoverySeries(unittest.TestCase):
+    """F2 regression (1): a shard stopped by COUNT leaves NOT_STARTED rows that
+    plan_incremental recovers in full instead of sinking them into unclassified."""
+
+    def test_f2_count_shard_not_started_recovered_by_plan_incremental(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        ids = [9101, 9102, 9103, 9104, 9105]
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="f2-count", mode="bench", max_calls=2, concurrency=1,
+            review_min_gap_s=0.05, store_min_gap_s=0.05))
+        folder = root / "f2-ledger"
+        L.create(folder, E1, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "bench_c1", ids)
+        finally:
+            db.close()
+        self.assertEqual(simulate(folder, cfg, lambda job: dict(latency=0.0,
+                                                                 wire=review_wire(50))), "COUNT")
+        reader = B.seal_shard(folder, root / "f2.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual([a["appid"] for a in reader.attempts], ids[:2])
+        dbfile = root / "f2-series.sqlite"
+        counts = E.make_series_db(dbfile, [reader])
+        self.assertEqual(counts["registry"], 5)
+        self.assertEqual(counts["admissions"], 0)
+        con = sqlite3.connect(dbfile)
+        try:
+            rows = dict(con.execute(
+                "SELECT appid,decision||'/'||next_queue FROM registry ORDER BY appid"))
+        finally:
+            con.close()
+        self.assertEqual(rows, {9101: "below_threshold/rescan", 9102: "below_threshold/rescan",
+                                9103: "not_started/new", 9104: "not_started/new",
+                                9105: "not_started/new"})
+        plan = PLAN.plan_incremental(str(dbfile), ids)
+        self.assertEqual(plan.counts,
+                         {"update": 0, "rescan": 2, "new": 3, "retry_gap": 0})
+        self.assertEqual([item["appid"] for item in plan.new], [9103, 9104, 9105])
+        self.assertEqual(plan.unclassified, ())
+        self.assertEqual(plan.source["unclassified"], 0)
+        self.assertIsNotNone(plan.incremental)
+        # Every sampled AppID is recovered into exactly one base queue.
+        queued = [item["appid"] for cohort in ("update", "rescan", "new")
+                  for item in plan.cohorts[cohort]]
+        self.assertEqual(sorted(queued), ids)
+
+
+class F5PureV2Series(unittest.TestCase):
+    """F5 regression: pure v2 multi-shard series keep directory metadata and the
+    down-listing signal; a CHECK batch with a successful tail still counts as complete."""
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def make_bundle(self, batch_id, start, samples, respond, *, fetch_catalog=False,
+                    max_calls=200):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id=batch_id, mode="bench", fetch_catalog=fetch_catalog,
+            max_calls=max_calls, concurrency=1, window_seconds=3600, reserve_seconds=45))
+        folder = self.root / ("ledger-" + batch_id)
+        L.create(folder, start, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                for cohort, ids, options in samples:
+                    L.add_sample(db, cohort, ids, **options)
+        finally:
+            db.close()
+        outcome = simulate(folder, cfg, respond)
+        reader = B.seal_shard(folder, self.root / (batch_id + ".zip"), script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        return outcome, reader, cfg
+
+    def test_f5_pure_v2_multi_shard_directory_projection(self):
+        start = epoch("2026-11-30T00:00:00Z")
+        cat1 = [dict(appid=101, name="Alpha", last_modified=101, price_change_number=1),
+                dict(appid=102, name="Beta", last_modified=102, price_change_number=1),
+                dict(appid=103, name="   ", last_modified=103, price_change_number=1),
+                dict(appid=104, name="Delta", last_modified=104, price_change_number=1),
+                dict(appid=105, name="Epsilon", last_modified=105, price_change_number=1)]
+        cat3 = [dict(appid=101, name="Alpha", last_modified=301, price_change_number=3),
+                dict(appid=102, name="Beta", last_modified=302, price_change_number=3),
+                dict(appid=103, name="   ", last_modified=303, price_change_number=3),
+                dict(appid=105, name="Epsilon", last_modified=305, price_change_number=3),
+                dict(appid=106, name="Zeta", last_modified=306, price_change_number=3)]
+
+        def catalog_responder(entries, sample_respond):
+            def respond(job):
+                if job["stage"] == "catalog":
+                    wire = (P.packed({"response": {"apps": entries}}) if job["arg"] == "page"
+                            else b'{"response":{}}')
+                    return dict(latency=0.0, wire=wire)
+                return sample_respond(job)
+            return respond
+
+        def sample1(job):
+            return dict(latency=0.0, wire=review_wire(50))
+
+        def sample2(job):
+            appid = job["appid"]
+            if job["stage"] == "review":
+                total = {102: 50, 103: 50, 104: 250}[appid]
+                return dict(latency=0.0, wire=review_wire(total))
+            if job["stage"] == "detail":
+                return dict(latency=0.0, wire=detail_wire(104, name="Delta"))
+            return dict(latency=0.0, wire=html_wire(104, ("Cozy", "Town")))
+
+        def sample3(job):
+            if job["stage"] == "review":
+                # Slow system failures: the catalog tail settles at t+4 while these are
+                # still in flight; three consecutive HTTP_500 after it end the batch CHECK.
+                return dict(latency=5.0, status=500)
+            raise AssertionError(job["stage"])
+
+        outcome1, reader1, _ = self.make_bundle(
+            "f5-b1", start, [("bench_c1", [101], {})],
+            catalog_responder(cat1, sample1), fetch_catalog=True)
+        self.assertEqual(outcome1, "DONE")
+        outcome2, reader2, _ = self.make_bundle(
+            "f5-b2", start + 3600, [("bench_c1", [102, 103, 104], {})],
+            sample2, fetch_catalog=False)
+        self.assertEqual(outcome2, "DONE")
+        outcome3, reader3, cfg3 = self.make_bundle(
+            "f5-b3", start + 7200, [("bench_c1", [105, 106], {})],
+            catalog_responder(cat3, sample3), fetch_catalog=True)
+        self.assertEqual(outcome3, "CHECK")
+        self.assertNotEqual(reader3.control["status"], "DONE")
+        tail = [a for a in reader3.attempts
+                if a["stage"] == "catalog" and a["arg"] == "tail"]
+        self.assertEqual(len(tail), 1)
+        self.assertIsNone(tail[0]["error"])  # tail succeeded although the batch is CHECK
+
+        series = [reader1, reader2, reader3]
+        target = self.root / "f5-series"
+        checksum = E.build_series(series, target, COMMIT)
+        manifest = E.audit_series(target, series, checksum)
+        self.assertEqual(manifest["schema"], "rv-steam-local-3")
+        self.assertEqual(manifest["schema"], M.SCHEMA_V3)
+        self.assertEqual(manifest["records"]["registry"], 6)
+        db = E.open_ro(target / E.DB)
+        try:
+            cols = [r[1] for r in db.execute("PRAGMA table_info(registry)")]
+            self.assertIn("catalog_batch_id", cols)
+            rows = {r["appid"]: dict(r) for r in db.execute(
+                """SELECT appid,directory_name,catalog_batch_id,catalog_seq,catalog_row,
+                          last_modified,catalog_present,catalog_absent_since,batch_id
+                   FROM registry ORDER BY appid""")}
+            absent_since = P.iso(reader3.control["stopped"])
+            expected = {
+                101: ("Alpha", "f5-b3", 1, 1, 301, 1, None, "f5-b1"),
+                102: ("Beta", "f5-b3", 1, 2, 302, 1, None, "f5-b2"),
+                103: ("   ", "f5-b3", 1, 3, 303, 1, None, "f5-b2"),
+                104: ("Delta", "f5-b1", 1, 4, 104, 0, absent_since, "f5-b2"),
+                105: ("Epsilon", "f5-b3", 1, 4, 305, 1, None, "f5-b3"),
+                106: ("Zeta", "f5-b3", 1, 5, 306, 1, None, "f5-b3"),
+            }
+            self.assertEqual(set(rows), set(expected))
+            for appid, values in expected.items():
+                values_actual = (rows[appid]["directory_name"],
+                                 rows[appid]["catalog_batch_id"], rows[appid]["catalog_seq"],
+                                 rows[appid]["catalog_row"], rows[appid]["last_modified"],
+                                 rows[appid]["catalog_present"],
+                                 rows[appid]["catalog_absent_since"], rows[appid]["batch_id"])
+                self.assertEqual(values_actual, values, appid)
+            # Blank directory names never create a directory alias; their source batch is
+            # still recorded on the registry row itself (no broken pointer).
+            self.assertEqual(db.execute("""SELECT count(*) FROM aliases WHERE appid=103
+                                           AND origin='directory'""").fetchone()[0], 0)
+            self.assertEqual(tuple(db.execute(
+                """SELECT batch_id,last_seen_at FROM aliases WHERE appid=101
+                   AND origin='directory' AND name='Alpha'""").fetchone()),
+                ("f5-b3", P.iso(reader3.attempts[0]["finished"])))
+            header = (target / "csv" / "registry.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+            self.assertIn("catalog_batch_id", header)
+            self.assertIn("catalog_batch_id", (target / E.DICTIONARY).read_text(encoding="utf-8"))
+        finally:
+            db.close()
+        rebuilt = E.rebuild_series(target, series, manifest)
+        self.assertEqual(rebuilt["logical_tables"], len(E.TABLES))
+        self.assertTrue(rebuilt["byte_identical"])
+
+
+class F10LineageCases(unittest.TestCase):
+    """F10.1/F10.2 lineage regressions on real synthetic v2 ledgers."""
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_f10_1_concurrent_detail_completion_order(self):
+        document = dict(
+            schema=PLAN.PLAN_SCHEMA, kind="incremental", batch_id="f10-concurrent",
+            mode="incremental", counts={"update": 1, "rescan": 0, "new": 1}, excluded=[],
+            unclassified=[], items=[
+                dict(ordinal=1, appid=9501, cohort="update", force_full=1,
+                     target_stages=None),
+                dict(ordinal=1, appid=9501, cohort="new", force_full=0, target_stages=None)])
+        data = P.packed(document)
+        plan_path = self.root / "f10-plan.json"
+        plan_path.write_bytes(data)
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            "f10-concurrent", mode="incremental", concurrency=2, max_calls=200,
+            review_min_gap_s=0.0001, store_min_gap_s=0.0001,
+            plan_path=str(plan_path), plan_sha256=P.digest(data)))
+
+        def transport(job, tls, control):
+            if job["stage"] == "review":
+                return 200, None, review_wire(250)
+            if job["stage"] == "detail":
+                time.sleep(0.45 if job["cohort"] == "update" else 0.03)
+                name = "Update Title" if job["cohort"] == "update" else "New Title"
+                return 200, None, detail_wire(9501, name=name)
+            time.sleep(0.03)
+            return 200, None, html_wire(9501, ("Cozy", "Town"))
+
+        with patch.object(L, "AREA", self.root / "steam-synthetic-base"):
+            folder, _marker = C.begin_batch(cfg, require_plan=True)
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+            self.assertEqual(code, 0)
+            probe = L.connect(folder, readonly=True)
+            try:
+                self.assertEqual(L.status(probe)["state"], "DONE")
+                rows = [dict(r) for r in probe.execute(
+                    "SELECT seq,cohort,stage,error,finished FROM trace ORDER BY seq")]
+            finally:
+                probe.close()
+            details = {r["cohort"]: r for r in rows if r["stage"] == "detail"}
+            self.assertEqual(set(details), {"update", "new"})
+            # The higher seq (update cohort) finished LATER: seq order alone misreports.
+            self.assertLess(details["update"]["seq"], details["new"]["seq"])
+            self.assertGreater(details["update"]["finished"], details["new"]["finished"])
+            self.assertTrue(all(r["error"] is None for r in rows))
+            reader = B.seal_shard(folder, self.root / "f10.zip", script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            target = self.root / "f10-series"
+            checksum = E.build_series([reader], target, COMMIT)
+            manifest = E.audit_series(target, [reader], checksum)
+            self.assertEqual(manifest["schema"], M.SCHEMA_V3)
+            db = E.open_ro(target / E.DB)
+            try:
+                self.assertEqual(tuple(db.execute(
+                    "SELECT name,batch_id,seq FROM details WHERE appid=9501").fetchone()),
+                    ("Update Title", "f10-concurrent", details["update"]["seq"]))
+            finally:
+                db.close()
+            rebuilt = E.rebuild_series(target, [reader], manifest)
+            self.assertTrue(rebuilt["byte_identical"])
+
+    def test_f10_2_unadmitted_retry_gap_html_does_not_misreport_tags_evidence(self):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            "f10-gap", mode="retry_gap", max_calls=10, review_min_gap_s=0.02,
+            store_min_gap_s=0.02))
+        folder = self.root / "f10-gap-ledger"
+        L.create(folder, E1, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [9301], target_stages=["html"])
+        finally:
+            db.close()
+        self.assertEqual(simulate(folder, cfg, lambda job: dict(
+            latency=0.0, wire=html_wire(9301, ("Cozy", "Town")))), "DONE")
+        reader = B.seal_shard(folder, self.root / "f10-gap.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        dbfile = self.root / "f10-gap.sqlite"
+        counts = E.make_series_db(dbfile, [reader])
+        self.assertEqual((counts["admissions"], counts["tags"], counts["registry"]), (0, 0, 1))
+        con = sqlite3.connect(dbfile)
+        try:
+            self.assertEqual(tuple(con.execute(
+                """SELECT status,failure,last_good_seq FROM stage_status
+                   WHERE appid=9301 AND stage='html' AND arg='english'""").fetchone()),
+                ("OK", None, 1))
+            self.assertEqual(con.execute("SELECT count(*) FROM tags").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT count(*) FROM admissions").fetchone()[0], 0)
+        finally:
+            con.close()
+        target = self.root / "f10-gap-series"
+        checksum = E.build_series([reader], target, COMMIT)
+        E.audit_series(target, [reader], checksum)
 
 
 if __name__ == "__main__":

@@ -233,7 +233,12 @@ class StorePage(HTMLParser):
             self.in_title = False
 
 
+CHALLENGE_TITLE_WORDS = ("captcha", "access denied", "too many requests", "just a moment")
+
+
 def store_tags(raw, appid):
+    """Extract popular tags. F6a: a normal page is recognised by its canonical link and
+    tags first; the title words only flag a challenge when no normal canonical exists."""
     html = StorePage()
     try:
         html.feed(raw.decode("utf-8-sig"))
@@ -241,16 +246,19 @@ def store_tags(raw, appid):
     except (UnicodeError, ValueError, AssertionError):
         raise Invalid("BAD_HTML") from None
     title = "".join(html.title).strip().lower()
-    require(not html.challenge and not any(x in title for x in
-            ("captcha", "access denied", "too many requests", "just a moment")), "CHALLENGE")
-    require(title and b"</html" in raw.lower(), "HTML_INCOMPLETE")
-    require(not html.lang or html.lang.lower().split("-")[0] == "en", "HTML_LANGUAGE")
     try:
         links = [urlsplit(url) for url in html.canonical]
     except ValueError:
         raise Invalid("HTML_ID") from None
-    require(any(u.hostname == STORE and u.path.rstrip("/").split("/")[:3] ==
-                ["", "app", str(appid)] for u in links), "HTML_ID")
+    normal = any(u.hostname == STORE and u.path.rstrip("/").split("/")[:3] ==
+                 ["", "app", str(appid)] for u in links)
+    title_hit = any(x in title for x in CHALLENGE_TITLE_WORDS)
+    # A challenge form always blocks; title words alone only when the page lost its
+    # normal canonical identity (e.g. "Access Denied on Steam" interstitial).
+    require(not html.challenge and not (title_hit and not normal), "CHALLENGE")
+    require(title and b"</html" in raw.lower(), "HTML_INCOMPLETE")
+    require(not html.lang or html.lang.lower().split("-")[0] == "en", "HTML_LANGUAGE")
+    require(normal, "HTML_ID")
     require(html.tags and len(set(html.tags)) == len(html.tags), "TAGS_UNKNOWN")
     return html.tags
 

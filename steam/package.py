@@ -18,6 +18,7 @@ from pathlib import Path
 from . import PROTOCOL, RUN, SCHEMA
 from . import batch as BATCH
 from . import ledger as L
+from . import plan as PLAN
 from . import protocol as P
 
 ARCHIVE = L.BASE / "归档" / RUN
@@ -367,7 +368,11 @@ INDEX_ENTRY_FIELDS = frozenset((
     "file", "sha256", "bytes", "batch_id", "shard_id", "shard_index", "shard_total", "mode",
     "config_sha256", "concurrency", "script_commit", "plan_sha256", "uncompressed_bytes",
     "sealed_at"))
-PLAN_MODES = ("shard", "incremental")
+# F8: same four planned modes as collect.PLAN_MODES. A plan file is mandatory for the
+# shard/incremental collection modes; retry_gap/bench ledgers may be plan-less only when
+# built directly in synthetic fixtures, but whenever a plan.json is present it is checked.
+PLAN_MODES = ("shard", "incremental", "retry_gap", "bench")
+PLAN_REQUIRED_MODES = ("shard", "incremental")
 
 
 def _record(name, size, sha256, rows, kind):
@@ -397,7 +402,7 @@ def _v2_config(c):
     P.require(type(c["window_s"]) in (int, float) and 0 < c["window_s"] <= cfg.window_seconds
               and c["window_s"] > cfg.reserve_seconds and
               c["deadline"] == c["started"] + c["window_s"], "CONFIG_TAMPER")
-    if cfg.mode in PLAN_MODES:
+    if cfg.mode in PLAN_REQUIRED_MODES:
         P.require(cfg.plan_sha256 is not None, "PLAN_REQUIRED")
     if cfg.mode == "sample":
         P.require(cfg.plan_sha256 is None, "PLAN_MISMATCH")
@@ -527,9 +532,21 @@ class BundleReader:
         self.plan_sha256 = manifest["plan_sha256"]
         self._raw = {name: item for name, item in records.items()
                      if RAW_V2_RE.fullmatch(name)}
+        self._zip = None  # F7a: one lazily opened read-only handle, reused for every read
+
+    def _handle(self):
+        if self._zip is None:
+            try:
+                self._zip = zipfile.ZipFile(self.path, "r")
+            except (zipfile.BadZipFile, OSError):
+                raise P.Invalid("ARCHIVE_FORMAT") from None
+        return self._zip
 
     def close(self):
-        """No persistent handle is held; kept for symmetry with file-like readers."""
+        """Release the shared read-only ZIP handle (if it was ever opened)."""
+        handle, self._zip = self._zip, None
+        if handle is not None:
+            handle.close()
 
     def __enter__(self):
         return self
@@ -541,31 +558,22 @@ class BundleReader:
     def read_member(self, member):
         P.require(member in self.records, "ARCHIVE_PATH")
         item = self.records[member]
-        try:
-            with zipfile.ZipFile(self.path, "r") as z:
-                return _read_member(z, member, item["bytes"], item["sha256"])
-        except (zipfile.BadZipFile, OSError):
-            raise P.Invalid("ARCHIVE_FORMAT") from None
+        return _read_member(self._handle(), member, item["bytes"], item["sha256"])
 
     @contextmanager
     def open_body(self, member):
         """Stream one raw member without holding it or any sibling in memory."""
         P.require(member in self._raw, "EVIDENCE_PATH")
+        z = self._handle()
         try:
-            z = zipfile.ZipFile(self.path, "r")
-        except (zipfile.BadZipFile, OSError):
-            raise P.Invalid("ARCHIVE_FORMAT") from None
+            stream = z.open(member, "r")
+        except (zipfile.BadZipFile, RuntimeError, OSError, ValueError):
+            raise P.Invalid("MEMBER_HASH") from None
         try:
-            try:
-                stream = z.open(member, "r")
-            except (zipfile.BadZipFile, RuntimeError, OSError, ValueError):
-                raise P.Invalid("MEMBER_HASH") from None
             with stream:
                 yield stream
         except (zipfile.BadZipFile, RuntimeError, OSError, EOFError):
             raise P.Invalid("MEMBER_HASH") from None
-        finally:
-            z.close()
 
     def body(self, attempt):
         name = attempt["artifact"]
@@ -622,6 +630,52 @@ def _validate_v2_workers(workers, attempts, control):
               "WORKER_TOTAL")
 
 
+def _check_plan_against_sample(plan_bytes, cfg, samples):
+    """F8: a ``rv-steam-plan-1`` plan must be structurally valid for this batch and its
+    items must be row-for-row equivalent to ``index/sample.jsonl`` on
+    ``(cohort, ordinal, appid, force_full, target_stages)``. Legacy plan stubs that do
+    not declare the plan schema keep their digest-only check."""
+    try:
+        document = P.parse_json(plan_bytes)
+    except P.Invalid:
+        raise P.Invalid("PLAN_MISMATCH") from None
+    if not isinstance(document, dict) or document.get("schema") != PLAN.PLAN_SCHEMA:
+        return
+    from . import collect as C
+    items = C.validate_plan(document, cfg)
+    P.require(len(items) == len(samples), "PLAN_MISMATCH")
+
+    def stages(value):
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(type(t) is str for t in value):
+            return False
+        return tuple(value)
+
+    expected = []
+    for item in items:
+        planned = stages(item["target_stages"])
+        if planned is False:
+            raise P.Invalid("PLAN_MISMATCH")
+        expected.append((item["cohort"], item["ordinal"], item["appid"],
+                         item["force_full"], planned))
+    actual = []
+    for row in samples:
+        stored = row["target_stages"]
+        if stored is None:
+            planned = None
+        else:
+            try:
+                planned = stages(json.loads(stored))
+            except (TypeError, ValueError):
+                planned = False
+        if planned is False:
+            raise P.Invalid("PLAN_MISMATCH")
+        actual.append((row["cohort"], row["ordinal"], row["appid"], row["force_full"],
+                       planned))
+    P.require(sorted(expected) == sorted(actual), "PLAN_MISMATCH")
+
+
 def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, manifest):
     samples = tables["sample"]
     jobs = tables["jobs"]
@@ -637,6 +691,7 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
     if cfg.plan_sha256 is not None:
         P.require(plan_bytes is not None and P.digest(plan_bytes) == cfg.plan_sha256,
                   "PLAN_MISMATCH")
+        _check_plan_against_sample(plan_bytes, cfg, samples)
     else:
         P.require(plan_bytes is None, "PLAN_MISMATCH")
     orders = defaultdict(list)
@@ -675,7 +730,7 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
                       "MISSING_OR_EXTRA_JOB")
         return
     # shard / incremental / bench / retry_gap plans.
-    P.require(mode not in PLAN_MODES or cfg.plan_sha256 is not None, "PLAN_REQUIRED")
+    P.require(mode not in PLAN_REQUIRED_MODES or cfg.plan_sha256 is not None, "PLAN_REQUIRED")
     P.require(all(row["cohort"] not in ("random", "anchor_start", "anchor_end")
                   and not row["cohort"].startswith("anchor_") for row in samples), "COHORT")
     if mode == "retry_gap":
@@ -830,8 +885,16 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
     P.require(found == raw_names, "RAW_SET")
     for key, job in jobs.items():
         history = groups.get(key, [])
-        status = ("queued" if not history else "ok" if not history[-1]["error"] else
-                  "failed" if len(history) == 2 else "wait")
+        if not history:
+            status = "queued"
+        elif not history[-1]["error"]:
+            status = "ok"
+        elif len(history) == 2 or (job["stage"] != "catalog" and
+                                   history[-1]["error"] in L.ITEM_ERRORS):
+            # F6b: a single-item anomaly is terminal after its first attempt.
+            status = "failed"
+        else:
+            status = "wait"
         P.require(job["state"] == status, "JOB_STATE")
         if status != "ok":
             P.require(job["result"] is None, "FAILED_AS_GOOD")
@@ -1122,10 +1185,16 @@ def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
     P.require(isinstance(shard_id, str) and SHARD_ID_RE.fullmatch(shard_id), "SHARD_ID")
     plan_bytes = None
     if cfg.plan_sha256 is not None:
-        plan_path = Path(cfg.plan_path)
-        if not plan_path.is_absolute():
-            candidates = [L.BASE / plan_path, folder.parent / plan_path]
-            plan_path = next((p for p in candidates if p.is_file()), candidates[0])
+        # F8: the write-once copy inside the ledger folder is authoritative; the external
+        # cfg.plan_path is only a legacy fallback for ledgers created before plan.json.
+        embedded = folder / L.PLAN_FILE
+        if embedded.is_file():
+            plan_path = embedded
+        else:
+            plan_path = Path(cfg.plan_path)
+            if not plan_path.is_absolute():
+                candidates = [L.BASE / plan_path, folder.parent / plan_path]
+                plan_path = next((p for p in candidates if p.is_file()), candidates[0])
         P.require(plan_path.is_file(), "PLAN_MISMATCH")
         plan_bytes = plan_path.read_bytes()
         P.require(P.digest(plan_bytes) == cfg.plan_sha256, "PLAN_MISMATCH")
