@@ -650,21 +650,70 @@ def _link_attempt(indexes, batch_id, seq, code):
     return indexes[batch_id][seq]
 
 
+def _complete_catalog(bundle):
+    requested = isinstance(bundle, _S1Baseline) or bundle.control.get("fetch_catalog") == 1
+    return requested and bundle.control["status"] == "DONE"
+
+
+def _project_mixed_catalogs(db, ordered):
+    """An ID discovered by the directory batch may only be sampled in a later plan."""
+    registered = [r[0] for r in db.execute("SELECT appid FROM registry ORDER BY appid")]
+    for bundle in ordered:
+        if not _complete_catalog(bundle):
+            P.require(not bundle.control.get("fetch_catalog"), "S1_CATALOG_INCOMPLETE")
+            continue
+        batch = _bundle_batch_id(bundle)
+        M.apply_catalog_snapshot(db, batch, P.iso(bundle.control["stopped"]), bundle.catalog)
+        times = {r["seq"]: P.iso(r["finished"]) for r in bundle.attempts
+                 if r["stage"] == "catalog" and not r["error"]}
+        with db:
+            for appid in registered:
+                item = bundle.catalog.get(appid)
+                if item is None:
+                    continue
+                stamp = times[item["seq"]]
+                db.execute("""UPDATE registry SET directory_name=?,catalog_seq=?,catalog_row=?,
+                              last_modified=coalesce(?,last_modified),
+                              price_change_number=coalesce(?,price_change_number),
+                              first_seen_at=min(first_seen_at,?) WHERE appid=?""",
+                           (item["name"], item["seq"], item["position"], item.get("last_modified"),
+                            item.get("price_change_number"), stamp, appid))
+                if item["name"].strip():
+                    db.execute("""INSERT INTO aliases VALUES(?,?,'directory',?,?,?,?)
+                                  ON CONFLICT(appid,name,origin) DO UPDATE SET
+                                  first_seen_at=min(aliases.first_seen_at,excluded.first_seen_at),
+                                  last_seen_at=excluded.last_seen_at,batch_id=excluded.batch_id,
+                                  seq=excluded.seq""",
+                               (appid, item["name"], stamp, stamp, batch, item["seq"]))
+
+
 def _check_directory_sources(db, bundles):
-    """Replay registry's non-null updates only for IDs observed in each batch."""
+    """Reconcile each field and the first absence against ordered original pages."""
+    bundles = list(bundles)
+    mixed = isinstance(bundles[0], _S1Baseline)
     fields = ("name", "seq", "position", "last_modified", "price_change_number")
-    expected = {}
+    registered = {r[0] for r in db.execute("SELECT appid FROM registry")}
+    expected, presence = {}, {}
     for bundle in bundles:
-        for sample in bundle.samples:
-            appid = sample["appid"]
+        snapshot = mixed and _complete_catalog(bundle)
+        ids = registered if snapshot else (s["appid"] for s in bundle.samples)
+        for appid in ids:
             item = bundle.catalog.get(appid)
+            if snapshot:
+                if item is not None:
+                    presence[appid] = (1, None)
+                elif presence.get(appid) == (1, None):
+                    presence[appid] = (0, P.iso(bundle.control["stopped"]))
             if item is not None:
                 values = expected.setdefault(appid, {})
                 values.update((k, item[k]) for k in fields if item.get(k) is not None)
     for row in db.execute("""SELECT appid,directory_name,catalog_seq,catalog_row,
-                              last_modified,price_change_number FROM registry"""):
+                              last_modified,price_change_number,catalog_present,catalog_absent_since
+                              FROM registry"""):
         values = expected.get(row[0], {})
-        P.require(tuple(row)[1:] == tuple(values.get(k) for k in fields), "DIRECTORY_PROOF")
+        P.require(tuple(row)[1:6] == tuple(values.get(k) for k in fields), "DIRECTORY_PROOF")
+        if mixed:
+            P.require(tuple(row)[6:] == presence.get(row[0], (None, None)), "DIRECTORY_PROOF")
 
 
 def _detail_lists(history, first, bundle_map, indexes, appid, latest):
@@ -918,15 +967,17 @@ def make_series_db(path, bundles):
     try:
         db.execute("PRAGMA synchronous=FULL")
         M.initialize(db, schema=SERIES_SCHEMA)
+        mixed = isinstance(ordered[0], _S1Baseline)
         for bundle in ordered:
             M.apply_bundle(db, bundle, reindex_after=False)
             control = bundle.control
-            has_catalog = isinstance(bundle, _S1Baseline) or control.get("fetch_catalog") == 1
-            if has_catalog and control["status"] == "DONE":
+            if not mixed and _complete_catalog(bundle):
                 present = sorted(bundle.catalog)
                 P.require(bool(present), "CATALOG_EMPTY")
                 M.apply_catalog_snapshot(db, _bundle_batch_id(bundle),
                                          P.iso(control["stopped"]), present)
+        if mixed:
+            _project_mixed_catalogs(db, ordered)
         M.reindex(db)
         with db:
             db.execute(GAPS_SQL)

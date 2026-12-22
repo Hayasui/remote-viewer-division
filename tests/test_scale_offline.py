@@ -237,7 +237,8 @@ class S1MixedSeries(unittest.TestCase):
 
         def respond(job):
             if job["stage"] == "catalog":
-                page = {"apps": [{"appid": 413150, "name": "Synthetic directory rename"}]}
+                page = {"apps": [{"appid": 413150, "name": "Synthetic directory rename"},
+                                 {"appid": 410000001, "name": "Discovered before sampling"}]}
                 return dict(wire=P.packed({"response": {} if job["arg"] == "tail" else page}))
             if job["stage"] == "review":
                 return dict(wire=review_wire(10))
@@ -255,7 +256,8 @@ class S1MixedSeries(unittest.TestCase):
                               [("update", [413150], {})], respond, fetch_catalog=True)
         self.addCleanup(update.close)
         gap = make_package(root / "gap", root / "gap.zip", "b6-gap", start + 3600,
-                           [("retry_gap", [825300], {"target_stages": ["html"]})], respond)
+                           [("retry_gap", [825300], {"target_stages": ["html"]}),
+                            ("new", [410000001], {})], respond)
         self.addCleanup(gap.close)
         series = [first, update, gap]
         target = root / "mixed"
@@ -280,7 +282,12 @@ class S1MixedSeries(unittest.TestCase):
                 "SELECT batch_id FROM tags WHERE appid=825300 AND active=1"
             ).fetchone()[0], "b6-gap")
             present = {r[0] for r in db.execute("SELECT appid FROM registry WHERE catalog_present=1")}
-            self.assertEqual(present, {413150})
+            self.assertEqual(present, {413150, 410000001})
+            self.assertEqual(tuple(db.execute(
+                "SELECT r.directory_name,r.batch_id,a.batch_id,r.first_seen_at=a.first_seen_at "
+                "FROM registry r JOIN aliases a USING(appid) "
+                "WHERE appid=410000001 AND origin='directory'"
+            ).fetchone()), ("Discovered before sampling", "b6-gap", "b6-update", 1))
             self.assertEqual(db.execute(
                 "SELECT count(*) FROM registry WHERE catalog_present=0 AND catalog_absent_since IS NOT NULL"
             ).fetchone()[0], len({s["appid"] for s in first.samples} & first.catalog.keys()) - 1)
@@ -299,6 +306,7 @@ class S1MixedSeries(unittest.TestCase):
             sources = {b.batch_id: b for b in series}
             for sql, reason in (
                     ("UPDATE registry SET last_modified=-1 WHERE appid=413150", "DIRECTORY_PROOF"),
+                    ("UPDATE registry SET catalog_present=NULL WHERE appid=410000001", "DIRECTORY_PROOF"),
                     ("UPDATE companies SET seq=-1 WHERE appid=413150", "COMPANY_PROOF"),
                     ("UPDATE classifications SET seq=-1 WHERE appid=413150", "CLASSIFICATION_PROOF")):
                 self.assertGreater(copy.execute(sql).rowcount, 0)
