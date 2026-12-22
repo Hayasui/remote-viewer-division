@@ -106,8 +106,15 @@ def _inspect_plan(path):
     file = Path(path)
     P.require(file.is_file(), "PLAN_MISSING")
     data = file.read_bytes()
-    doc = P.parse_json(data)
-    P.require(doc.get("schema") == PLAN.PLAN_SCHEMA, "PLAN_SCHEMA")
+    try:
+        doc = P.parse_json(data)
+    except P.Invalid as exc:
+        # parse_json rejects a valid JSON array/scalar as BAD_STRUCTURE; for a plan file
+        # any non-object document is a schema failure.
+        if exc.args == ("BAD_STRUCTURE",):
+            raise P.Invalid("PLAN_SCHEMA") from None
+        raise
+    P.require(isinstance(doc, dict) and doc.get("schema") == PLAN.PLAN_SCHEMA, "PLAN_SCHEMA")
     P.require(P.packed(doc) == data, "PLAN_MISMATCH")
     mode = doc.get("mode")
     P.require(isinstance(mode, str) and mode in B.PLAN_MODES and doc.get("kind") == mode,
@@ -126,8 +133,16 @@ def _close_abandoned(folder, commit):
 
     No network, no credentials, no authorization-window requirement: restores the ledger
     (unsaved in-flight attempts become clamped ``INTERRUPTED`` retryable records) and
-    closes it with ``TIME`` through a worker row that owns no attempt, so the ledger can
-    be sealed and verified. An already closed ledger is reported unchanged.
+    closes it through a worker row that owns no attempt, so the ledger can be sealed and
+    verified. The terminal outcome keeps any already-landed block or fatal streak:
+    ``halt_reason(db) or "TIME"`` (a persisted 401/403/429/CHALLENGE gives BLOCKED, a
+    three-error streak or failed second catalog attempt gives CHECK). The settlement
+    instant is clamped into the ledger's own window rather than the wall clock of this
+    command, so a late offline closure cannot overlap a later shard or inflate batch
+    duration: ``settled = max(min(now, deadline), last_wall, max(ended))`` with
+    ``last_wall``/``max(ended)`` taken from the ledger as it was before restore (worker
+    end falls back to ``started`` when no worker ever ended). An already closed ledger
+    is reported unchanged.
     """
     folder = Path(folder)
     P.require(folder.is_dir() and (folder / "ledger.sqlite").is_file(), "LEDGER_MISSING")
@@ -140,13 +155,20 @@ def _close_abandoned(folder, commit):
                 return dict(ledger=str(folder), batch_id=before["run"],
                             status=before["status"], changed=False,
                             attempts=L.used(db), script_commit=commit)
-            L.restore(db, folder, time.time())
-            worker = L.worker_start(db, time.time())
-            L.worker_stop(db, worker, "TIME", time.time())
+            now = time.time()
+            max_ended = db.execute(
+                "SELECT max(ended) FROM workers WHERE ended IS NOT NULL").fetchone()[0]
+            if max_ended is None:
+                max_ended = before["started"]
+            settled = max(min(now, before["deadline"]), before["last_wall"], max_ended)
+            L.restore(db, folder, now)
+            outcome = L.halt_reason(db) or "TIME"
+            worker = L.worker_start(db, settled)
+            L.worker_stop(db, worker, outcome, settled)
             after = L.head(db)
             return dict(ledger=str(folder), batch_id=after["run"], status=after["status"],
                         changed=True, attempts=L.used(db), stopped=P.iso(after["stopped"]),
-                        script_commit=commit)
+                        settled=settled, script_commit=commit)
         finally:
             db.close()
 

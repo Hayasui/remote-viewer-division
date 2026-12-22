@@ -537,18 +537,30 @@ class IncrementalSamples(unittest.TestCase):
         self.assertEqual(self.one("""SELECT route,type_gate,decision,next_queue FROM registry
                                      WHERE appid=?""", (appid,)),
                          ("all", "eligible", "retained", "update"))
-        # A not-started review language falls back to the stored route instead of 'unknown'.
+        # F2 path B: an unadmitted rescan row (below threshold) whose review/all is
+        # NOT_STARTED in a later incremental batch must keep route/decision/rescan and
+        # never be downgraded to next_queue='new' (which plan_incremental would lose).
         appid2 = 900022
-        self.assertTrue(M.apply(self.db, full_obs(appid2, T1, "fixture-01", (250, 120, 10))))
-        partial = M.Observation("fixture-02", "update", appid2, T2, {}, (
-            M.Reading("review", "all", T2, 1, make_stats(150)),
-            M.Reading("review", "english", T2, None, None, "NOT_STARTED"),
-            M.Reading("review", "schinese", T2, None, None, "NOT_STARTED"),
-            M.Reading("detail", "english", T2, None, None, "NOT_STARTED")))
-        self.assertTrue(M.apply(self.db, partial))
+        self.assertTrue(M.apply(self.db, full_obs(appid2, T1, "fixture-01", (50, 30, 5))))
         self.assertEqual(self.one("""SELECT route,type_gate,decision,next_queue FROM registry
                                      WHERE appid=?""", (appid2,)),
-                         ("all", "eligible", "retained", "update"))
+                         ("rescan", "eligible", "below_threshold", "rescan"))
+        self.assertEqual(self.one("SELECT count(*) FROM admissions WHERE appid=?", (appid2,)),
+                         (0,))
+        review_before = self.one("""SELECT status,failure,checked_at,batch_id,seq FROM stage_status
+                                    WHERE appid=? AND stage='review' AND arg='all'""", (appid2,))
+        self.assertEqual(review_before, ("OK", None, T1, "fixture-01", 1))
+        never_started = M.Observation("fixture-02", "update", appid2, T2, {}, (
+            M.Reading("review", "all", T2, None, None, "NOT_STARTED"),))
+        self.assertTrue(M.apply(self.db, never_started))
+        self.assertEqual(self.one("""SELECT route,type_gate,decision,next_queue FROM registry
+                                     WHERE appid=?""", (appid2,)),
+                         ("rescan", "eligible", "below_threshold", "rescan"))
+        self.assertEqual(self.one("""SELECT status,failure,checked_at,batch_id,seq FROM stage_status
+                                     WHERE appid=? AND stage='review' AND arg='all'""", (appid2,)),
+                         review_before)
+        self.assertEqual(self.one("SELECT count(*) FROM admissions WHERE appid=?", (appid2,)),
+                         (0,))
 
     def test_v1_single_batch_evidence_layout_is_unchanged(self):
         db = sqlite3.connect(":memory:")

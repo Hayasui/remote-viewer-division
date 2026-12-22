@@ -24,6 +24,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from steam import batch as BATCH
 from steam import collect as C
+from steam import export as E
 from steam import ledger as L
 from steam import package as B
 from steam import plan as PLAN
@@ -1187,6 +1188,212 @@ class Stage2OfflinePatchTests(unittest.TestCase):
                 self.assertGreaterEqual(row["finished"], row["started"])
 
     # ------------------------------------------------------------------
+    # D2: backward-compatible verification of legacy v2 wait item anomalies.
+    # ------------------------------------------------------------------
+    def test_d2_legacy_wait_item_anomaly_archive_still_verifies(self):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b5-legacy-wait", mode="bench", concurrency=1, max_calls=3,
+            review_min_gap_s=0.02, store_min_gap_s=0.02))
+        folder = self.root / "legacy-wait-ledger"
+        L.create(folder, time.time() - 1000.0, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [7001, 7002, 7003], target_stages=["html"])
+        finally:
+            db.close()
+        self.assertEqual(simulate(folder, cfg, lambda job: dict(latency=0.0, status=302)),
+                         "COUNT")
+        # Rewrite the ledger into the historical steam-batch-evidence-2 shape that B6-C
+        # and B5 c2/c4 sealed: try_no=1 HTTP_302 jobs parked in wait with pending count.
+        db = L.connect(folder)
+        try:
+            with db:
+                db.execute("""UPDATE jobs SET state='wait',
+                              due=(SELECT finished+30 FROM attempts WHERE attempts.job=jobs.id)
+                              WHERE stage='html'""")
+                db.execute("""UPDATE control SET pending=(SELECT count(*) FROM jobs
+                              WHERE state IN ('queued','wait')) WHERE singleton=1""")
+            self.assertEqual([r[0] for r in db.execute("SELECT state FROM jobs")], ["wait"] * 3)
+            self.assertEqual(L.status(db)["pending"], 3)
+            self.assertEqual(L.halt_reason(db), None)
+        finally:
+            db.close()
+        target = self.root / "legacy-wait.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "COUNT")
+        self.assertEqual([(a["try_no"], a["http"], a["error"]) for a in reader.attempts],
+                         [(1, 302, "HTTP_302")] * 3)
+        self.assertEqual([j["state"] for j in reader.jobs], ["wait"] * 3)
+        verified = B.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        m = R.concurrency_metrics(verified)
+        self.assertEqual((m["executed_jobs"], m["residual_system_jobs"]), (3, 0))
+        self.assertEqual((m["html_attempts"], m["html_302"]), (3, 3))
+        self.assertAlmostEqual(m["html_302_ratio"], 1.0, places=6)
+        self.assertAlmostEqual(m["store_item_failure_ratio"], 1.0, places=6)
+        # Consistency checks are kept: a DONE ledger may not keep wait jobs, and pending
+        # must still match queued+wait exactly.
+        done_copy = self.root / "legacy-wait-done"
+        shutil.copytree(folder, done_copy)
+        db = L.connect(done_copy)
+        try:
+            with db:
+                db.execute("UPDATE control SET status='DONE' WHERE singleton=1")
+        finally:
+            db.close()
+        self.assertInvalid("EARLY_DONE", B.seal_shard, done_copy,
+                           self.root / "legacy-wait-done.zip", script_commit=COMMIT,
+                           index_path=self.root / "legacy-wait-done.jsonl")
+        pending_copy = self.root / "legacy-wait-pending"
+        shutil.copytree(folder, pending_copy)
+        db = L.connect(pending_copy)
+        try:
+            with db:
+                db.execute("UPDATE control SET pending=pending+1 WHERE singleton=1")
+        finally:
+            db.close()
+        self.assertInvalid("PENDING_COUNT", B.seal_shard, pending_copy,
+                           self.root / "legacy-wait-pending.zip", script_commit=COMMIT,
+                           index_path=self.root / "legacy-wait-pending.jsonl")
+
+    # ------------------------------------------------------------------
+    # D3: close-abandoned keeps a landed block and settles inside the window.
+    # ------------------------------------------------------------------
+    def test_d3_close_abandoned_keeps_persisted_429_block(self):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b4-blocked-abandon", mode="bench", concurrency=2, max_calls=10,
+            review_min_gap_s=0.02, store_min_gap_s=0.02))
+        folder = self.root / "b4-blocked-ledger"
+        start = time.time() - 50.0
+        mono0 = time.monotonic() - 50.0
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [5901, 5902], target_stages=["html"])
+            worker = L.worker_start(db, start + 1.0)
+            ready, _, pending = L.pick_many(db, start + 1.0, 1)
+            row, gap = ready[0]
+            seq1 = L.reserve(db, row, worker, start + 1.0, mono0 + 1.0, gap, pending)
+            ready, _, pending = L.pick_many(db, start + 1.02, 1)
+            row2, gap = ready[0]
+            seq2 = L.reserve(db, row2, worker, start + 1.02, mono0 + 1.02, gap, pending)
+            self.assertEqual((seq1, seq2), (1, 2))
+            # The 429 event landed on disk, then the process died before finish()/fsync
+            # of the ledger; the second attempt never wrote its event file.
+            L.save(folder, L.event(seq1, start + 1.05, 429, "HTTP_429", 5), None,
+                   width=L.head(db)["seq_width"])
+        finally:
+            db.close()
+        deadline = start + cfg.window_seconds
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "steam" / "verify.py"),
+             "close-abandoned", "--ledger", str(folder)],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual((result["status"], result["changed"], result["attempts"]),
+                         ("BLOCKED", True, 2))
+        self.assertLessEqual(result["settled"], deadline + 1e-6)
+        self.assertGreaterEqual(result["settled"], start + 1.05)
+        target = self.root / "b4-blocked-abandon.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "BLOCKED")
+        self.assertEqual([(a["try_no"], a["http"], a["error"]) for a in reader.attempts],
+                         [(1, 429, "HTTP_429"), (1, None, "INTERRUPTED")])
+        self.assertTrue(all(a["started"] <= reader.attempts[0]["finished"]
+                            for a in reader.attempts))
+        self.assertEqual(reader.control["pending"],
+                         sum(1 for j in reader.jobs if j["state"] in ("queued", "wait")))
+        verified = B.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertEqual(R.concurrency_metrics(verified)["starts_after_block"], 0)
+        # A ledger without any landed block still closes as TIME.
+        clean_cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b4-clean-abandon", mode="bench", concurrency=1, max_calls=5,
+            review_min_gap_s=0.02, store_min_gap_s=0.02))
+        clean = self.root / "b4-clean-ledger"
+        L.create(clean, start, mono0, config=clean_cfg)
+        db = L.connect(clean)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [5903], target_stages=["html"])
+            L.worker_start(db, start + 1.0)
+            ready, _, pending = L.pick_many(db, start + 1.0, 1)
+            L.reserve(db, ready[0][0], 1, start + 1.0, mono0 + 1.0, ready[0][1], pending)
+        finally:
+            db.close()
+        again = V._close_abandoned(clean, COMMIT)
+        self.assertEqual(again["status"], "TIME")
+
+    def test_d3_late_close_abandoned_stays_before_next_shard(self):
+        base = self.root / "steam-synthetic-base"
+        with patch.object(L, "AREA", base):
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                batch_id="b4-late-abandoned", mode="retry_gap", concurrency=2, max_calls=10,
+                window_seconds=300, reserve_seconds=45,
+                review_min_gap_s=0.02, store_min_gap_s=0.02))
+            now = time.time()
+            start = now - 1000.0
+            mono0 = time.monotonic() - 1000.0
+            folder, _marker, deadline = self.make_past_ledger(base, cfg, start, mono0, 300,
+                                                               [601])
+            self.assertLess(deadline, now)
+        # A later shard was already sealed and started at deadline + 10 s, still before the
+        # real wall clock at which the abandoned ledger is settled offline.
+        b2_start = deadline + 10.0
+        b2_cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b4-late-next", mode="bench", concurrency=1, max_calls=5,
+            window_seconds=300, reserve_seconds=45, review_min_gap_s=0.02,
+            store_min_gap_s=0.02))
+        b2_folder = self.root / "b4-late-next-ledger"
+        L.create(b2_folder, b2_start, 0.0, config=b2_cfg)
+        db = L.connect(b2_folder)
+        try:
+            with db:
+                L.add_sample(db, "bench_c1", [7101])
+        finally:
+            db.close()
+        self.assertEqual(simulate(b2_folder, b2_cfg,
+                                  lambda job: dict(latency=0.0, wire=review_wire(50))), "DONE")
+        b2_target = self.root / "b4-late-next.zip"
+        b2_reader = B.seal_shard(b2_folder, b2_target, script_commit=COMMIT)
+        self.addCleanup(b2_reader.close)
+        self.assertGreater(b2_reader.control["started"], deadline)
+        self.assertLess(b2_reader.control["started"], time.time())
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "steam" / "verify.py"),
+             "close-abandoned", "--ledger", str(folder)],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result["status"], "TIME")
+        self.assertAlmostEqual(result["settled"], deadline, places=6)
+        self.assertEqual(result["stopped"], P.iso(deadline))
+        target = self.root / "b4-late-abandoned.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "TIME")
+        self.assertAlmostEqual(reader.control["stopped"], deadline, places=6)
+        self.assertGreaterEqual(reader.control["stopped"], reader.attempts[0]["finished"])
+        self.assertLessEqual(reader.control["stopped"], b2_reader.control["started"])
+        # The late offline closure no longer blocks the ordered series build/audit.
+        series_target = self.root / "b4-late-series"
+        checksum = E.build_series([reader, b2_reader], series_target, COMMIT)
+        manifest = E.audit_series(series_target, [reader, b2_reader], checksum)
+        self.assertEqual(manifest["schema"], "rv-steam-local-3")
+        periods = [b["period"] for b in manifest["included_batches"]]
+        self.assertEqual(periods[0][1], P.iso(deadline))
+        self.assertLessEqual(periods[0][1], periods[1][0])
+        # Time accounting uses the ledger window, not the hours-late wall clock.
+        m = R.concurrency_metrics(reader)
+        self.assertAlmostEqual(m["batch_seconds"], 300.0, places=6)
+        self.assertLess(m["active_seconds"], 300.0)
+
+    # ------------------------------------------------------------------
     # F7a: BundleReader lazily opens and reuses one read-only ZipFile.
     # ------------------------------------------------------------------
     def test_f7a_bundle_reader_reuses_one_zip_handle(self):
@@ -1338,6 +1545,9 @@ class Stage2OfflinePatchTests(unittest.TestCase):
             # verify.py plan --plan now runs the full structural validator.
             self.assertInvalid("PLAN_ITEM", V._inspect_plan,
                                self._broken_plan(document))
+            array_path = self.root / "array-plan.json"
+            array_path.write_bytes(b"[1,2,3]")
+            self.assertInvalid("PLAN_SCHEMA", V._inspect_plan, array_path)
             self.assertEqual(V._inspect_plan(gap_path)["count"], 2)
 
     def _broken_plan(self, document):
@@ -1360,8 +1570,9 @@ class Stage2OfflinePatchTests(unittest.TestCase):
         rows = [row(1, "review", 1.0, 4.0), row(2, "html", 2.0, 5.0),
                 row(3, "review", 16.0, 20.0), row(4, "html", 21.0, 21.5, "HTTP_302", 302),
                 row(5, "review", 22.0, 22.5, "HTTP_503", 503)]
+        jobs = [dict(id=n, state=("failed" if n in (4, 5) else "ok")) for n in range(1, 6)]
         bundle = SimpleNamespace(control=dict(started=0.0, stopped=25.0, concurrency=2),
-                                 attempts=rows, workers=workers)
+                                 attempts=rows, workers=workers, jobs=jobs)
         m = R.concurrency_metrics(bundle)
         self.assertAlmostEqual(m["pause_seconds"], 5.0, places=6)
         # batch window 25 s minus the 5 s gap between worker 1 and worker 2.
@@ -1383,6 +1594,55 @@ class Stage2OfflinePatchTests(unittest.TestCase):
         self.assertEqual(m["item_error_counts"], {"HTTP_302": 1})
         self.assertAlmostEqual(m["item_failure_ratio"], 0.2, places=6)
         self.assertEqual(m["error_counts"], {"HTTP_302": 1, "HTTP_503": 1})
+        # D4 read-only gate keys on the same fixture: 5 executed jobs, one residual system
+        # failure (HTTP_503), one of two html attempts is HTTP_302, one item failure in 2
+        # store-lane attempts.
+        self.assertEqual((m["executed_jobs"], m["residual_system_jobs"],
+                          m["html_attempts"], m["html_302"]), (5, 1, 2, 1))
+        self.assertAlmostEqual(m["residual_system_ratio"], 1 / 5, places=6)
+        self.assertAlmostEqual(m["html_302_ratio"], 0.5, places=6)
+        self.assertAlmostEqual(m["store_item_failure_ratio"], 0.5, places=6)
+
+    def test_d4_gate_metrics_job_level_residual_and_html_ratio(self):
+        def row(seq, job, stage, error=None, http=200, try_no=1, start=0.0):
+            return dict(seq=seq, job=job, stage=stage, arg="english", appid=9300 + job,
+                        started=start + seq, finished=start + seq + 0.5, error=error,
+                        http=http, gap=0.1, bytes=None, try_no=try_no)
+        jobs = [dict(id=1, state="queued"), dict(id=2, state="ok"), dict(id=3, state="failed"),
+                dict(id=4, state="wait"), dict(id=5, state="failed"), dict(id=6, state="wait"),
+                dict(id=7, state="failed"), dict(id=8, state="ok")]
+        rows = [
+            row(1, 2, "html", "HTTP_503", 503, 1), row(2, 2, "html", None, 200, 2),
+            row(3, 3, "detail", "DETAIL_UNAVAILABLE", 200, 1),
+            row(4, 4, "html", "HTTP_302", 302, 1),
+            row(5, 5, "detail", "TIMEOUT", None, 1),
+            row(6, 6, "review", "INTERRUPTED", None, 1),
+            row(7, 7, "review", "HTTP_503", 503, 1), row(8, 7, "review", "HTTP_503", 503, 2),
+            row(9, 8, "review", None, 200, 1),
+        ]
+        bundle = SimpleNamespace(
+            control=dict(started=0.0, stopped=30.0, concurrency=4), attempts=rows,
+            workers=[dict(id=1, started=0.0, ended=30.0, outcome="DONE")], jobs=jobs)
+        m = R.concurrency_metrics(bundle)
+        # executed = state != queued: jobs 2..8 = 7. Residual system = failed/wait whose last
+        # attempt is not an item anomaly: job 5 TIMEOUT, job 6 unrecovered INTERRUPTED, job 7
+        # HTTP_503. Recovered retry-ok job 2, item anomalies jobs 3/4 and ok job 8 do not count.
+        self.assertEqual(m["executed_jobs"], 7)
+        self.assertEqual(m["residual_system_jobs"], 3)
+        self.assertAlmostEqual(m["residual_system_ratio"], 3 / 7, places=6)
+        # html attempts: seq 1, 2, 4; only seq 4 is HTTP_302.
+        self.assertEqual((m["html_attempts"], m["html_302"]), (3, 1))
+        self.assertAlmostEqual(m["html_302_ratio"], 1 / 3, places=6)
+        # store lane = detail + html = seq 1,2,3,4,5 (5 attempts); item_failed = jobs 3 and 4 = 2.
+        self.assertEqual(m["lanes"]["store"]["attempts"], 5)
+        self.assertEqual(m["item_failed"], 2)
+        self.assertAlmostEqual(m["store_item_failure_ratio"], 2 / 5, places=6)
+        # Existing keys keep their meaning alongside the additions.
+        self.assertEqual((m["attempts"], m["valid"], m["failed"], m["system_failed"]),
+                         (9, 2, 7, 5))
+        self.assertEqual(m["item_error_counts"], {"DETAIL_UNAVAILABLE": 1, "HTTP_302": 1})
+        self.assertEqual(m["rate_limited"], 0)
+        self.assertEqual(m["starts_after_block"], 0)
 
 
 if __name__ == "__main__":

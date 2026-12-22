@@ -672,23 +672,36 @@ def _complete_catalog(bundle):
 
 
 def _project_catalogs(db, ordered):
-    """F5: unified directory projection over every complete-catalog batch, in order.
+    """F5/D1: unified directory projection, structurally identical to the audit check.
 
-    Runs for pure v2 series and for mixed ``--s1-baseline`` series alike, after every
-    bundle has been applied: each complete catalog snapshot/listing updates catalog
-    presence and the directory fields of every registered AppID, recording the batch
-    that supplied them in ``catalog_batch_id``.
+    Runs for pure v2 and mixed ``--s1-baseline`` series alike, after every bundle has
+    been applied, walking all ordered bundles chronologically:
+
+    * complete catalog batch: snapshot presence/absence (``apply_catalog_snapshot``) and
+      project its catalog listing onto every registered AppID;
+    * incomplete catalog batch (``fetch_catalog=1`` without a successful tail, or a
+      plain batch without directory fetch): presence/absence is never touched, but when
+      it fetched catalog pages its own sampled AppIDs still receive the directory fields
+      and ``catalog_batch_id`` from that later listing, in time order.
+
+    ``_check_directory_sources`` mirrors exactly these two branches.
     """
     registered = [r[0] for r in db.execute("SELECT appid FROM registry ORDER BY appid")]
+    registered_set = set(registered)
     for bundle in ordered:
-        if not _complete_catalog(bundle):
-            continue
         batch = _bundle_batch_id(bundle)
-        M.apply_catalog_snapshot(db, batch, P.iso(bundle.control["stopped"]), bundle.catalog)
+        snapshot = _complete_catalog(bundle)
+        if snapshot:
+            M.apply_catalog_snapshot(db, batch, P.iso(bundle.control["stopped"]), bundle.catalog)
+            targets = registered
+        else:
+            targets = sorted({s["appid"] for s in bundle.samples} & registered_set)
+        if not bundle.catalog:
+            continue
         times = {r["seq"]: P.iso(r["finished"]) for r in bundle.attempts
                  if r["stage"] == "catalog" and not r["error"]}
         with db:
-            for appid in registered:
+            for appid in targets:
                 item = bundle.catalog.get(appid)
                 if item is None:
                     continue

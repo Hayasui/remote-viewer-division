@@ -302,6 +302,29 @@ def concurrency_metrics(bundle):
         if blocked else None
     service = sum(max(r["gap"], r["finished"] - r["started"]) for r in rows)
     error_counts = {str(k): v for k, v in sorted(errors.items(), key=lambda kv: str(kv[0]))}
+    # D4: read-only gate summaries for the between-shard checks (B7 authorization 4.2).
+    # Job-level residual system failures: a job still failed/wait whose last attempt did
+    # not end in a single-item anomaly. A recovered/retried-ok job is not residual; an
+    # unrecovered INTERRUPTED stop remains residual. New keys only; existing keys keep
+    # their values and the legacy v1 metrics() output never embeds this block.
+    jobs = bundle.jobs
+    executed_jobs = sum(1 for j in jobs if j["state"] != "queued")
+    last_attempt = {}
+    for r in rows:
+        previous = last_attempt.get(r["job"])
+        if previous is None or (r["seq"], r["try_no"]) > (previous["seq"], previous["try_no"]):
+            last_attempt[r["job"]] = r
+    residual_system_jobs = 0
+    for j in jobs:
+        if j["state"] not in ("failed", "wait"):
+            continue
+        final = last_attempt.get(j["id"])
+        final_error = None if final is None else final["error"]
+        if final_error not in L.ITEM_ERRORS:
+            residual_system_jobs += 1
+    html_attempts = sum(1 for r in rows if r["stage"] == "html")
+    html_302 = sum(1 for r in rows if r["stage"] == "html" and r["error"] == "HTTP_302")
+    store_attempts = lanes["store"]["attempts"]
     return dict(
         configured_concurrency=configured, peak_concurrency=sweep["peak"],
         overlap_count=sweep["overlap_count"], overlap_seconds=sweep["overlap_seconds"],
@@ -326,6 +349,14 @@ def concurrency_metrics(bundle):
         first_block_seq=first_block["seq"] if first_block else None,
         starts_after_block=(sum(1 for r in rows if r["started"] > first_block["finished"])
                             if first_block else 0),
+        executed_jobs=executed_jobs,
+        residual_system_jobs=residual_system_jobs,
+        residual_system_ratio=(residual_system_jobs / executed_jobs
+                               if executed_jobs else None),
+        html_attempts=html_attempts,
+        html_302=html_302,
+        html_302_ratio=html_302 / html_attempts if html_attempts else None,
+        store_item_failure_ratio=item_failed / store_attempts if store_attempts else None,
         lanes=lanes)
 
 

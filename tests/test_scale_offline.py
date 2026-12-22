@@ -1195,6 +1195,85 @@ class F5PureV2Series(unittest.TestCase):
         self.assertTrue(rebuilt["byte_identical"])
 
 
+    def test_f5_incomplete_catalog_after_complete_is_projected_and_audited(self):
+        """D1: a fetch_catalog batch whose tail never succeeded after a complete catalog
+        batch must not be overwritten by the older complete directory nor crash audit."""
+        start = epoch("2026-12-01T00:00:00Z")
+        cat_a = [dict(appid=101, name="Alpha A", last_modified=110, price_change_number=11),
+                 dict(appid=102, name="Beta A", last_modified=120, price_change_number=12)]
+        cat_b = [dict(appid=101, name="Alpha B partial", last_modified=410,
+                      price_change_number=41),
+                 dict(appid=107, name="Gamma B partial", last_modified=420,
+                      price_change_number=42)]
+
+        def respond_a(job):
+            if job["stage"] == "catalog":
+                wire = (P.packed({"response": {"apps": cat_a}}) if job["arg"] == "page"
+                        else b'{"response":{}}')
+                return dict(latency=0.0, wire=wire)
+            if job["stage"] == "review":
+                return dict(latency=0.0, wire=review_wire(50))
+            raise AssertionError(job["stage"])
+
+        def respond_b(job):
+            if job["stage"] == "catalog":
+                if job["arg"] == "page":
+                    return dict(latency=0.0, wire=P.packed({"response": {"apps": cat_b}}))
+                return dict(latency=0.0, status=500)  # tail never succeeds -> no closed state
+            if job["stage"] == "review":
+                return dict(latency=0.0, wire=review_wire(50))
+            raise AssertionError(job["stage"])
+
+        outcome_a, reader_a, _ = self.make_bundle(
+            "f5i-a", start, [("bench_c1", [101, 102], {})], respond_a, fetch_catalog=True)
+        self.assertEqual(outcome_a, "DONE")
+        outcome_b, reader_b, _ = self.make_bundle(
+            "f5i-b", start + 3600, [("bench_c1", [101, 107], {})], respond_b,
+            fetch_catalog=True)
+        self.assertEqual(outcome_b, "CHECK")
+        tails = [a for a in reader_b.attempts if a["stage"] == "catalog" and a["arg"] == "tail"]
+        self.assertEqual(len(tails), 2)
+        self.assertTrue(all(a["error"] == "HTTP_500" for a in tails))
+        self.assertEqual({a["appid"] for a in reader_b.samples}, {101, 107})
+
+        series = [reader_a, reader_b]
+        target = self.root / "f5i-series"
+        checksum = E.build_series(series, target, COMMIT)
+        manifest = E.audit_series(target, series, checksum)
+        self.assertEqual(manifest["schema"], "rv-steam-local-3")
+        self.assertEqual(manifest["records"]["registry"], 3)
+        db = E.open_ro(target / E.DB)
+        try:
+            rows = {r["appid"]: dict(r) for r in db.execute(
+                """SELECT appid,directory_name,catalog_batch_id,catalog_seq,catalog_row,
+                          last_modified,catalog_present,catalog_absent_since,batch_id
+                   FROM registry ORDER BY appid""")}
+            self.assertEqual(set(rows), {101, 102, 107})
+            expected = {
+                # 101 overlaps both batches: the later incomplete listing wins its fields.
+                101: ("Alpha B partial", "f5i-b", 1, 1, 410, 1, None, "f5i-b"),
+                102: ("Beta A", "f5i-a", 1, 2, 120, 1, None, "f5i-a"),
+                # 107 only exists in the incomplete page: fields kept, presence untouched.
+                107: ("Gamma B partial", "f5i-b", 1, 2, 420, None, None, "f5i-b"),
+            }
+            for appid, values in expected.items():
+                actual = (rows[appid]["directory_name"], rows[appid]["catalog_batch_id"],
+                          rows[appid]["catalog_seq"], rows[appid]["catalog_row"],
+                          rows[appid]["last_modified"], rows[appid]["catalog_present"],
+                          rows[appid]["catalog_absent_since"], rows[appid]["batch_id"])
+                self.assertEqual(actual, values, appid)
+            aliases = {(r[0], r[1]): (r[2], r[3]) for r in db.execute(
+                """SELECT appid,name,batch_id,seq FROM aliases WHERE origin='directory'""")}
+            self.assertEqual(aliases[(101, "Alpha B partial")], ("f5i-b", 1))
+            self.assertEqual(aliases[(102, "Beta A")], ("f5i-a", 1))
+            self.assertEqual(aliases[(107, "Gamma B partial")], ("f5i-b", 1))
+        finally:
+            db.close()
+        rebuilt = E.rebuild_series(target, series, manifest)
+        self.assertEqual(rebuilt["logical_tables"], len(E.TABLES))
+        self.assertTrue(rebuilt["byte_identical"])
+
+
 class F10LineageCases(unittest.TestCase):
     """F10.1/F10.2 lineage regressions on real synthetic v2 ledgers."""
 

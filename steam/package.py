@@ -9,7 +9,7 @@ import time
 import re
 import stat
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -652,14 +652,14 @@ def _check_plan_against_sample(plan_bytes, cfg, samples):
             return False
         return tuple(value)
 
-    expected = []
+    expected = Counter()
     for item in items:
         planned = stages(item["target_stages"])
         if planned is False:
             raise P.Invalid("PLAN_MISMATCH")
-        expected.append((item["cohort"], item["ordinal"], item["appid"],
-                         item["force_full"], planned))
-    actual = []
+        expected[(item["cohort"], item["ordinal"], item["appid"], item["force_full"],
+                  planned)] += 1
+    actual = Counter()
     for row in samples:
         stored = row["target_stages"]
         if stored is None:
@@ -671,9 +671,9 @@ def _check_plan_against_sample(plan_bytes, cfg, samples):
                 planned = False
         if planned is False:
             raise P.Invalid("PLAN_MISMATCH")
-        actual.append((row["cohort"], row["ordinal"], row["appid"], row["force_full"],
-                       planned))
-    P.require(sorted(expected) == sorted(actual), "PLAN_MISMATCH")
+        actual[(row["cohort"], row["ordinal"], row["appid"], row["force_full"],
+                planned)] += 1
+    P.require(expected == actual, "PLAN_MISMATCH")
 
 
 def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, manifest):
@@ -889,10 +889,14 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
             status = "queued"
         elif not history[-1]["error"]:
             status = "ok"
-        elif len(history) == 2 or (job["stage"] != "catalog" and
-                                   history[-1]["error"] in L.ITEM_ERRORS):
-            # F6b: a single-item anomaly is terminal after its first attempt.
+        elif len(history) == 2:
             status = "failed"
+        elif job["stage"] != "catalog" and history[-1]["error"] in L.ITEM_ERRORS:
+            # F6b: new ledgers make a single-item anomaly terminal on its first attempt
+            # ("failed"). Older steam-batch-evidence-2 archives (format unchanged: B5
+            # c2/c4, B6-C) kept the same try_no=1 record in "wait"; accept both here.
+            # The DONE-no-wait check and the exact pending count below are unchanged.
+            status = job["state"] if job["state"] in ("failed", "wait") else "failed"
         else:
             status = "wait"
         P.require(job["state"] == status, "JOB_STATE")
