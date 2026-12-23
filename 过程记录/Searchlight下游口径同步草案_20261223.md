@@ -18,8 +18,9 @@ when: 与 Searchlight 对齐 Steam 库下游读取口径、联查模板与前提
 
 ### 1. 标签检索与聚合必须显式处理「未知标签」
 
-- `games.html_status` 取自 `stage_status` 的 `html/english` 末次状态，取值 `OK` 或 `RETRY`；`OK` 表示英文页成功取到，`RETRY` 表示该阶段未成功（当前样本 44 款全部 `HTTP_302`，`tags` 表对它们没有任何行）。
-- `tags` 表按 `(appid, tag)` 存历史，当前有效标签读 `active=1`（`tag_rank` 1–20 保序）。对未知标签游戏，`tags` 没有行；**「查不到某标签」可能只是该款标签未知，不等于没有该标签**。按标签检索、计数、聚合或做否定条件时，须用 `LEFT JOIN games.html_status` 或 `gaps` 显式分出「有／明确无／未知」；不要把未知并入「无」。样本中 Horror/Indie/Simulation 等标签的「无该标签」聚合，若不排除未知，会把 44 款未知静默计入。
+- `games.html_status` 来自 `games` 视图对 `stage_status`（`stage='html' AND arg='english'`）的 `LEFT JOIN`：英文页成功取到为 `OK`，该阶段未成功可为 `RETRY`（当前样本 44 款全部 `HTTP_302`），中断分片下还可能出现 `NOT_STARTED`；`NULL` 表示无记录（`steam/export.py` 字典注明「空为无记录」）。**不要把 `html_status` 只当成 `OK`/`RETRY` 两种取值**；当前 754 款样本的 `OK 710 / RETRY 44` 只是该样本分布。
+- `tags` 表按 `(appid, tag)` 存历史，当前有效标签读 `active=1`（`tag_rank` 1–20 保序）。对未知标签游戏（当前样本 44 款 `RETRY` 且 `tags` 表没有任何行），**「查不到某标签」可能只是该款标签未知，不等于没有该标签**。按标签检索、计数、聚合或做否定条件时，须用 `LEFT JOIN games.html_status` 或 `gaps` 显式分出「有／明确无／未知」；不要把未知并入「无」。样本中 Horror/Indie/Simulation 等标签的「无该标签」聚合，若不排除未知，会把 44 款未知静默计入。
+- 跨批注意：若某游戏在较早批次英文页成功取到标签、较晚批次又遇 302，可能出现 `html_status='RETRY'` 与 `tags` 保留历史 `active=1` 行并存；判断「未知标签」时以「无 `active=1` 标签行且 `html_status` 不是 `OK`」为准，不要仅凭 `html_status` 推断标签存在与否。
 
 ```sql
 -- 有某 active 标签的游戏
@@ -28,11 +29,12 @@ FROM default_games g
 JOIN tags t ON t.appid = g.appid AND t.active = 1
 WHERE t.tag = :tag;
 
--- 未知标签游戏及原因（不可当作“无该标签”）
+-- 未知标签游戏及原因（不可当作“无该标签”；LEFT JOIN 以覆盖 html_status 为 NULL/NOT_STARTED 等无记录情形）
 SELECT g.appid, g.name, g.html_status, p.failure
 FROM default_games g
-JOIN gaps p ON p.appid = g.appid AND p.stage = 'html' AND p.arg = 'english'
-WHERE NOT EXISTS (SELECT 1 FROM tags t WHERE t.appid = g.appid AND t.active = 1);
+LEFT JOIN gaps p ON p.appid = g.appid AND p.stage = 'html' AND p.arg = 'english'
+WHERE (g.html_status IS NULL OR g.html_status != 'OK')
+  AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.appid = g.appid AND t.active = 1);
 
 -- 明确没有某标签：仅在 html_status='OK' 且无该 active 标签时成立
 SELECT g.appid, g.name
@@ -62,8 +64,10 @@ WHERE g.html_status = 'RETRY';
 - `adult_signal` 窄于 `age_gate_any`：只在 `required_age` 显式 ≥18 或地区 `ratings` 明示 18/18+ 时记 1，否则为空（空不是「全年龄结论」，也不是「没有成人内容」）。样本 754 款中 `adult_signal=1` 147 款（19.50%），含主流 M 级/暴力向游戏（地区 18+ 年龄提示），不能当作「是否成人内容」的判定。仅看 `adult_signal` 会把 533540、535490 等仅靠内容描述符命中 302 的游戏误算作无成人信号。
 - 若 Searchlight 需要该字段做筛选或分析，建议由 RVD 在后续版本以只读视图或导出列提供时另走变更签认；在此之前请在 Searchlight 侧用上述表达式从 `details` 联算，并注明是派生字段。
 
+- 基表口径提示：下面模板查 `default_games`（已过滤 `software_suspect=1`），用于日常检索口径；若要按 RVD B1 守卫对全部已准入游戏（含软件疑点）复算，改查 `games` 或直接以 `details` 为基表（`games` 为 `admissions JOIN registry JOIN details LEFT JOIN stage_status`，754 款样本中 `default_games` 与 `games` 均为 754 行）。
+
 ```sql
--- 派生 age_gate_any（已准入游戏、按 distinct AppID；需联 details）
+-- 派生 age_gate_any（日常口径：default_games，已过滤 software_suspect=1；按 distinct AppID；需联 details）
 SELECT g.appid,
        CASE WHEN COALESCE(CAST(NULLIF(d.required_age, '') AS INTEGER), 0) <> 0
               OR d.adult_signal = 1
