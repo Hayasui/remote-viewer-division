@@ -1,0 +1,46 @@
+{
+  "results": [
+    {
+      "label": "build-series",
+      "seconds": 113.226,
+      "exit": 0,
+      "stdout_tail": "{\"build_commit\":\"c5fec6fcfe69c4e79e3a19443f87c689853f602d\",\"included_batches\":[{\"archive_sha256\":\"6c3cc965154d74237fc7c3414df05dc10249241ff4e73fce22b4862eae8eca0d\",\"batch_id\":\"steam-local-20261222\"},{\"archive_sha256\":\"dc75771cbd0237dabd7d75fad852d9c0dd4028e476f4b48c1fab78669acc0f94\",\"batch_id\":\"steam-bench-20261222-c1\"},{\"archive_sha256\":\"7c079268c3e49efc38b5f1f2ea0d8aecdb419b202b6a0e419a692f5665ffc683\",\"batch_id\":\"steam-bench-20261222-c2\"},{\"archive_sha256\":\"679b3abb39fe11e3d91df94e7a33ee5d6ea9d7b45478c75da6b7555646eb93f0\",\"batch_id\":\"steam-bench-20261222-c4\"},{\"archive_sha256\":\"dda24ca2126761561379315054a6c14b5c83c9442830f8ed846bf2b6b570e34e\",\"batch_id\":\"steam-inc-20261222-a\"},{\"archive_sha256\":\"bef7189fa1ce66362d9261df9eb7b4b6808fa990ce5389ef3e5b08f6b843bf6b\",\"batch_id\":\"steam-inc-20261222-b\"},{\"archive_sha256\":\"f973e072faf17bce0485ac7f173d6d8c1cacb159dbc58e6208b8b23a0b091777\",\"batch_id\":\"steam-inc-20261222-c\"},{\"archive_sha256\":\"81d48f02458ff5e16e36e5e0e04e9c56b66bc7d92c3c36419951eb9f91e422bd\",\"batch_id\":\"steam-b7-20261222-s1-001\"},{\"archive_sha256\":\"21fd6245228e2284a9c535638992b2f2a25fa53649ca832291b892b6b258dda5\",\"batch_id\":\"steam-b7-20261222-s2-001\"},{\"archive_sha256\":\"860fe895f3ea4cf9e35aaf5bed90009551cec8141985c707dbe21c27fe958831\",\"batch_id\":\"steam-b7-20261222-s3-001\"}],\"manifest_sha256\":\"a6e834525e9cf0db7e467b7196ab5c408e2b2a90029e8eeac93ad9f3a3ac41c7\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"c5fec6fcfe69c4e79e3a19443f87c689853f602d\",\"series_id\":\"steam-series-9f3e96528ac53ce4\",\"target\":\"C:\\\\Agent\\\\UR\\\\Remote Viewers Division\\\\_scratch\\\\阶段5_20261223\\\\speed10\\\\series\"}",
+      "stderr_tail": ""
+    },
+    {
+      "label": "audit-series",
+      "seconds": 60.906,
+      "exit": 0,
+      "stdout_tail": "{\"build_commit\":\"c5fec6fcfe69c4e79e3a19443f87c689853f602d\",\"included_batches\":[{\"archive\":\"归档/steam-local-20261222/steam-local-20261222.zip\",\"archive_bytes\":9747487,\"archive_sha256\":\"6c3cc965154d74237fc7c3414df05dc10249241ff4e73fce22b4862eae8eca0d\",\"batch_id\":\"steam-local-20261222\",\"concurrency\":1,\"config_sha256\":null,\"mode\":\"local-B0\",\"period\":[\"2026-12-22T01:13:28.423+00:00\",\"2026-12-22T02:07:00.230+00:00\"],\"plan_sha256\":null,\"schema\":\"rv-steam-local-1\",\"script_commit\":\"601740405244bdfc9ab1a91a18e3e0de84b5f8e0\",\"shard_id\":null,\"shard_index\":null,\"shard_total\":null},{\"archive\":\"归档/steam-bench-20261222-c1/steam-bench-20261222-c1.zip\",\"archive_bytes\":977393,\"archive_sha256\":\"dc75771cbd0237dabd7d75fad852d9c0dd4028e476f4b48c1fab78669acc0f94\",\"batch_id\":\"steam-bench-20261222-c1\",\"concurrency\":1,\"config_sha256\":\"38a4c7424dfe05fa6ed4f6e2e91b18a29e970b04728f534fcb38f908f8b131bb\",\"mode\":\"bench\",\"period\":[\"2026-12-22T05:35:10.042+00:00\",\"2026-12-22T05:44:35.590+00:00\"],\"plan_sha256\":\"ee10af38328ab035e4b35cf706b5af3ae994dfba2b8de69ad3407086aae474ca\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"eadf9f784ef10071e7fa2c441c5d8116adab0803\",\"shard_id\":\"steam-bench-20261222-c1\",\"shard_index\":1,\"shard_total\":1},{\"archive\":\"归档/steam-bench-20261222-c2/steam-bench-20261222-c2.zip\",\"archive_bytes\":1048513,\"archive_sha256\":\"7c079268c3e49efc38b5f1f2ea0d8aecdb419b202b6a0e419a692f5665ffc683\",\"batch_id\":\"steam-bench-20261222-c2\",\"concurrency\":2,\"config_sha256\":\"e6a6177a6c5e1fe826197c52632ff0a9d60a471eba59c73d58d1f43ef2240357\",\"mode\":\"bench\",\"period\":[\"2026-12-22T05:50:02.456+00:00\",\"2026-12-22T05:57:08.917+00:00\"],\"plan_sha256\":\"c86a4d48026486080311e24044443264dde4e8d89ff2805f2324108394699859\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"eadf9f784ef10071e7fa2c441c5d8116adab0803\",\"shard_id\":\"steam-bench-20261222-c2\",\"shard_index\":1,\"shard_total\":1},{\"archive\":\"归档/steam-bench-20261222-c4/steam-bench-20261222-c4.zip\",\"archive_bytes\":1694755,\"archive_sha256\":\"679b3abb39fe11e3d91df94e7a33ee5d6ea9d7b45478c75da6b7555646eb93f0\",\"batch_id\":\"steam-bench-20261222-c4\",\"concurrency\":4,\"config_sha256\":\"511722e1493cd20cb593a0eb88bcda7164cfb2f1dd343d28d475e3cb8b188ac5\",\"mode\":\"bench\",\"period\":[\"2026-12-22T06:02:43.945+00:00\",\"2026-12-22T06:07:51.607+00:00\"],\"plan_sha256\":\"57ab4ba199328c41a1e3842e240fbc67c3fb0dd2d5350ed59be2d72f2246d678\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"eadf9f784ef10071e7fa2c441c5d8116adab0803\",\"shard_id\":\"steam-bench-20261222-c4\",\"shard_index\":1,\"shard_total\":1},{\"archive\":\"归档/steam-inc-20261222-a/steam-inc-20261222-a.zip\",\"archive_bytes\":5250230,\"archive_sha256\":\"dda24ca2126761561379315054a6c14b5c83c9442830f8ed846bf2b6b570e34e\",\"batch_id\":\"steam-inc-20261222-a\",\"concurrency\":4,\"config_sha256\":\"927fa78320fbe36602c810fd91caf325e49aa3d0c2c71b4fa37c680eb09a34a5\",\"mode\":\"incremental\",\"period\":[\"2026-12-22T07:11:54.550+00:00\",\"2026-12-22T07:12:20.641+00:00\"],\"plan_sha256\":\"3a9fb9d37f442a2d32e0835568849a09b95a6bdc9b72f27bf27a43189466f07b\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"a2a1d8c1ba37254791972e9eac8ac174a0dcc396\",\"shard_id\":\"steam-inc-20261222-a\",\"shard_index\":1,\"shard_total\":1},{\"archive\":\"归档/steam-inc-20261222-b/steam-inc-20261222-b.zip\",\"archive_bytes\":864233,\"archive_sha256\":\"bef7189fa1ce66362d9261df9eb7b4b6808fa990ce5389ef3e5b08f6b843bf6b\",\"batch_id\":\"steam-inc-20261222-b\",\"concurrency\":4,\"config_sha256\":\"ec014ab12ce2dcd362cf2410dfc5b042a326d2f21cce723339a997342ceba335\",\"mode\":\"incremental\",\"period\":[\"2026-12-22T07:12:53.464+00:00\",\"2026-12-22T07:15:13.212+00:00\"],\"plan_sha256\":\"46661ade38f374cefafc96717f5099c893aafadfb3ec61540ea280d8cf41e4fa\",\"schema\":\"rv-steam-local-3\",\"script_commit\":\"a2a1d8c1ba37254791972e9eac8ac174a0dcc396\",\"shard_id\":\"steam-inc-20261222-b\",\"shard_index\":1,\"shard_total\":1},{\"archive\":\"归档/steam-inc-20261222-c/steam-inc-20261222-c.zip\",\"archive_bytes\":3164,\"archive_sha256\":\"f973e072faf17bce0485ac7f173d6d8c1cacb159dbc58e6208b8b23a0b091777\",\"batch_id\":\"steam-inc-20261222-c\",\"concurrency\":1,\"config_sha256\":\"90013d",
+      "stderr_tail": ""
+    },
+    {
+      "label": "rebuild-series",
+      "seconds": 102.125,
+      "exit": 0,
+      "stdout_tail": "{\"build_commit\":\"c5fec6fcfe69c4e79e3a19443f87c689853f602d\",\"manifest_sha256\":\"a6e834525e9cf0db7e467b7196ab5c408e2b2a90029e8eeac93ad9f3a3ac41c7\",\"rebuild_seconds\":52.513942899997346,\"rebuilt\":{\"byte_identical\":true,\"logical_tables\":17,\"sqlite_sha256\":\"8c53e75d51f5a47d68a77aa7eeff506e38be5809d3b4f8a297933ed82a7b84ed\"},\"records\":{\"admissions\":858,\"aliases\":14215,\"batches\":10,\"classifications\":9007,\"companies\":1906,\"default_games\":858,\"details\":863,\"games\":858,\"gaps\":3386,\"observations\":13436,\"registry\":13353,\"requests\":14327,\"review_state\":15649,\"reviews\":12324,\"stage_status\":17375,\"tags\":13677,\"texts\":2565},\"script_commit\":\"c5fec6fcfe69c4e79e3a19443f87c689853f602d\",\"series_id\":\"steam-series-9f3e96528ac53ce4\",\"target\":\"C:\\\\Agent\\\\UR\\\\Remote Viewers Division\\\\_scratch\\\\阶段5_20261223\\\\speed10\\\\series\"}",
+      "stderr_tail": ""
+    }
+  ],
+  "ok": true,
+  "manifest_sha256": "a6e834525e9cf0db7e467b7196ab5c408e2b2a90029e8eeac93ad9f3a3ac41c7",
+  "records": {
+    "admissions": 858,
+    "aliases": 14215,
+    "batches": 10,
+    "classifications": 9007,
+    "companies": 1906,
+    "default_games": 858,
+    "details": 863,
+    "games": 858,
+    "gaps": 3386,
+    "observations": 13436,
+    "registry": 13353,
+    "requests": 14327,
+    "review_state": 15649,
+    "reviews": 12324,
+    "stage_status": 17375,
+    "tags": 13677,
+    "texts": 2565
+  }
+}
