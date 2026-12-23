@@ -1,0 +1,1526 @@
+diff --git a/Steam_本机说明.md b/Steam_本机说明.md
+index 8dd0cea..43a6a6b 100644
+--- a/Steam_本机说明.md
++++ b/Steam_本机说明.md
+@@ -97,16 +97,16 @@ python -I -B -X utf8 steam/verify.py rebuild-series --archive 归档\<batch1>\<b
+ python -I -B -X utf8 steam/verify.py close-abandoned --ledger _scratch\<batch_id>
+ ```
+ 
+-- `plan`：`--catalog` 指向 JSON 数组的 AppID 清单。默认按 `--shard-size` 切连续分片，`--seeds 1,2,4 --size <每组数量>` 生成 1/2/4 路基准抽样单，`--db` 读取上一版只读 SQLite 生成 `update`/`rescan`/`new` 与可选 `retry_gap` 清单。`--db` 时可加 `--cohort update|rescan|new` 与 `--shard-size N` 按队列分别切片：产出有序标准 `rv-steam-plan-1` 子计划（`<batch_id>-<cohort>-<NNN>`，ordinal 从 1 起，顶层 `shards` 数组，此时 `incremental` 为 null），缺省仍为旧合并计划且输出形状不变；非法参数报 `COHORT`/`SHARD_SIZE`。`--out-dir` 只新建计划文件，同名文件已存在即 `PLAN_EXISTS`；`--plan <文件>` 做完整结构校验（规范 JSON、字段、cohort、序号连续性、AppID 唯一、汇总字段，含 `retry_gap` 与 `bench`）并回显摘要与条数，拒收码与 `collect.py` 的计划校验一致。
+-- `seal-shard`：把已关闭的 v2 账本流式封为一个 `steam-batch-evidence-2` 分片 ZIP，并写 `<zip>.sha256` 侧边摘要与可追加索引。可加 `--shard-id`、`--shard-index`、`--shard-total`、`--index`、`--shard-limit`。目标、侧边摘要或临时 `.part` 已存在时报 `ALREADY_SEALED`，不覆盖、不留下半成品。计划摘要非空时优先读取并校验账本目录内写一次的 `plan.json`，缺失时才回退 `cfg.plan_path` 的外部计划文件。验包对 `rv-steam-plan-1` 计划同时做完整结构校验，并逐行核对计划 `items` 与 `index/sample.jsonl` 的 `(cohort, ordinal, appid, force_full, target_stages)` 等价（按多重集合比较），不一致报 `PLAN_MISMATCH`。
++- `plan`：`--catalog` 指向 JSON 数组的 AppID 清单。默认按 `--shard-size` 切连续分片，`--seeds 1,2,4 --size <每组数量>` 生成 1/2/4 路基准抽样单，`--db` 读取上一版只读 SQLite 生成 `update`/`rescan`/`new` 与可选 `retry_gap` 清单。`--db` 时可加 `--cohort update|rescan|new` 与 `--shard-size N` 按队列分别切片：产出有序标准 `rv-steam-plan-1` 子计划（`<batch_id>-<cohort>-<NNN>`，ordinal 从 1 起，顶层 `shards` 数组，此时 `incremental` 为 null），缺省仍为旧合并计划且输出形状不变；非法参数报 `COHORT`/`SHARD_SIZE`。`--out-dir` 只新建计划文件：写盘前先预检本次要写出的全部目标路径（合并计划、全部切片子计划、`retry_gap` 计划以及全量/阶梯/基准多计划），任一目标已存在即在写出第一份文件前报 `PLAN_EXISTS`，不留部分计划；`plan_incremental` 产出后统一校验合并计划、全部子计划与 `retry_gap` 的 `batch_id` 两两不重复，显式 `--retry-batch-id`（或默认 `<batch_id>-gaps`）与子计划/合并计划批号冲突时报 `BATCH_CONFLICT`，同样不写出任何文件。`--cohort`、`--shard-size`、`--gap-filter` 与自定义 `--retry-batch-id` 可同时使用。`--plan <文件>` 做完整结构校验（规范 JSON、字段、cohort、序号连续性、AppID 唯一、汇总字段，含 `retry_gap` 与 `bench`）并回显摘要与条数，拒收码与 `collect.py` 的计划校验一致。
++- `seal-shard`：把已关闭的 v2 账本流式封为一个 `steam-batch-evidence-2` 分片 ZIP，并写 `<zip>.sha256` 侧边摘要与可追加索引。侧边摘要按 `<64位小写sha256>`＋两个空格＋完整归档文件名＋换行写出（`package.sidecar_bytes`），文件名内部空格原样保留。可加 `--shard-id`、`--shard-index`、`--shard-total`、`--index`、`--shard-limit`。目标、侧边摘要或临时 `.part` 已存在时报 `ALREADY_SEALED`，不覆盖、不留下半成品。计划摘要非空时优先读取并校验账本目录内写一次的 `plan.json`，缺失时才回退 `cfg.plan_path` 的外部计划文件。验包对 `rv-steam-plan-1` 计划同时做完整结构校验，并逐行核对计划 `items` 与 `index/sample.jsonl` 的 `(cohort, ordinal, appid, force_full, target_stages)` 等价（按多重集合比较），不一致报 `PLAN_MISMATCH`。
+ - `metrics-shard`：独立流式验包后输出该分片的并发档位、实测峰值并发、重叠次数、分通道有效响应率与错误计数。可加 `--archive-sha` 钉住整包摘要。`concurrency` 块的 `batch_seconds`、`span_seconds` 与各通道 `span_seconds` 已扣除多 worker 间的暂停间隔（与 `estimate.pause_overlaps` 同口径），新增 `pause_seconds` 单列；`active_seconds` 等既有字段保留。错误按类拆分：`item_failed`、`item_error_counts`、`item_failure_ratio` 只统计单品阶段（`stage != "catalog"`）的 `HTTP_302`、`HTTP_404`、`DETAIL_UNAVAILABLE`，`system_failed` 为其余失败，`errors`/`error_counts` 仍为全量。另新增只读片间闸门汇总键（不改旧键）：`executed_jobs` 为 `state != 'queued'` 的任务数；`residual_system_jobs` 为终态 `failed`/`wait` 且（无末次尝试，或末次尝试为 `catalog` 阶段，或末次尝试错误不属于 `ITEM_ERRORS`）的任务数（重试成功或恢复成功的 `ok` 不计，停批仍未恢复的 `INTERRUPTED` 计入，单品异常任务不计；`catalog` 阶段即使错误码是 `HTTP_302`/`HTTP_404` 也计入），`residual_system_ratio = residual_system_jobs / executed_jobs`；`html_attempts` 为 `stage='html'` 的尝试数，`html_302` 为其中 `error='HTTP_302'` 的尝试数，`html_302_ratio = html_302 / html_attempts`；`store_item_failure_ratio = item_failed / lanes.store.attempts`（store 通道含 `detail` 与 `html`）；阶段 5A 另增只读键 `non_302_item_failure_ratio = (item_failed - html_302) / lanes.store.attempts`，用于把非 302 单品异常监控与 `html_302` 解耦。分母为 0 时比率为空，旧键名称与公式不变。`system_failed` 是尝试级「非单品失败」计数（含已恢复重试与 `INTERRUPTED`），不能替代任务级 `residual_system_ratio` 作系统残余失败率闸门。
+ - `close-abandoned`：严格离线结算滞留账本，不联网、不读凭据、不检查授权时间窗。对状态未关闭的 v2 账本在独占锁内先恢复（无事件文件的在途尝试记为 `INTERRUPTED`，`finished` 钳位到不晚于 `control.deadline` 且不早于该尝试 `started`），再按 `halt_reason` 保留已落盘的终态：已落盘 401/403/429/阻断类错误或已触发系统连错/目录二次失败的账本以 `BLOCKED`/`CHECK` 关闭，否则以 `TIME` 关闭，使其可直接 `seal-shard` 并通过 `verify_bundle`。结算时刻不取命令当刻墙钟，而取 `settled = max(min(now, deadline), last_wall, max(workers.ended))`（无已结束 worker 时用 `started`；其中 `deadline`/`last_wall` 取自 `restore` 提交已落盘孤儿事件后的最新 `control` 行，避免墙钟倒拨时 `stopped` 早于孤儿事件 `finished`）作为新 worker 的起止与 `control.stopped`，因此晚结算不会晚于下一分片开始、也不会把人工延迟计入 `batch_seconds`。返回 JSON 附 `settled`。已关闭账本原样返回 `changed=false`；没有该批次的 `marker` 也能结算，`marker` 不被改动。
+ - `build-series`：按 `--archive` 出现顺序合入各分片原包。每个分片是独立批次，`batch_id` 必须唯一且时间不重叠；乱序报 `OUT_OF_ORDER`，同 `batch_id` 异摘要报 `BATCH_CONFLICT`。产物先在同级临时目录建库、逐表核对、独立审计，全部通过后才改名为目标目录；目标目录已存在报 `ALREADY_BUILT`，失败会清理临时件且不留下目标目录。未指定 `--target` 时默认写入 `交付\Steam_累积_<series_id>\`，`<series_id>` 形如 `steam-series-` 加 16 位十六进制，由有序的 `batch_id` 与 `archive_sha256` 稳定推导，同一组归档重复构建得到同一标识。本机施工与离线测试一律显式给临时目标，不写真实 `交付` 目录。
+ - 累积库结构为 `rv-steam-local-3`：在 `rv-steam-local-2`（`registry` 的 `catalog_present`、`catalog_absent_since`）基础上再增加可空列 `catalog_batch_id`，记录该行 `directory_name`、`catalog_seq`、`catalog_row` 真正来自哪一批的目录页或目录快照，消除跨批 `(batch_id, catalog_seq)` 错指与空白目录名断链；空白目录名不写 `aliases` 但仍保留来源批号。`catalog_present` 仅在合入目录完整（存在无错误 tail 尝试）的批次后保守更新，未见只作疑似下架信号，不删库不改准入。`rv-steam-local-2` 与 `rv-steam-local-1` 库结构仍可被读取与校验，v1 旧小样命令与输出不变；冻结交付的 `交付\Steam_累积验证_20261222\` 是 `9fceaed` 基线的 `rv-steam-local-2` 产物，不拿新代码复跑或覆盖。`manifest.json` 记录 `schema`、`build_commit`、`series_id`、有序 `included_batches`（每项含 `batch_id`、相对归档路径 `archive`、`archive_sha256`、整包字节数、`period`、`mode`、`script_commit`、`config_sha256`、`shard_id`、分片序号与总数、`plan_sha256` 等）、各表行数 `records`、逻辑摘要 `logical_sha256` 与文件清单；`SHA256.txt` 旁置校验清单本身。发布目录包含 `steam.sqlite`、`字段字典.md`、`manifest.json`、`SHA256.txt` 与 `csv/` 下 17 份 CSV。
+ - `audit-series`：重新流式验每个分片原包，逐项核对 `batches`、`requests`、`admissions.first_evidence`、`details`、`companies`、`classifications`、`texts`、`reviews`、`tags`、`aliases`、`stage_status` 与 `observations` 的引用：每条记录都按自身 `(batch_id, seq)` 回到所属分片包核对原文、摘要与字段，不用单包序号猜测。随后核对全部表逻辑摘要、SQLite 完整性、FTS 内容、字典、CSV 逐行与清单文件哈希。`--manifest-sha` 可钉住清单摘要。分片缺失、乱序、摘要不符、清单或文件被改动分别以 `SERIES_BATCHES`、`OUT_OF_ORDER`、`BATCH_CONFLICT`、`MANIFEST_HASH`、`FILE_HASH_*`、`LOGICAL_HASH` 等错误码拒绝。
+ - `rebuild-series`：先执行与 `audit-series` 相同的独立审计，再在 `_scratch` 临时目录用同一批分片从空库重建，核对全部表逻辑摘要、17 份 CSV 逐行、字段字典与 SQLite 文件摘要，输出 `rebuilt.logical_tables`、`rebuilt.sqlite_sha256` 与 `rebuilt.byte_identical`；结束后自动移除临时副本，不改发布目录。
+-- **阶段 5A 新增归档输入与摘要约定（2026-12-23）**：`build-series`/`audit-series`/`rebuild-series` 支持 `--archive-list <文件>`（一行一个归档，忽略空行与 `#` 开头整行，不做行内注释剥离，相对路径相对清单所在目录解析），与 `--archive` 互斥（混用报 `ARCHIVE_ARGS`），顺序即系列顺序；缺清单/不可读报 `ARCHIVE_LIST`。`open_v2_archive` 对每个 v2 归档要求显式摘要（单档 `--archive-sha`）或同名 `.sha256` 侧边文件，两者都缺报 `ARCHIVE_DIGEST`（不再静默自算放过），坏侧边仍报 `DETACHED_HASH`；多档同时给单个 `--archive-sha` 报 `ARCHIVE_ARGS`。
+-- **阶段 5B 新增纯目录快照批与静态阶梯切片（2026-12-23）**：`batch.MODES` 增 `mode="catalog"`：必须 `fetch_catalog=true`、`include_anchors=false`、`plan_path=null`、`plan_sha256=null`（违反 `CONFIG_CATALOG`）；无计划、无 `plan.json`、0 个 sample/业务 job，只跑 `catalog/page`→`tail` 自然 `DONE`；`seal-shard`/`verify_bundle`/`metrics-shard`/`report.metrics` 可读，目录快照批可与正常 v2 分片按时间序 `build-series`/`audit-series`/`rebuild-series` 兼容（自身不写业务表，只经既有目录投影提供 `directory_*`/`catalog_batch_id`/`catalog_present`），含样本或非目录 job 分别按 `COHORT`/`MISSING_OR_EXTRA_JOB` 拒收。`steam.plan.parse_ladder("0.05:1200,0.25:2000,0.65:3000,1.0:4500")` 与 `plan_ladder_shards(catalog_ids, ladder, *, batch_prefix="ladder")` 按排序去重目录、以精确有理数 `ceil(N×upper_fraction)` 分带，每带按自身 `appids_per_shard` 切为标准 `rv-steam-plan-1` `kind=mode="shard"` 子计划（全局 `batch_id="<prefix>-<NNN>"`、`shard_index/shard_total/shard_size/catalog_total/count/first_appid/last_appid` 及 `ladder_index/ladder_band_total/ladder_upper_fraction`）；`verify.py plan --catalog <json> --ladder "..." [--prefix] [--out-dir]` 输出 `kind="ladder-shards"` 与 `plans` 摘要（给 `--out-dir` 时写出计划文件），错误码 `LADDER_FORMAT`/`LADDER_FRACTION`/`LADDER_SIZE`/`LADDER_CONFLICT`；缺省 `--shard-size`/`--db` 路径与输出形状不变。`protocol.StorePage` 文档注释已按实际行为校正（不滤可见性、`+` 无特殊排除、仅 `popular_tags` div 内 `<a class="app_tag">`、最多前 20 个非空、重复由 `store_tags` 拒收），解析逻辑未改。
++- **阶段 5A 新增归档输入与摘要约定（2026-12-23）**：`build-series`/`audit-series`/`rebuild-series` 支持 `--archive-list <文件>`（一行一个归档，忽略空行与 `#` 开头整行，不做行内注释剥离，相对路径相对清单所在目录解析），与 `--archive` 互斥（混用报 `ARCHIVE_ARGS`），顺序即系列顺序；缺清单/不可读报 `ARCHIVE_LIST`。`open_v2_archive` 对每个 v2 归档要求显式摘要（单档 `--archive-sha`）或同名 `.sha256` 侧边文件，两者都缺报 `ARCHIVE_DIGEST`（不再静默自算放过）；侧边摘要按封包端约定解析（`package.parse_sidecar`：64 位小写十六进制摘要、恰好两个空格、完整文件名，可选一个结尾换行，文件名内部空格原样保留），`metrics-shard` 与 `build-series`/`audit-series`/`rebuild-series` 经 `--archive` 或 `--archive-list` 读取含空格文件名的合法归档时用同一约定；侧边非 UTF-8、分隔符或摘要格式错、空文件名、文件名与归档 basename 不符统一报 `DETACHED_HASH`；多档同时给单个 `--archive-sha` 报 `ARCHIVE_ARGS`。
++- **阶段 5B 新增纯目录快照批与静态阶梯切片（2026-12-23）**：`batch.MODES` 增 `mode="catalog"`：必须 `fetch_catalog=true`、`include_anchors=false`、`plan_path=null`、`plan_sha256=null`（违反 `CONFIG_CATALOG`）；无计划、无 `plan.json`、0 个 sample/业务 job，只跑 `catalog/page`→`tail` 自然 `DONE`；`seal-shard`/`verify_bundle`/`metrics-shard`/`report.metrics` 可读，目录快照批可与正常 v2 分片按时间序 `build-series`/`audit-series`/`rebuild-series` 兼容（自身不写业务表，只经既有目录投影提供 `directory_*`/`catalog_batch_id`/`catalog_present`），含样本或非目录 job 分别按 `COHORT`/`MISSING_OR_EXTRA_JOB` 拒收；阶段 5C 起 `collect.run_batch` 在持有独占锁、核验配置之后与恢复/首次调度之前对 catalog 账本再执行同一约束（`ledger.require_catalog_only`：`sample` 必须为空，全部 `jobs` 必须是 `cohort='catalog'`、`stage='catalog'`、`arg` 为 `page` 或 `tail`、AppID 为非负整数的合法目录任务，否则分别拒跑 `COHORT`/`MISSING_OR_EXTRA_JOB`，`transport` 调用为零、账本状态保持原样），`ledger.reserve` 按 `jobs` 表权威行再核验当前任务的 `stage`/`cohort`/`arg`（catalog 模式下不合法即 `MISSING_OR_EXTRA_JOB`，不产生预留）。`steam.plan.parse_ladder("0.05:1200,0.25:2000,0.65:3000,1.0:4500")` 与 `plan_ladder_shards(catalog_ids, ladder, *, batch_prefix="ladder")` 按排序去重目录、以精确有理数 `ceil(N×upper_fraction)` 分带，每带按自身 `appids_per_shard` 切为标准 `rv-steam-plan-1` `kind=mode="shard"` 子计划（全局 `batch_id="<prefix>-<NNN>"`、`shard_index/shard_total/shard_size/catalog_total/count/first_appid/last_appid` 及 `ladder_index/ladder_band_total/ladder_upper_fraction`）；`verify.py plan --catalog <json> --ladder "..." [--prefix] [--out-dir]` 输出 `kind="ladder-shards"` 与 `plans` 摘要（给 `--out-dir` 时写出计划文件），错误码 `LADDER_FORMAT`/`LADDER_FRACTION`/`LADDER_SIZE`/`LADDER_CONFLICT`；缺省 `--shard-size`/`--db` 路径与输出形状不变。`protocol.StorePage` 文档注释已按实际行为校正（不滤可见性、`+` 无特殊排除、仅 `popular_tags` div 内 `<a class="app_tag">`、最多前 20 个非空、重复由 `store_tags` 拒收），解析逻辑未改。
+ - 新命令成功时向标准输出打印一行规范 JSON 并退出 0；任何拒收打印 `STOP <错误码>` 并退出 2，现场保持原样。旧小样核验仍按上文 `audit`、`rebuild`、`metrics`、`find` 与固定双摘要执行。全量规模离线压测默认跳过，需要时显式设 `RV_RUN_SCALE_OFFLINE=1` 再运行单元测试，产物只写 `_scratch` 临时目录并自动清理。
+ 
+ ## B7 前离线修补的采集口径（2026-12-22 阶段 2 默认值）
+@@ -120,4 +120,5 @@ python -I -B -X utf8 steam/verify.py close-abandoned --ledger _scratch\<batch_id
+ - **并发阻断竞态**：`work_batch` 内共享 `threading.Event`（`stop_dispatch`）。工作线程收到 401/403/429 或阻断类错误时先置位、再取完成时间；主线程先取派发起始时刻、再检查该事件，置位后不再 `reserve`，保证所有已发请求的 `started` 不晚于阻断完成时间。若某工作线程在阻断前已被预留并提交、但真正进入传输前发现该事件已置位，则**不再发起外部请求**，直接按崩溃恢复同形的本地结算记一条 `error='INTERRUPTED'`、`http` 为空、无响应体、无 `Location`（首次尝试任务回 `wait` 可重试，第二次则 `failed`），仍可正常封包与验包；该记录不计入系统连错与单品熔断。
+ - **未开始不毁旧状态**：`NOT_STARTED`（任务排队但从未发送）在 v2/v3 库中不覆盖既有 `stage_status`，不把存量游戏 `texts.missing_latest` 置 1，不把已有 `registry` 行的 route/type_gate/decision/next_queue 降级；首次出现的未开始项仍记 `decision='not_started'`、`next_queue='new'`，`plan_incremental` 会把仍在目录内的这类行重新并入 `new` 队列。
+ - **片间闸门不在在线循环**：系统残余失败率 ≤1%、HTML 302/单品失败率 ≤10%、磁盘与封包指标属阶段 4 的离线检查，不写进 `collect.py`。以上阈值只在 `steam/ledger.py` 常量与本说明维护，调整时同步单测。
+-- **v2 墙钟回拨容忍（阶段 5A）**：生产 v2 账本仅当墙钟比 `last_wall` 回拨超过 `ledger.CLOCK_TOLERANCE = 5.0` 秒或单调钟倒走才判 `CLOCK`；剩余窗口由单调钟 `window_s - (mono - mono0)` 控制，墙钟小步调整不延长也不缩短窗口。旧 v1 S1-local 账本保持原 1 ms 严格行为不变。
++- **v2 墙钟回拨容忍与证据时间顺序（阶段 5A，5C 修订）**：生产 v2 账本仅当墙钟比 `last_wall` 回拨超过 `ledger.CLOCK_TOLERANCE = 5.0` 秒或单调钟倒走才判 `CLOCK`。v2 有效剩余时间统一为 `min(deadline - wall, window_s - (mono - mono0))`（`deadline = started + window_s`，`window_s` 已在建批时被 `valid_until` 截短），调度、`reserve`、`get_once` 发送前检查与硬定时器都用这一口径：授权截止时间截短窗口，墙钟前跳跨过 `reserve_seconds` 或 `deadline` 即按 `TIME` 停批。`last_wall` 为只升不降的高水位（`reserve` 与 `finish` 都取 `max`）；派发要求当前墙钟不早于批次起点、当前 worker 起点与 `last_wall`（`ledger.dispatch_floor`）：`work_batch` 在墙钟低于该下限时等待而不预留，`reserve` 直接以 `CLOCK` 拒绝。`worker_start` 不早于批次起点；`worker_stop` 写入的 `ended` 与 `control.stopped` 不早于 worker 起点及 `last_wall`。在途请求完成时墙钟早于该尝试自身 `started` 的倒序不记为成功证据：`attempt` 丢弃响应体、`result` 与传输摘要，按预留起点落一条零长度 `error='CLOCK_INVERSION'` 异常记录（无 `artifact`/`bytes`/`sha256`，任务回可重试 `wait` 或 `failed`），`halt_reason` 随即以 `CLOCK` 停批；`finish` 对 v2 拒绝 `finished` 早于尝试 `started` 或批次 `started` 的事件（`TIME_ORDER`）。旧 v1 S1-local 账本保持原 1 ms 严格行为不变。
++- **合批写入的原子边界（阶段 5C）**：`model.apply_bundle` 在调用 `register` 之前显式开启最外层事务（`BEGIN IMMEDIATE`），覆盖已登记登记表（该路径 `register` 只读）、全部观察的嵌套 `SAVEPOINT` 与可选 `reindex_after` 的 FTS 刷新：任何一步失败（包括数据库约束/触发器拒绝后续观察或索引刷新失败）整次调用回滚，先前已提交的观察与登记既不被回退也不被污染，也不留下部分分片；独立 `model.apply` 与 `model.reindex` 仍各自提交。
+diff --git a/steam/collect.py b/steam/collect.py
+index c12cee0..e133f49 100644
+--- a/steam/collect.py
++++ b/steam/collect.py
+@@ -112,6 +112,24 @@ def get_once(job, tls, control):
+ BLOCK_HTTP = (401, 403, 429)
+ 
+ 
++def _reserved_start(control):
++    """S5-04: the reserved wall start of this attempt for a v2 control snapshot.
++
++    ``ledger.reserve`` stores ``last_wall = max(last_wall, started)`` and dispatch never
++    starts before the high-water mark, so the snapshot taken right after ``reserve``
++    carries the attempt's own ``started`` in ``last_wall``. Legacy controls (no
++    ``window_s``) and empty test controls return ``None`` and keep their old behaviour.
++    """
++    if control is None:
++        return None
++    try:
++        if L._field(control, "window_s", None) is None:
++            return None
++        return control["last_wall"]
++    except (KeyError, IndexError, TypeError):
++        return None
++
++
+ def attempt(job, seq, tls, control, transport=get_once, stop=None):
+     """Only safe status codes escape the transport boundary.
+ 
+@@ -122,19 +140,34 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
+     transport entirely and records a local ``INTERRUPTED`` settlement (the journal
+     keeps the earlier reservation; the job becomes retryable ``wait`` on try 1 or
+     ``failed`` on try 2, and the block still closes the batch).
++
++    S5-04: for a v2 ledger the wall clock may step back while a request is in flight.
++    If the completion instant reads earlier than the attempt's own reserved start, the
++    result is never stored as normal success evidence: no body, no result and no wire
++    digest are kept; the attempt is settled as a zero-length abnormal error record
++    ``ledger.CLOCK_INVERSION`` stamped at the reserved start (so ``started <= finished``
++    still holds), and ``halt_reason`` closes the batch as ``CLOCK``. A local
++    ``INTERRUPTED`` settlement taken after the stop event is clamped up to the reserved
++    start for the same ordering reason.
+     """
+     code = retry = wire = None
++    reserved = _reserved_start(control)
+     if stop is not None and stop.is_set():
+         # F3: the block was already observed before this worker thread reached the
+         # transport (it was reserved earlier, while the blocker was still in flight).
+         # Do not issue the external request; settle locally as the retryable
+         # INTERRUPTED record used by crash recovery. No response, no Location.
+-        return L.event(seq, time.time(), None, "INTERRUPTED"), None
++        finished = time.time()
++        if reserved is not None and finished < reserved:
++            finished = reserved
++        return L.event(seq, finished, None, "INTERRUPTED"), None
+     try:
+         code, retry, wire = transport(job, tls, control)
+         if stop is not None and code in BLOCK_HTTP:
+             stop.set()
+         completed = time.time()
++        if reserved is not None and completed < reserved:
++            return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
+         if code != 200:
+             return L.event(seq, completed, code, f"HTTP_{code}", retry), None
+         result, body = decode(job["stage"], job["appid"], job["arg"], wire, completed)
+@@ -151,7 +184,10 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
+         reason = "INTERNAL"
+     if stop is not None and (code in BLOCK_HTTP or reason in L.BLOCK_ERRORS):
+         stop.set()
+-    return L.event(seq, time.time(), code, reason, retry, wire=wire), None
++    completed = time.time()
++    if reserved is not None and completed < reserved:
++        return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
++    return L.event(seq, completed, code, reason, retry, wire=wire), None
+ 
+ 
+ def print_status(db):
+@@ -470,11 +506,22 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
+     sequence number. Catalog pages are a strict serial barrier. On BLOCKED / CHECK /
+     TIME / COUNT / PAUSE_TEST / KeyboardInterrupt no new job is reserved; in-flight
+     requests are drained, settled and only then is the worker closed.
++
++    S5-04: reservations are made only when the wall clock is at or after
++    ``ledger.dispatch_floor`` (batch start, current worker start and the ``last_wall``
++    evidence high-water mark). While a tolerated step-back leaves the wall clock below
++    that floor the loop waits briefly instead of reserving; the monotonic/absolute
++    remaining time still bounds the wait. An in-flight completion stamped earlier than
++    its own reserved start is settled by ``attempt`` as ``CLOCK_INVERSION`` and closes
++    the batch as ``CLOCK`` after draining.
+     """
+     c0 = L.head(db)
+     require(L.is_v2(db), "LEDGER_VERSION")
+     width = c0["seq_width"]
+     concurrency = c0["concurrency"]
++    worker_row = db.execute("SELECT started FROM workers WHERE id=?", (worker,)).fetchone()
++    require(worker_row is not None, "WORKER_ID")
++    worker_started = worker_row["started"]
+     executor = ThreadPoolExecutor(max_workers=concurrency)
+     inflight = {}
+     outcome = None
+@@ -542,6 +589,14 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
+                 harvest(done)
+                 continue
+             head = L.head(db)
++            floor = L.dispatch_floor(head, worker_started)
++            if now < floor:
++                # S5-04: the wall clock stepped back below the batch start, the current
++                # worker start or the last recorded evidence timestamp. Do not reserve
++                # now; wait for the wall clock to catch up. The monotonic window keeps
++                # running, so check_limits still bounds this wait.
++                time.sleep(min(floor - now, 0.05))
++                continue
+             pending = head["pending"]
+             free = concurrency - len(inflight)
+             ready, wait = [], None
+@@ -559,6 +614,8 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
+                         # still clear, any later block timestamp is strictly after it.
+                         if stop_dispatch.is_set():
+                             break
++                        if started < L.dispatch_floor(L.head(db), worker_started):
++                            break  # S5-04: wall stepped behind the floor mid-wave
+                         seq = L.reserve(db, row, worker, started, started_mono, gap, pending)
+                         submit(row, seq, dict(L.head(db)))
+                 except Invalid as exc:
+@@ -621,6 +678,11 @@ def run_batch(folder, cfg, *, tls=None, transport=None, hard_timer=True, verbose
+                                        c["started"], c["mono"])
+             require(marker.exists() and marker.read_bytes() == expected, "MARKER")
+             require(c["status"] not in L.CLOSED, "CLOSED")
++            if cfg.mode == "catalog":
++                # S5-03: under the exclusive lock, after the configuration check and
++                # before restore/worker_start or any dispatch, a catalog snapshot ledger
++                # must still have zero samples and only legal catalog jobs.
++                L.require_catalog_only(db)
+             wall, mono = time.time(), time.monotonic()
+             cfg.check_window(wall)
+             remaining = L.left(c, wall, mono)
+diff --git a/steam/ledger.py b/steam/ledger.py
+index 98382cc..e12bdeb 100644
+--- a/steam/ledger.py
++++ b/steam/ledger.py
+@@ -36,10 +36,16 @@ WINDOW = 3600
+ RESERVE = 40
+ INTERRUPT_AT = 100
+ # F10.4: production (v2) ledgers tolerate small NTP wall-clock step-backs of up to this
+-# many seconds and are governed by the monotonic window. Only a significant rollback
+-# (wall earlier than last_wall by more than this tolerance) closes the batch as CLOCK.
++# many seconds; S5-01: the effective remaining time is always
++# min(deadline - wall, window_s - (mono - mono0)) so the absolute authorization deadline
++# still caps the monotonic window. Only a significant rollback (wall earlier than
++# last_wall by more than this tolerance) closes the batch as CLOCK.
+ # Legacy S1-local ledgers keep their original 1 ms tolerance unchanged.
+ CLOCK_TOLERANCE = 5.0
++# S5-04: an in-flight v2 attempt whose completion wall clock reads earlier than its own
++# reserved start is never stored as normal success evidence; it is settled as a
++# zero-length abnormal error record and the batch halts as CLOCK.
++CLOCK_INVERSION = "CLOCK_INVERSION"
+ CLOSED = ("DONE", "TIME", "COUNT", "BLOCKED", "CHECK", "CLOCK")
+ CATALOG_GAP = 4.0
+ BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
+@@ -319,11 +325,13 @@ def left(control, wall, mono):
+         if wall < control["last_wall"] - .001 or mono < control["mono"]:
+             return -1
+         return min(control["deadline"] - wall, WINDOW - (mono - control["mono"]))
+-    # F10.4 production ledger: tolerate small wall step-backs; the monotonic window
+-    # governs the remaining run time so wall adjustments neither extend nor shorten it.
++    # F10.4/S5-01 production ledger: tolerate small wall step-backs, but the effective
++    # remaining time is the smaller of the absolute wall deadline remainder (which
++    # carries any valid_until truncation of the window) and the monotonic remainder.
++    # Scheduler, reserve, the send-time pre-check and the hard timer all use this value.
+     if wall < control["last_wall"] - CLOCK_TOLERANCE or mono < control["mono"]:
+         return -1
+-    return window - (mono - control["mono"])
++    return min(control["deadline"] - wall, window - (mono - control["mono"]))
+ 
+ 
+ def check_limits(db, now, mono):
+@@ -337,11 +345,12 @@ def check_limits(db, now, mono):
+     if used(db) >= max_calls:
+         return "COUNT"
+     if is_v2(db):
+-        # F10.4: only a significant wall rollback (> CLOCK_TOLERANCE) or a backward
+-        # monotonic clock triggers CLOCK; the window is controlled monotonically.
++        # F10.4/S5-01: only a significant wall rollback (> CLOCK_TOLERANCE) or a backward
++        # monotonic clock triggers CLOCK. Remaining time is the smaller of the absolute
++        # deadline remainder and the monotonic window remainder.
+         if now < c["last_wall"] - CLOCK_TOLERANCE or mono < c["mono"]:
+             return "CLOCK"
+-        remaining = window_s - (mono - c["mono"])
++        remaining = min(c["deadline"] - now, window_s - (mono - c["mono"]))
+     else:
+         if now < c["last_wall"] - .001 or mono < c["mono"]:
+             return "CLOCK"
+@@ -712,6 +721,49 @@ def pick_many(db, now, slots):
+     return ready, wait, pending
+ 
+ 
++CATALOG_ARGS = ("page", "tail")
++
++
++def valid_catalog_job(cohort, appid, stage, arg):
++    """S5-03: the only task shape a catalog snapshot ledger may hold."""
++    return (cohort == "catalog" and stage == "catalog" and
++            isinstance(arg, str) and arg in CATALOG_ARGS and
++            _is_int(appid) and appid >= 0)
++
++
++def require_catalog_only(db):
++    """S5-03: refuse a catalog snapshot ledger polluted with business work.
++
++    A catalog batch is plan-less with zero samples and only catalog jobs. Checked by
++    ``collect.run_batch`` under the exclusive lock after the configuration check and
++    before the first dispatch: any sample row refuses with ``COHORT``; any job that is
++    not a legal catalog task (stage ``catalog``, cohort ``catalog``, arg ``page`` or
++    ``tail``, non-negative integer AppID) refuses with ``MISSING_OR_EXTRA_JOB``.
++    """
++    require(is_v2(db), "LEDGER_VERSION")
++    require(db.execute("SELECT 1 FROM sample LIMIT 1").fetchone() is None, "COHORT")
++    for row in db.execute("SELECT cohort,appid,stage,arg FROM jobs"):
++        require(valid_catalog_job(row["cohort"], row["appid"], row["stage"], row["arg"]),
++                "MISSING_OR_EXTRA_JOB")
++    return True
++
++
++def dispatch_floor(control, worker_started):
++    """S5-04: earliest wall instant an attempt may record as ``started``.
++
++    ``last_wall`` is kept as a high-water mark of every recorded start/finish. Dispatch
++    waits until the wall clock is at or after the batch start, the current worker start
++    and that high-water mark, so wall intervals stay ordered and never overlap beyond
++    the configured concurrency after a tolerated step-back.
++    """
++    floor = control["started"]
++    if control["last_wall"] > floor:
++        floor = control["last_wall"]
++    if worker_started is not None and worker_started > floor:
++        floor = worker_started
++    return floor
++
++
+ def reserve(db, job, worker, now, mono, gap, pending):
+     with db:
+         db.execute("BEGIN IMMEDIATE")
+@@ -731,7 +783,17 @@ def reserve(db, job, worker, now, mono, gap, pending):
+             db.execute("UPDATE control SET last_wall=?", (now,))
+             return seq
+         c = head(db)
+-        stage = job["stage"]
++        # S5-03/S5-04: act on the authoritative jobs row, never on a caller view alone.
++        current = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
++        require(current is not None, "ALREADY_CLAIMED")
++        stage = current["stage"]
++        if c["mode"] == "catalog":
++            require(valid_catalog_job(current["cohort"], current["appid"], stage,
++                                      current["arg"]), "MISSING_OR_EXTRA_JOB")
++        worker_row = db.execute("SELECT started FROM workers WHERE id=?",
++                                (worker,)).fetchone()
++        require(worker_row is not None, "WORKER_ID")
++        require(now >= dispatch_floor(c, worker_row["started"]), "CLOCK")
+         expected_gap = gap_v2(stage, c)
+         require(isinstance(gap, (int, float)) and
+                 abs(float(gap) - expected_gap) <= 1e-9, "GAP_MISMATCH")
+@@ -749,16 +811,17 @@ def reserve(db, job, worker, now, mono, gap, pending):
+         seq = used(db) + 1
+         require(seq <= c["max_calls"], "COUNT")
+         cur = db.execute("""UPDATE jobs SET state='flying' WHERE id=? AND
+-                            state IN ('queued','wait') AND due <= ?""", (job["id"], now))
++                            state IN ('queued','wait') AND due <= ?""", (current["id"], now))
+         require(cur.rowcount == 1, "ALREADY_CLAIMED")
+         db.execute("""INSERT INTO attempts(seq,job,worker,try_no,started,gap,pending)
+                      VALUES(?,?,?,?,?,?,?)""",
+-                   (seq, job["id"], worker, 2 if job["state"] == "wait" else 1,
++                   (seq, current["id"], worker, 2 if current["state"] == "wait" else 1,
+                     now, expected_gap, pending))
+         db.execute("""UPDATE lane_state SET count=count+1,last_started=? WHERE lane=?""",
+                    (now, lane_name))
+-        db.execute("UPDATE control SET last_wall=?,pending=pending-1 WHERE singleton=1",
+-                   (now,))
++        # S5-04: last_wall is a high-water mark and is never lowered by a dispatch.
++        db.execute("""UPDATE control SET last_wall=max(last_wall,?),
++                      pending=pending-1 WHERE singleton=1""", (now,))
+         return seq
+ 
+ 
+@@ -801,6 +864,15 @@ def finish(db, folder, ev):
+         require(row is not None and row["finished"] is None, "DUPLICATE_FINISH")
+         job = db.execute("SELECT * FROM jobs WHERE id=?", (row["job"],)).fetchone()
+         require(job["state"] == "flying", "BAD_JOB_STATE")
++        if is_v2(db):
++            # S5-04: never commit an evidence record whose completion precedes its own
++            # reserved start or the batch start. collect.attempt() already settles such
++            # an in-flight inversion as a zero-length CLOCK_INVERSION error record; any
++            # other inverted event is refused here before anything is written.
++            control = head(db)
++            require(type(ev["finished"]) in (int, float) and
++                    ev["finished"] >= row["started"] and
++                    ev["finished"] >= control["started"], "TIME_ORDER")
+         db.execute("""UPDATE attempts SET finished=:finished,http=:http,error=:error,
+                      retry_after=:retry_after,wire_bytes=:wire_bytes,wire_sha=:wire_sha,
+                      artifact=:artifact,bytes=:bytes,sha256=:sha256 WHERE seq=:seq""", ev)
+@@ -844,6 +916,12 @@ def halt_reason(db):
+         LIMIT 1""", BLOCK_ERRORS).fetchone()
+     if blocked:
+         return "BLOCKED"
++    # S5-04: an in-flight completion stamped earlier than its own start is an abnormal
++    # evidence-ordering record, never a normal success; the batch halts as CLOCK.
++    inverted = db.execute("SELECT 1 FROM trace WHERE error=? LIMIT 1",
++                          (CLOCK_INVERSION,)).fetchone()
++    if inverted is not None:
++        return "CLOCK"
+     # Catalog faults keep their own rule: a failed second catalog attempt is fatal.
+     cat = db.execute("""SELECT error,try_no FROM trace WHERE finished IS NOT NULL
+                         AND stage='catalog' ORDER BY finished DESC, seq DESC LIMIT 1""").fetchone()
+@@ -942,7 +1020,11 @@ def restore(db, folder, now):
+ 
+ def worker_start(db, now):
+     with db:
+-        require(head(db)["status"] not in CLOSED, "CLOSED")
++        c = head(db)
++        require(c["status"] not in CLOSED, "CLOSED")
++        if is_v2(db) and now < c["started"]:
++            # S5-04: a worker never records a start earlier than the batch start.
++            now = c["started"]
+         db.execute("UPDATE workers SET outcome='ABNORMAL' WHERE outcome IS NULL")
+         worker = db.execute("INSERT INTO workers(pid,started,start_used) VALUES(?,?,?)",
+                             (os.getpid(), now, used(db))).lastrowid
+@@ -952,6 +1034,17 @@ def worker_start(db, now):
+ 
+ def worker_stop(db, worker, outcome, now, reason=None):
+     with db:
++        if is_v2(db):
++            # S5-04: the end of a worker and the batch stop instant may not precede the
++            # worker start or any evidence timestamp (last_wall is the high-water mark of
++            # every recorded start and finish). A wall clock that stepped back while the
++            # worker was running is clamped up to that mark so the ledger stays verifiable.
++            c = head(db)
++            row = db.execute("SELECT started FROM workers WHERE id=?", (worker,)).fetchone()
++            require(row is not None, "WORKER_ID")
++            low = max(row["started"], c["started"], c["last_wall"])
++            if now < low:
++                now = low
+         db.execute("UPDATE workers SET ended=?,end_used=?,outcome=? WHERE id=?",
+                    (now, used(db), outcome, worker))
+         db.execute("""UPDATE control SET status=?,stopped=?,reason=?,
+diff --git a/steam/model.py b/steam/model.py
+index cf8e815..af47ce2 100644
+--- a/steam/model.py
++++ b/steam/model.py
+@@ -735,10 +735,16 @@ def apply_bundle(db, bundle, *, reindex_after=False):
+     shards can be merged with ``False`` and ``reindex(db)`` run once at the end.
+     Returns the number of newly applied observations (0 for a full replay).
+ 
+-    F7b: registration and every observation of one shard are written in a single outer
+-    transaction (one commit/fsync per shard instead of one per observation). Each
+-    observation uses a SAVEPOINT, so any failure rolls the whole shard back atomically:
+-    no partial shard or half-registered batch survives an exception.
++    F7b/S5-02: the whole call is one atomic unit. The transaction is opened explicitly
++    with ``BEGIN IMMEDIATE`` *before* ``register`` so it also spans a replay onto a
++    batch that is already registered (``register`` then only reads) and its partially
++    applied observations; each observation uses a nested SAVEPOINT. Any failure rolls
++    the entire scope back: no partial shard or half-registered batch survives, and
++    previously committed observations are neither rolled back nor polluted. The optional
++    ``reindex_after`` refresh runs inside the same transaction, so a refresh failure also
++    rolls the whole call back and a successful call commits registration, observations
++    and the FTS index together. Standalone ``apply`` / ``reindex`` keep their own
++    ``with db:`` commit semantics.
+     """
+     tables = {row[0] for row in db.execute(
+         "SELECT name FROM sqlite_master WHERE type='table'")}
+@@ -748,12 +754,15 @@ def apply_bundle(db, bundle, *, reindex_after=False):
+     _check_order(db, stream)
+     applied = 0
+     with db:
++        if not db.in_transaction:
++            # Explicit outermost transaction: register() alone may only SELECT.
++            db.execute("BEGIN IMMEDIATE")
+         register(db, bundle)
+         for obs in stream:
+             if apply(db, obs, savepoint=True):
+                 applied += 1
+-    if reindex_after:
+-        reindex(db)
++        if reindex_after:
++            reindex(db)  # derived FTS refresh inside the same atomic unit
+     return applied
+ 
+ 
+diff --git a/steam/package.py b/steam/package.py
+index 12dc376..6c6b943 100644
+--- a/steam/package.py
++++ b/steam/package.py
+@@ -1148,6 +1148,39 @@ def verify_shards(index_path, *, base_dir=None, limit=None):
+     return ShardSet(meta["batch_id"], index_path, file_sha(index_path), shards)
+ 
+ 
++SIDECAR_RE = re.compile(r"([0-9a-f]{64})  ([^\r\n\x00]+)")
++
++
++def sidecar_bytes(sha256, name):
++    """Detached digest sidecar written next to a sealed shard (S5-06 convention).
++
++    Exactly ``<64 lowercase hex sha256>`` + two spaces + the complete archive file
++    name + ``\\n``. Spaces inside the file name are kept verbatim; the reader resolves
++    the sidecar against ``Path.name`` of the archive it sits beside.
++    """
++    return f"{sha256}  {name}\n".encode("utf-8")
++
++
++def parse_sidecar(data):
++    """Parse a detached digest sidecar written by :func:`sidecar_bytes`.
++
++    Returns ``(sha256, file_name)``. One optional trailing LF is accepted; the digest
++    must be 64 lowercase hex digits followed by exactly two spaces and a non-empty
++    file name that may contain internal spaces. Non-UTF-8 bytes, CR/LF/NUL inside the
++    name or any other layout raises ``DETACHED_HASH``.
++    """
++    P.require(isinstance(data, (bytes, bytearray)), "DETACHED_HASH")
++    try:
++        text = bytes(data).decode("utf-8")
++    except UnicodeDecodeError:
++        raise P.Invalid("DETACHED_HASH") from None
++    if text.endswith("\n"):
++        text = text[:-1]
++    match = SIDECAR_RE.fullmatch(text)
++    P.require(match is not None, "DETACHED_HASH")
++    return match.group(1), match.group(2)
++
++
+ def _append_index(index_path, entry):
+     path = Path(index_path)
+     path.parent.mkdir(parents=True, exist_ok=True)
+@@ -1326,7 +1359,7 @@ def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
+         reader = verify_bundle(staging, sha, limit=shard_limit)
+         staging.rename(target)
+         reader.path = target
+-        L.persist(detached, f"{sha}  {target.name}\n".encode("utf-8"))
++        L.persist(detached, sidecar_bytes(sha, target.name))
+         for path in (target, detached):
+             path.chmod(stat.S_IREAD)
+         _append_index(index_path, dict(
+diff --git a/steam/plan.py b/steam/plan.py
+index a527e05..a72d9fe 100644
+--- a/steam/plan.py
++++ b/steam/plan.py
+@@ -360,6 +360,12 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
+       it is directly accepted by ``collect.load_plan`` and ``seal_shard``.  The ordered
+       chunks are returned in ``shards`` (update, then rescan, then new); ``incremental``
+       is then ``None`` so one request never emits both a combined and a sliced plan.
++
++    S5-05: after generation every emitted plan (combined plan, all sliced sub-plans and
++    the optional ``retry_gap`` plan) must have a pairwise distinct ``batch_id``. A
++    custom ``retry_batch_id`` that collides with a sliced sub-plan id such as
++    ``<batch_id>-update-001`` (or with the combined plan id) raises ``BATCH_CONFLICT``
++    and no plan is returned.
+     """
+     base_batch = _batch_id(batch_id)
+     if cohort is not None:
+@@ -491,6 +497,14 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
+             items=list(cohorts["retry_gap"]),
+         )
+         retry_gap = _plan(document)
++    # S5-05: every plan emitted by one planning pass (combined plan, all sliced
++    # sub-plans and the optional retry_gap plan) must carry a distinct batch_id. A
++    # custom retry_batch_id can otherwise collide with a sliced sub-plan id such as
++    # "<batch_id>-update-001"; refuse the whole pass before any plan is returned/written.
++    emitted = ([incremental] if incremental is not None else []) + list(shards) + (
++        [retry_gap] if retry_gap is not None else [])
++    batch_ids = [plan.batch_id for plan in emitted]
++    P.require(len(batch_ids) == len(set(batch_ids)), "BATCH_CONFLICT")
+     return IncrementalPlan(cohorts=cohorts, excluded=tuple(excluded),
+                            unclassified=tuple(unclassified),
+                            absent_from_catalog=tuple(absent), overlaps=overlaps,
+diff --git a/steam/verify.py b/steam/verify.py
+index 024f925..5ebf528 100644
+--- a/steam/verify.py
++++ b/steam/verify.py
+@@ -62,15 +62,23 @@ def open_v2_archive(path, expected=None):
+ 
+     F10.4: a missing sidecar without an explicit digest is rejected (``ARCHIVE_DIGEST``)
+     instead of silently hashing the archive against itself.
++    S5-06: the sidecar is parsed with the sealing-side convention
++    ``package.parse_sidecar``: ``<64 lowercase hex>`` + two spaces + the complete file
++    name, internal spaces preserved. Non-UTF-8 bytes or any other layout raise
++    ``DETACHED_HASH`` like a name mismatch.
+     """
+     path = Path(path)
+     P.require(path.is_file(), "ARCHIVE_MISSING")
+     if expected is None:
+         side = path.with_name(path.name + ".sha256")
+         P.require(side.is_file(), "ARCHIVE_DIGEST")
+-        parts = side.read_text(encoding="utf-8").split()
+-        P.require(len(parts) == 2 and parts[1] == path.name, "DETACHED_HASH")
+-        expected = parts[0]
++        try:
++            data = side.read_bytes()
++        except OSError:
++            raise P.Invalid("ARCHIVE_DIGEST") from None
++        side_sha, side_name = B.parse_sidecar(data)
++        P.require(side_name == path.name, "DETACHED_HASH")
++        expected = side_sha
+     P.require(isinstance(expected, str) and bool(re.fullmatch("[0-9a-f]{64}", expected)),
+               "ARCHIVE_HASH")
+     return B.verify_bundle(path, expected)
+@@ -127,13 +135,32 @@ def _incremental_shard_meta(plan):
+     return item
+ 
+ 
++def _plan_targets(plans, out_dir):
++    """S5-05: resolve and preflight every target path before the first write."""
++    folder = Path(out_dir)
++    paths = [folder / f"{plan.batch_id}.json" for plan in plans]
++    names = [path.name for path in paths]
++    P.require(len(names) == len(set(names)), "BATCH_CONFLICT")
++    for path in paths:
++        P.require(not path.exists(), "PLAN_EXISTS")
++    return paths
++
++
+ def _write_plan(plan, out_dir):
+-    path = Path(out_dir) / f"{plan.batch_id}.json"
+-    P.require(not path.exists(), "PLAN_EXISTS")
++    path = _plan_targets([plan], out_dir)[0]
+     plan.write(path)
+     return str(path)
+ 
+ 
++def _write_plans(plans, out_dir):
++    """Preflight all targets, then write each plan once; nothing is written on conflict."""
++    plans = list(plans)
++    paths = _plan_targets(plans, out_dir)
++    for plan, path in zip(plans, paths):
++        plan.write(path)
++    return [str(path) for path in paths]
++
++
+ def _inspect_plan(path):
+     """F8: full structural validation of an existing plan.json, mirroring collect.load_plan."""
+     file = Path(path)
+@@ -227,15 +254,17 @@ def _plan_command(args, commit):
+         plans = PLAN.plan_ladder_shards(ids, specs,
+                                         batch_prefix=getattr(args, "prefix", None) or "ladder")
+         entries = []
+-        for plan in plans:
++        # S5-05: preflight every target path before the first plan file is written.
++        written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
++        for plan, path in zip(plans, written):
+             item = _plan_meta(plan)
+             doc = plan.document
+             item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"],
+                         shard_index=doc["shard_index"], shard_total=doc["shard_total"],
+                         shard_size=doc["shard_size"], ladder_index=doc["ladder_index"],
+                         ladder_upper_fraction=doc["ladder_upper_fraction"])
+-            if args.out_dir:
+-                item["path"] = _write_plan(plan, args.out_dir)
++            if path is not None:
++                item["path"] = path
+             entries.append(item)
+         return dict(kind="ladder-shards", shard_total=len(plans), catalog_total=len(ids),
+                     plans=entries, script_commit=commit)
+@@ -250,26 +279,36 @@ def _plan_command(args, commit):
+             args.db, ids, batch_id=args.batch_id or "incremental",
+             retry_batch_id=args.retry_batch_id, gap_filter=gap_filter,
+             cohort=cohort, shard_size=args.shard_size)
++        # S5-05: collect every plan of this pass (sub-plans, combined plan, retry_gap)
++        # and preflight all target paths before writing the first file.
++        to_write = list(result.shards)
++        if result.incremental is not None:
++            to_write.append(result.incremental)
++        if result.retry_gap is not None:
++            to_write.append(result.retry_gap)
++        written = {}
++        if args.out_dir:
++            P.require(bool(to_write), "NO_PLANS")
++            for plan, path in zip(to_write, _write_plans(to_write, args.out_dir)):
++                written[plan.batch_id] = path
+         payload = dict(kind="incremental", counts=dict(result.counts), source=dict(result.source),
+                        excluded=len(result.excluded), unclassified=len(result.unclassified),
+                        absent_from_catalog=len(result.absent_from_catalog),
+                        incremental=None, retry_gap=None, script_commit=commit)
+         if result.shards:
+             payload["shards"] = [dict(_incremental_shard_meta(plan),
+-                                      **({"path": _write_plan(plan, args.out_dir)}
++                                      **({"path": written[plan.batch_id]}
+                                          if args.out_dir else {}))
+                                  for plan in result.shards]
+         if args.out_dir:
+-            P.require(result.incremental is not None or result.retry_gap is not None
+-                      or bool(result.shards), "NO_PLANS")
+             if result.incremental is not None:
+                 payload["incremental"] = dict(
+                     _plan_meta(result.incremental),
+-                    path=_write_plan(result.incremental, args.out_dir))
++                    path=written[result.incremental.batch_id])
+             if result.retry_gap is not None:
+                 payload["retry_gap"] = dict(
+                     _plan_meta(result.retry_gap),
+-                    path=_write_plan(result.retry_gap, args.out_dir))
++                    path=written[result.retry_gap.batch_id])
+         return payload
+     if args.seeds:
+         P.require(args.size is not None, "SIZE_REQUIRED")
+@@ -280,22 +319,24 @@ def _plan_command(args, commit):
+         plans = PLAN.plan_benchmark_cohorts(
+             ids, seeds, args.size, exclude_s1=bool(args.exclude_s1),
+             batch_prefix=args.prefix or "bench")
++        written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
+         entries = []
+-        for plan in plans:
++        for plan, path in zip(plans, written):
+             item = _plan_meta(plan)
+-            if args.out_dir:
+-                item["path"] = _write_plan(plan, args.out_dir)
++            if path is not None:
++                item["path"] = path
+             entries.append(item)
+         return dict(kind="bench", plans=entries, script_commit=commit)
+     P.require(args.shard_size is not None, "SHARD_SIZE_REQUIRED")
+     plans = PLAN.plan_full_shards(ids, args.shard_size, batch_prefix=args.prefix or "full")
++    written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
+     entries = []
+-    for plan in plans:
++    for plan, path in zip(plans, written):
+         item = _plan_meta(plan)
+         doc = plan.document
+         item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"])
+-        if args.out_dir:
+-            item["path"] = _write_plan(plan, args.out_dir)
++        if path is not None:
++            item["path"] = path
+         entries.append(item)
+     return dict(kind="full-shards", shard_total=len(plans), catalog_total=len(ids),
+                 plans=entries, script_commit=commit)
+diff --git a/tests/test_incremental_series.py b/tests/test_incremental_series.py
+index 3255694..145a772 100644
+--- a/tests/test_incremental_series.py
++++ b/tests/test_incremental_series.py
+@@ -145,6 +145,32 @@ class FakeBundle:
+         return self.bodies[attempt["artifact"]]
+ 
+ 
++def merged_bundle(batch, app_ids, at_epoch=E1):
++    """One synthetic bundle carrying several sampled AppIDs (one observation each)."""
++    class Combined:
++        pass
++
++    combined = Combined()
++    sources = [FakeBundle(batch, appid, at_epoch) for appid in app_ids]
++    combined.control = dict(sources[0].control)
++    combined.manifest = dict(sources[0].manifest)
++    combined.sha256 = sources[0].sha256
++    combined.catalog = {}
++    combined.jobs, combined.attempts, combined.bodies = [], [], {}
++    for source in sources:
++        offset = len(combined.jobs)
++        for job in source.jobs:
++            combined.jobs.append(dict(job, id=job["id"] + offset))
++        for attempt in source.attempts:
++            seq = attempt["seq"] + offset
++            artifact = f"raw/{seq:06d}.body"
++            combined.attempts.append(dict(attempt, seq=seq, job=attempt["job"] + offset,
++                                          artifact=artifact))
++            combined.bodies[artifact] = source.bodies[attempt["artifact"]]
++    combined.body = lambda attempt: combined.bodies[attempt["artifact"]]
++    return combined
++
++
+ class IncrementalSamples(unittest.TestCase):
+     def setUp(self):
+         self.db = sqlite3.connect(":memory:")
+@@ -768,6 +794,87 @@ class MergeTests(unittest.TestCase):
+         self.assertEqual({h["appid"] for h in M.locate(self.db, "farm")},
+                          {900101, 900102, 900103})
+ 
++    # ------------------------------------------------------------------
++    # S5-02: a replay onto an already registered, partially applied batch must
++    # still roll the whole shard back on a later failure.
++    # ------------------------------------------------------------------
++    TABLES = ("batches", "requests", "observations", "registry", "admissions", "details",
++              "reviews", "texts", "tags", "stage_status", "aliases", "companies",
++              "classifications")
++
++    def dump(self):
++        return {table: sorted(tuple(row) for row in self.db.execute(
++            f"SELECT * FROM {table}")) for table in self.TABLES}
++
++    def test_s5_02_registered_partial_replay_failure_rolls_back_whole_shard(self):
++        bundle = merged_bundle("series-s502", [900131, 900132, 900133])
++        stream = M.observations(bundle)
++        self.assertEqual([obs.appid for obs in stream], [900131, 900132, 900133])
++        # Pre-commit the registration and only the first of the three observations.
++        with self.db:
++            self.assertTrue(M.register(self.db, bundle))
++        self.assertTrue(M.apply(self.db, stream[0]))
++        self.assertFalse(self.db.in_transaction)
++        self.assertEqual(self.one("SELECT count(*) FROM observations"), (1,))
++        self.assertEqual(self.one("SELECT count(*) FROM registry"), (1,))
++        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (1,))
++        # Registration stores the request rows of the whole 3-AppID bundle: 3 x 5.
++        self.assertEqual(self.one("SELECT count(*) FROM requests"), (15,))
++        # A real database constraint makes the third observation's write fail.
++        with self.db:
++            self.db.execute("""CREATE TRIGGER s502_block_third BEFORE INSERT ON observations
++                               WHEN NEW.appid=900133
++                               BEGIN SELECT RAISE(ABORT,'S502_INJECTED'); END""")
++        before = self.dump()
++        with self.assertRaises(sqlite3.IntegrityError) as caught:
++            M.apply_bundle(self.db, bundle, reindex_after=False)
++        self.assertIn("S502_INJECTED", str(caught.exception))
++        # Nothing from the second observation survives; the previously committed
++        # registration and first observation are intact and untouched.
++        self.assertFalse(self.db.in_transaction)
++        self.assertEqual(self.dump(), before)
++        self.assertEqual(self.one("SELECT count(*) FROM observations"), (1,))
++        self.assertEqual(self.one("SELECT count(*) FROM registry"), (1,))
++        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (1,))
++        self.assertEqual(self.one("SELECT count(*) FROM requests"), (15,))
++        self.assertEqual(self.one("SELECT count(*) FROM batches"), (1,))
++        self.assertEqual(self.one("SELECT group_concat(appid) FROM registry"), ("900131",))
++        self.assertEqual(self.one("SELECT group_concat(appid) FROM admissions"), ("900131",))
++        self.assertEqual(self.one("SELECT count(*) FROM texts"), (3,))
++        self.assertEqual(self.one("SELECT group_concat(DISTINCT appid) FROM texts"),
++                         ("900131",))
++        # With the injected fault removed the same call finishes the remaining two.
++        with self.db:
++            self.db.execute("DROP TRIGGER s502_block_third")
++        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=False), 2)
++        self.assertEqual(self.one("SELECT count(*) FROM observations"), (3,))
++        self.assertEqual(self.one("SELECT count(*) FROM registry"), (3,))
++        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (3,))
++        self.assertEqual(self.one("SELECT count(*) FROM batches"), (1,))
++        before = self.dump()
++        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=False), 0)
++        self.assertEqual(self.dump(), before)
++
++    def test_s5_02_reindex_refresh_is_inside_the_whole_call_transaction(self):
++        bundle = merged_bundle("series-s502r", [900141, 900142])
++        with patch.object(M, "reindex", side_effect=Invalid("FTS_FAIL")):
++            with self.assertRaises(Invalid) as caught:
++                M.apply_bundle(self.db, bundle, reindex_after=True)
++        self.assertEqual(caught.exception.args[0], "FTS_FAIL")
++        self.assertFalse(self.db.in_transaction)
++        # Registration, every observation and the FTS refresh share one boundary: a
++        # failure in the refresh leaves no applied rows behind.
++        for table in ("batches", "requests", "observations", "registry", "admissions",
++                      "texts", "reviews", "tags", "game_fts"):
++            self.assertEqual(self.one(f"SELECT count(*) FROM {table}"), (0,), table)
++        # Without the injected refresh failure the same call completes and indexes.
++        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=True), 2)
++        self.assertFalse(self.db.in_transaction)
++        self.assertEqual(self.one("SELECT count(*) FROM observations"), (2,))
++        self.assertEqual(self.one("SELECT count(*) FROM game_fts"), (2,))
++        self.assertEqual({hit["appid"] for hit in M.locate(self.db, "farm")},
++                         {900141, 900142})
++
+ 
+ class PlannerTests(unittest.TestCase):
+     def test_plan_full_shards_disjoint_complete_and_reproducible(self):
+diff --git a/tests/test_plan_ingest.py b/tests/test_plan_ingest.py
+index 89aa9ff..3e998cb 100644
+--- a/tests/test_plan_ingest.py
++++ b/tests/test_plan_ingest.py
+@@ -1043,6 +1043,129 @@ class Stage5IncrementalShardTests(PlanCase):
+                 V.series_check(args)
+         self.assertEqual(caught.exception.args[0], "ARGS_REQUIRED")
+ 
++    # ------------------------------------------------------------------
++    # S5-05: batch_id uniqueness across every emitted plan and write preflight.
++    # ------------------------------------------------------------------
++    def s505_args(self, **overrides):
++        base = dict(
++            command="plan", plan=None, catalog=None, db=None, gap_filter=None,
++            batch_id=None, retry_batch_id=None, cohorts=None, out_dir=None, seeds=None,
++            size=None, exclude_s1=False, prefix=None, shard_size=None, cohort=None,
++            archive_sha=None, s1_baseline=False, archives=None, archive_list=None,
++            ledger=None, target=None, manifest_sha=None, shard_id=None, shard_index=None,
++            shard_total=None, index=None, shard_limit=None)
++        base.update(overrides)
++        return SimpleNamespace(**base)
++
++    def test_s5_05_sliced_incremental_plan_and_retry_gap_batch_ids_are_unique(self):
++        db_path = self.history_db([(101, "html", "english", "ERROR", "HTTP_302")])
++        catalog = list(range(101, 111))
++        # cohort + shard_size + gap_filter + custom retry_batch_id: the sliced sub-plan
++        # "inc-update-001" and the retry plan would carry the same batch id.
++        with self.assertRaises(Invalid) as caught:
++            PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
++                                  shard_size=1, gap_filter={"stage": "html"},
++                                  retry_batch_id="inc-update-001")
++        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
++        # Colliding with the second slice or with the default retry id is refused too.
++        for retry_id in ("inc-update-002", "inc-update-001"):
++            with self.subTest(retry_batch_id=retry_id):
++                with self.assertRaises(Invalid) as caught:
++                    PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
++                                          shard_size=1, gap_filter={"stage": "html"},
++                                          retry_batch_id=retry_id)
++                self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
++        # A non-colliding custom id emits every plan with pairwise distinct batch ids.
++        ok = PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
++                                   shard_size=1, gap_filter={"stage": "html"},
++                                   retry_batch_id="inc-update-gap")
++        self.assertIsNone(ok.incremental)
++        self.assertEqual([p.batch_id for p in ok.shards],
++                         ["inc-update-001", "inc-update-002"])
++        self.assertEqual(ok.retry_gap.batch_id, "inc-update-gap")
++        self.assertEqual([item["appid"] for item in ok.retry_gap.items], [101])
++        ids = [p.batch_id for p in ok.shards] + [ok.retry_gap.batch_id]
++        self.assertEqual(len(ids), len(set(ids)))
++        # Without a custom id the default retry plan coexists with the slices.
++        default = PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
++                                        shard_size=1, gap_filter={"stage": "html"})
++        self.assertEqual(default.retry_gap.batch_id, "inc-gaps")
++        ids = [p.batch_id for p in default.shards] + [default.retry_gap.batch_id]
++        self.assertEqual(len(ids), len(set(ids)))
++        # Combined plan and a custom retry id equal to the combined batch id collide.
++        with self.assertRaises(Invalid) as caught:
++            PLAN.plan_incremental(db_path, catalog, batch_id="inc", gap_filter={"stage": "html"},
++                                  retry_batch_id="inc")
++        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
++
++    def test_s5_05_cli_preflights_all_targets_before_writing_any_plan(self):
++        db_path = self.history_db([(101, "html", "english", "ERROR", "HTTP_302")])
++        catalog = list(range(101, 111))
++        catalog_file = self.root / "s505-catalog.json"
++        catalog_file.write_text(json.dumps(catalog), encoding="utf-8")
++        gap_filter = json.dumps({"stage": "html"})
++        # (a) colliding batch ids are refused before the output folder is even created.
++        out_collide = self.root / "s505-collide"
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            with self.assertRaises(Invalid) as caught:
++                V.series_check(self.s505_args(
++                    catalog=str(catalog_file), db=str(db_path), batch_id="inc",
++                    cohort="update", shard_size=1, gap_filter=gap_filter,
++                    retry_batch_id="inc-update-001", out_dir=str(out_collide)))
++        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
++        self.assertFalse(out_collide.exists() and any(out_collide.iterdir()))
++        # (b) a pre-existing file for the retry plan stops the run before the first shard
++        # file is written; the existing file is untouched.
++        out_pre = self.root / "s505-pre"
++        out_pre.mkdir()
++        sentinel = b'{"sentinel":true}\n'
++        (out_pre / "inc-update-gap.json").write_bytes(sentinel)
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            with self.assertRaises(Invalid) as caught:
++                V.series_check(self.s505_args(
++                    catalog=str(catalog_file), db=str(db_path), batch_id="inc",
++                    cohort="update", shard_size=1, gap_filter=gap_filter,
++                    retry_batch_id="inc-update-gap", out_dir=str(out_pre)))
++        self.assertEqual(caught.exception.args[0], "PLAN_EXISTS")
++        self.assertEqual([p.name for p in out_pre.iterdir()], ["inc-update-gap.json"])
++        self.assertEqual((out_pre / "inc-update-gap.json").read_bytes(), sentinel)
++        # (c) clean run with group + shard_size + gap_filter + custom retry id writes all.
++        out_ok = self.root / "s505-ok"
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            payload = V.series_check(self.s505_args(
++                catalog=str(catalog_file), db=str(db_path), batch_id="inc",
++                cohort="update", shard_size=1, gap_filter=gap_filter,
++                retry_batch_id="inc-update-gap", out_dir=str(out_ok)))
++        self.assertIsNone(payload["incremental"])
++        self.assertEqual([row["batch_id"] for row in payload["shards"]],
++                         ["inc-update-001", "inc-update-002"])
++        self.assertEqual(payload["retry_gap"]["batch_id"], "inc-update-gap")
++        self.assertEqual(sorted(p.name for p in out_ok.iterdir()),
++                         ["inc-update-001.json", "inc-update-002.json",
++                          "inc-update-gap.json"])
++        expected = PLAN.plan_incremental(str(db_path), catalog, batch_id="inc",
++                                         cohort="update", shard_size=1,
++                                         gap_filter={"stage": "html"},
++                                         retry_batch_id="inc-update-gap")
++        by_id = {p.batch_id: p for p in expected.shards}
++        by_id[expected.retry_gap.batch_id] = expected.retry_gap
++        for row in payload["shards"] + [payload["retry_gap"]]:
++            path = Path(row["path"])
++            self.assertEqual(path.read_bytes(), by_id[row["batch_id"]].data)
++            self.assertEqual(row["plan_sha256"], P.digest(path.read_bytes()))
++        # (d) the same preflight protects multi-plan full-shard runs.
++        out_full = self.root / "s505-full"
++        out_full.mkdir()
++        (out_full / "pre-002.json").write_bytes(sentinel)
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            with self.assertRaises(Invalid) as caught:
++                V.series_check(self.s505_args(
++                    catalog=str(catalog_file), shard_size=2, prefix="pre",
++                    out_dir=str(out_full)))
++        self.assertEqual(caught.exception.args[0], "PLAN_EXISTS")
++        self.assertEqual([p.name for p in out_full.iterdir()], ["pre-002.json"])
++        self.assertEqual((out_full / "pre-002.json").read_bytes(), sentinel)
++
+ 
+ class Stage5BCatalogModeConfigTests(PlanCase):
+     """Stage 5B: plan-less 0-sample catalog snapshot mode configuration and start."""
+diff --git a/tests/test_production_collect.py b/tests/test_production_collect.py
+index d864ef7..e8b9ab5 100644
+--- a/tests/test_production_collect.py
++++ b/tests/test_production_collect.py
+@@ -20,10 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from steam import batch as B
+ from steam import collect as C
+ from steam import ledger as L
++from steam import package as PACK
+ from steam import protocol as P
+ 
+ VALID_FROM = "2020-01-01T00:00:00Z"
+ VALID_UNTIL = "2035-01-01T00:00:00Z"
++COMMIT = "0123456789abcdef0123456789abcdef01234567"
+ 
+ 
+ def config_dict(**overrides):
+@@ -1133,10 +1135,12 @@ class Stage5ClockToleranceTests(BatchCase):
+         # A backward monotonic clock still closes immediately.
+         self.assertEqual(L.check_limits(db, 1005.0, 499.9), "CLOCK")
+         self.assertEqual(L.left(control, 1005.0, 499.9), -1)
+-        # Monotonic elapsed time governs the window: a forward wall jump cannot shorten
+-        # the run (wall deadline would leave 27 s; monotonic elapsed 553 s leaves 47 s).
+-        self.assertIsNone(L.check_limits(db, 1573.0, 1053.0))
+-        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 47.0, places=6)
++        # S5-01: the effective remaining time is min(deadline - wall, window_s - elapsed).
++        # A forward wall jump that leaves only 27 s (monotonic elapsed 553 s would leave
++        # 47 s) is inside the 45 s reserve, so scheduling stops as TIME and left()
++        # reports the smaller wall-deadline value.
++        self.assertEqual(L.check_limits(db, 1573.0, 1053.0), "TIME")
++        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 27.0, places=6)
+         # Near the end the monotonic window still stops at TIME (remaining <= reserve).
+         self.assertEqual(L.check_limits(db, 1550.0, 1055.0), "TIME")
+         self.assertEqual(L.check_limits(db, 1556.0, 1060.0), "TIME")
+@@ -1145,6 +1149,293 @@ class Stage5ClockToleranceTests(BatchCase):
+         self.assertAlmostEqual(L.left(control, 995.0, 1060.0), 40.0, places=6)
+         self.assertEqual(L.check_limits(db, 995.0, 1060.0), "TIME")
+ 
++    def test_s5_01_valid_until_truncates_window_and_send_precheck_refuses(self):
++        """S5-01: an authorization deadline shorter than window_s caps the run."""
++        start = 1_700_000_000.0
++        cfg = make_config(batch_id="b5c-s501-trunc", window_seconds=600, reserve_seconds=45,
++                          max_calls=20, valid_from_utc=VALID_FROM,
++                          valid_until_utc=P.iso(start + 100.0))
++        folder, _marker = C.begin_batch(cfg, now=start, mono=500.0)
++        db = L.connect(folder)
++        self.addCleanup(db.close)
++        control = L.head(db)
++        # valid_until truncates the effective window: 100 s instead of the configured 600 s.
++        self.assertEqual((control["window_s"], control["deadline"]), (100.0, start + 100.0))
++        self.assertIsNone(L.check_limits(db, start + 10.0, 510.0))
++        self.assertAlmostEqual(L.left(control, start + 10.0, 510.0), 90.0, places=6)
++        # Forward wall jump: the absolute deadline leaves 40 s (monotonic elapsed would
++        # leave 85 s). min() gives 40 s, not above the 45 s reserve, so TIME.
++        self.assertAlmostEqual(L.left(control, start + 60.0, 515.0), 40.0, places=6)
++        self.assertEqual(L.check_limits(db, start + 60.0, 515.0), "TIME")
++        # Wall clock beyond the absolute deadline: the wall remainder is negative even
++        # though the monotonic window alone would still report 80 s.
++        self.assertAlmostEqual(L.left(control, start + 100.5, 520.0), -0.5, places=6)
++        self.assertEqual(L.check_limits(db, start + 100.5, 520.0), "TIME")
++        # The send-time pre-check in get_once refuses the request before it is sent.
++        sent = []
++
++        class ProbeConnection:
++            def __init__(self, *args, **kwargs):
++                pass
++
++            def set_debuglevel(self, level):
++                pass
++
++            def request(self, *args, **kwargs):
++                sent.append((args, kwargs))
++                raise AssertionError("request left the time-guard boundary")
++
++            def close(self):
++                pass
++
++        job = dict(stage="review", appid=1, arg="all", cohort="shard")
++        snapshot = dict(L.head(db))
++        with patch.object(C.http.client, "HTTPSConnection", ProbeConnection), \
++                patch.object(C.time, "time", return_value=start + 100.5), \
++                patch.object(C.time, "monotonic", return_value=520.0):
++            with self.assertRaises(P.Invalid) as caught:
++                C.get_once(job, None, snapshot)
++        self.assertEqual(caught.exception.args[0], "TIME")
++        self.assertEqual(sent, [])
++        # At start+10 the same pre-check passes the time guard and reaches request();
++        # this proves the refusal above came from the absolute deadline.
++        with patch.object(C.http.client, "HTTPSConnection", ProbeConnection), \
++                patch.object(C.time, "time", return_value=start + 10.0), \
++                patch.object(C.time, "monotonic", return_value=510.0):
++            with self.assertRaises(AssertionError) as probe:
++                C.get_once(job, None, snapshot)
++        self.assertEqual(str(probe.exception), "request left the time-guard boundary")
++        self.assertEqual(len(sent), 1)
++
++    def test_s5_01_forward_wall_jump_crossing_reserve_and_deadline_blocks_reserve(self):
++        """S5-01: reserve also uses min(deadline - wall, window_s - elapsed)."""
++        cfg = make_config(batch_id="b5c-s501-jump", mode="retry_gap", window_seconds=600,
++                          reserve_seconds=45, max_calls=20, review_min_gap_s=0.02,
++                          store_min_gap_s=0.04)
++        folder = self.root / "s501-jump"
++        L.create(folder, 1000.0, 500.0, config=cfg)
++        db = L.connect(folder)
++        self.addCleanup(db.close)
++        with db:
++            L.add_sample(db, "retry_gap", [901, 902], target_stages=["html"])
++        worker = L.worker_start(db, 1000.0)
++        control = L.head(db)
++        self.assertEqual((control["window_s"], control["deadline"]), (600.0, 1600.0))
++        # Forward jump crosses the reserve boundary: wall deadline leaves 27 s while the
++        # monotonic window alone would leave 47 s. min() leaves 27 s <= 45 s reserve.
++        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 27.0, places=6)
++        self.assertEqual(L.check_limits(db, 1573.0, 1053.0), "TIME")
++        ready, _wait, pending = L.pick_many(db, 1573.0, 1)
++        self.assertEqual((ready[0][0]["stage"], ready[0][0]["arg"], ready[0][0]["appid"]),
++                         ("html", "english", 901))
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, ready[0][0], worker, 1573.0, 1053.0, ready[0][1], pending)
++        self.assertEqual(caught.exception.args[0], "TIME")
++        self.assertEqual(L.used(db), 0)
++        self.assertEqual(self.control(db)["last_wall"], 1000.0)
++        # Forward jump past the absolute deadline: the wall remainder is negative,
++        # though the monotonic window alone would still leave 47 s.
++        self.assertAlmostEqual(L.left(control, 1600.5, 1053.0), -0.5, places=6)
++        self.assertEqual(L.check_limits(db, 1600.5, 1053.0), "TIME")
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, ready[0][0], worker, 1600.5, 1053.0, ready[0][1], pending)
++        self.assertEqual(caught.exception.args[0], "TIME")
++        self.assertEqual(L.used(db), 0)
++
++
++class Stage5CClockOrderingTests(BatchCase):
++    """S5-04: rollback tolerance never overrides evidence time ordering."""
++
++    def test_s5_04_rollback_full_chain_reserve_finish_worker_stop_close_seal(self):
++        start, mono0 = 1_700_000_000.0, 500.0
++        cfg = make_config(batch_id="b5c-s504-chain", mode="retry_gap", concurrency=1,
++                          max_calls=10, window_seconds=600, reserve_seconds=45,
++                          review_min_gap_s=0.03, store_min_gap_s=0.04)
++        folder = self.root / "s504-chain"
++        L.create(folder, start, mono0, config=cfg)
++        db = L.connect(folder)
++        self.addCleanup(db.close)
++        with db:
++            L.add_sample(db, "retry_gap", [601, 602], target_stages=["html"])
++        worker = L.worker_start(db, start)
++        # Wall clock steps back 1 s: inside the 5 s tolerance, but earlier than both the
++        # batch start and the current worker start. No dispatch may record started < floor.
++        ready, _wait, pending = L.pick_many(db, start - 1.0, 1)
++        self.assertEqual((ready[0][0]["stage"], ready[0][0]["appid"]), ("html", 601))
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, ready[0][0], worker, start - 1.0, mono0 + 3.0, ready[0][1], pending)
++        self.assertEqual(caught.exception.args[0], "CLOCK")
++        self.assertEqual((L.used(db), self.control(db)["last_wall"]), (0, start))
++        self.assertEqual(db.execute("SELECT state FROM jobs WHERE appid=601").fetchone()[0],
++                         "queued")
++        # Wall clock catches up to the batch/worker start: dispatch is allowed again.
++        seq1 = L.reserve(db, ready[0][0], worker, start, mono0 + 5.0, ready[0][1], pending)
++        self.assertEqual(seq1, 1)
++        self.assertEqual(self.control(db)["last_wall"], start)
++        wire1 = html_wire(601)
++        result1, body1 = P.decode("html", 601, "english", wire1, start + 3.0)
++        ev1 = L.event(seq1, start + 3.0, 200, result=result1, wire=wire1)
++        width = L.head(db)["seq_width"]
++        L.save(folder, ev1, body1, width=width)
++        L.finish(db, folder, ev1)
++        self.assertEqual(self.control(db)["last_wall"], start + 3.0)
++        # A second 2 s rollback (inside tolerance of last_wall = start + 3) leaves wall at
++        # start + 1: not before the worker start, but before last_wall and the previous
++        # attempt's finish. Dispatching now would overlap wall intervals in a
++        # concurrency-1 ledger, so the high-water mark refuses it.
++        ready2, _wait2, pending2 = L.pick_many(db, start + 1.0, 1)
++        self.assertEqual((ready2[0][0]["stage"], ready2[0][0]["appid"]), ("html", 602))
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, ready2[0][0], worker, start + 1.0, mono0 + 10.0, ready2[0][1],
++                      pending2)
++        self.assertEqual(caught.exception.args[0], "CLOCK")
++        self.assertEqual((L.used(db), self.control(db)["last_wall"]), (1, start + 3.0))
++        # Wall recovers to the high-water mark: reserve succeeds and never lowers last_wall.
++        self.assertIsNone(L.check_limits(db, start + 3.0, mono0 + 12.0))
++        seq2 = L.reserve(db, ready2[0][0], worker, start + 3.0, mono0 + 12.0, ready2[0][1],
++                         pending2)
++        self.assertEqual(seq2, 2)
++        self.assertEqual(self.control(db)["last_wall"], start + 3.0)
++        wire2 = html_wire(602)
++        result2, body2 = P.decode("html", 602, "english", wire2, start + 3.5)
++        ev2 = L.event(seq2, start + 3.5, 200, result=result2, wire=wire2)
++        L.save(folder, ev2, body2, width=width)
++        L.finish(db, folder, ev2)
++        self.assertEqual(self.control(db)["last_wall"], start + 3.5)
++        # Worker stops while wall reads earlier than the last finish: ended and stopped are
++        # clamped to the evidence high-water mark and never go backwards.
++        L.worker_stop(db, worker, "DONE", start + 1.0)
++        control = self.control(db)
++        self.assertEqual((control["status"], control["stopped"]), ("DONE", start + 3.5))
++        worker_row = dict(db.execute(
++            "SELECT started,ended,end_used,outcome FROM workers WHERE id=1").fetchone())
++        self.assertEqual(worker_row, dict(started=start, ended=start + 3.5, end_used=2,
++                                          outcome="DONE"))
++        attempts = self.attempts(db)
++        self.assertEqual([(a["seq"], a["started"], a["finished"], a["error"])
++                          for a in attempts],
++                         [(1, start, start + 3.0, None), (2, start + 3.0, start + 3.5, None)])
++        # close-abandoned on the already closed ledger is a reported no-op.
++        from steam import verify as V
++        closed = V._close_abandoned(folder, COMMIT)
++        self.assertEqual((closed["changed"], closed["status"]), (False, "DONE"))
++        # The sealed shard verifies: wall intervals do not overlap, worker and batch
++        # start/end bounds hold for both attempts.
++        target = self.root / "s504-chain.zip"
++        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        verified = PACK.verify_bundle(target, reader.sha256)
++        self.addCleanup(verified.close)
++        self.assertEqual((verified.control["status"], verified.control["stopped"]),
++                         ("DONE", start + 3.5))
++        self.assertEqual([(a["started"], a["finished"]) for a in verified.attempts],
++                         [(start, start + 3.0), (start + 3.0, start + 3.5)])
++
++    def test_s5_04_inflight_completion_earlier_than_start_is_abnormal_clock_stop(self):
++        start, mono0 = 1_700_000_000.0, 500.0
++        cfg = make_config(batch_id="b5c-s504-invert", mode="retry_gap", concurrency=1,
++                          max_calls=10, window_seconds=600, reserve_seconds=45,
++                          review_min_gap_s=0.03, store_min_gap_s=0.04)
++        folder = self.root / "s504-invert"
++        L.create(folder, start, mono0, config=cfg)
++        db = L.connect(folder)
++        self.addCleanup(db.close)
++        with db:
++            L.add_sample(db, "retry_gap", [701, 702], target_stages=["html"])
++        worker = L.worker_start(db, start)
++        ready, _wait, pending = L.pick_many(db, start + 10.0, 1)
++        row, gap = ready[0]
++        seq = L.reserve(db, row, worker, start + 10.0, mono0 + 10.0, gap, pending)
++        self.assertEqual(seq, 1)
++        control = dict(L.head(db))  # snapshot handed to attempt(): last_wall == start
++        self.assertEqual(control["last_wall"], start + 10.0)
++        wire = html_wire(701)
++        calls = []
++
++        def transport(job, tls, ctl):
++            calls.append(job["appid"])
++            return 200, None, wire
++
++        # The request was reserved at start+10; the wall clock then steps back 2 s and the
++        # response returns at start+8.5. attempt() must not stamp a normal success record
++        # whose finished time is earlier than its own started time.
++        with patch.object(C.time, "time", return_value=start + 8.5):
++            ev, body = C.attempt(dict(row), seq, None, control, transport)
++        self.assertEqual(calls, [701])
++        self.assertEqual((ev["error"], ev["http"], ev["result"], ev["wire_bytes"],
++                          ev["wire_sha"]),
++                         ("CLOCK_INVERSION", None, None, None, None))
++        self.assertEqual(ev["finished"], start + 10.0)
++        self.assertIsNone(body)
++        width = L.head(db)["seq_width"]
++        L.save(folder, ev, body, width=width)
++        self.assertFalse((folder / "raw" / "000001.body").exists())
++        self.assertTrue((folder / "events" / "000001.json").is_file())
++        L.finish(db, folder, ev)
++        attempt_row = self.attempts(db)[0]
++        self.assertEqual((attempt_row["error"], attempt_row["http"], attempt_row["artifact"],
++                          attempt_row["started"], attempt_row["finished"]),
++                         ("CLOCK_INVERSION", None, None, start + 10.0, start + 10.0))
++        job_row = dict(db.execute("SELECT state,result FROM jobs WHERE appid=701").fetchone())
++        self.assertEqual((job_row["state"], job_row["result"]), ("wait", None))
++        self.assertEqual(L.halt_reason(db), "CLOCK")
++        self.assertEqual(self.control(db)["last_wall"], start + 10.0)
++        # Stop while wall still reads behind: worker end and control.stopped are clamped.
++        L.worker_stop(db, worker, "CLOCK", start + 9.0)
++        stopped = self.control(db)
++        self.assertEqual((stopped["status"], stopped["stopped"]), ("CLOCK", start + 10.0))
++        worker_row = dict(db.execute(
++            "SELECT started,ended,outcome FROM workers WHERE id=1").fetchone())
++        self.assertEqual(worker_row, dict(started=start, ended=start + 10.0, outcome="CLOCK"))
++        target = self.root / "s504-invert.zip"
++        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        verified = PACK.verify_bundle(target, reader.sha256)
++        self.addCleanup(verified.close)
++        self.assertEqual((verified.control["status"], verified.attempts[0]["error"],
++                          verified.attempts[0]["finished"]),
++                         ("CLOCK", "CLOCK_INVERSION", start + 10.0))
++        self.assertNotIn("raw/000001.body", verified.records)
++
++    def test_s5_04_close_abandoned_settles_after_rollback_and_seals(self):
++        start, mono0 = 1_700_000_000.0, 500.0
++        cfg = make_config(batch_id="b5c-s504-abandoned", mode="retry_gap", concurrency=1,
++                          max_calls=10, window_seconds=600, reserve_seconds=45,
++                          review_min_gap_s=0.03, store_min_gap_s=0.04)
++        folder = self.root / "s504-abandoned"
++        L.create(folder, start, mono0, config=cfg)
++        db = L.connect(folder)
++        try:
++            with db:
++                L.add_sample(db, "retry_gap", [801, 802], target_stages=["html"])
++            worker = L.worker_start(db, start)
++            ready, _wait, pending = L.pick_many(db, start + 5.0, 1)
++            seq = L.reserve(db, ready[0][0], worker, start + 5.0, mono0 + 5.0,
++                            ready[0][1], pending)
++            self.assertEqual(seq, 1)
++            # Process dies before any evidence. Meanwhile the wall clock steps back 2 s.
++        finally:
++            db.close()
++        from steam import verify as V
++        fake_now = start + 3.0
++        with patch.object(V.time, "time", return_value=fake_now):
++            result = V._close_abandoned(folder, COMMIT)
++        # The unsettled in-flight attempt is clamped to its own start; settled/stopped
++        # never precede it, so the closed ledger still verifies after the rollback.
++        self.assertEqual((result["status"], result["changed"], result["attempts"]),
++                         ("TIME", True, 1))
++        self.assertEqual(result["settled"], start + 5.0)
++        self.assertEqual(result["stopped"], P.iso(start + 5.0))
++        target = self.root / "s504-abandoned.zip"
++        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        verified = PACK.verify_bundle(target, reader.sha256)
++        self.addCleanup(verified.close)
++        first = verified.attempts[0]
++        self.assertEqual((first["error"], first["started"], first["finished"]),
++                         ("INTERRUPTED", start + 5.0, start + 5.0))
++        self.assertGreaterEqual(verified.control["stopped"], first["finished"])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_scale_offline.py b/tests/test_scale_offline.py
+index 53d2745..87c277e 100644
+--- a/tests/test_scale_offline.py
++++ b/tests/test_scale_offline.py
+@@ -1700,6 +1700,108 @@ class Stage5BCatalogSnapshotBatchTests(unittest.TestCase):
+         self.assertFalse(target.exists())
+         self.assertFalse(target.with_suffix(".zip.part").exists())
+ 
++    # ------------------------------------------------------------------
++    # S5-03: a polluted catalog ledger is refused before the first dispatch.
++    # ------------------------------------------------------------------
++    def test_s5_03_polluted_catalog_ledger_refused_before_any_transport_call(self):
++        calls = []
++
++        def transport(job, tls, control):
++            calls.append((job["cohort"], job["appid"], job["stage"], job["arg"]))
++            raise AssertionError("transport must never be reached for a polluted ledger")
++
++        def polluted(batch_id, inject):
++            cfg = self.catalog_config(batch_id, max_calls=10)
++            folder, _marker = C.begin_batch(cfg, require_plan=True)
++            db = L.connect(folder)
++            try:
++                with db:
++                    inject(db)
++            finally:
++                db.close()
++            return cfg, folder
++
++        cases = (
++            ("business-sample", "COHORT",
++             lambda db: L.add_sample(db, "shard", [101])),
++            ("retry-gap-sample", "COHORT",
++             lambda db: L.add_sample(db, "retry_gap", [102], target_stages=["html"])),
++            ("business-review-job", "MISSING_OR_EXTRA_JOB",
++             lambda db: L.enqueue(db, "shard", 101, "review", "all")),
++            ("business-detail-job", "MISSING_OR_EXTRA_JOB",
++             lambda db: L.enqueue(db, "bench_c1", 103, "detail", "english")),
++            ("catalog-job-wrong-cohort", "MISSING_OR_EXTRA_JOB",
++             lambda db: db.execute(
++                 "INSERT INTO jobs(cohort,appid,stage,arg) VALUES('shard',0,'catalog','page')")),
++            ("catalog-job-wrong-arg", "MISSING_OR_EXTRA_JOB",
++             lambda db: db.execute(
++                 "INSERT INTO jobs(cohort,appid,stage,arg) VALUES('catalog',0,'catalog','english')")),
++        )
++        for label, code, inject in cases:
++            with self.subTest(case=label):
++                calls.clear()
++                cfg, folder = polluted(f"s5c-cat-{label}", inject)
++                with self.assertRaises(P.Invalid) as caught:
++                    C.run_batch(folder, cfg, transport=transport, hard_timer=False,
++                                verbose=False)
++                self.assertEqual(caught.exception.args[0], code)
++                self.assertEqual(calls, [])
++                db = L.connect(folder, readonly=True)
++                try:
++                    self.assertEqual(db.execute("SELECT count(*) FROM attempts").fetchone()[0], 0)
++                    self.assertEqual(L.head(db)["status"], "NEW")
++                    self.assertIsNone(L.head(db)["stopped"])
++                finally:
++                    db.close()
++
++    def test_s5_03_reserve_rechecks_catalog_task_stage_cohort_and_arg(self):
++        cfg = self.catalog_config("s5c-cat-reserve", max_calls=10)
++        folder, _marker = C.begin_batch(cfg, require_plan=True)
++        db = L.connect(folder)
++        self.addCleanup(db.close)
++        # Inject a queued business job; park the legitimate catalog page behind it.
++        with db:
++            L.enqueue(db, "shard", 101, "review", "all")
++            db.execute("UPDATE jobs SET due=? WHERE stage='catalog'", (time.time() + 3600.0,))
++        worker = L.worker_start(db, time.time())
++        now = time.time()
++        ready, _wait, pending = L.pick_many(db, now, 1)
++        self.assertEqual((ready[0][0]["stage"], ready[0][0]["cohort"],
++                          ready[0][0]["appid"], ready[0][0]["arg"]),
++                         ("review", "shard", 101, "all"))
++        row, gap = ready[0]
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, row, worker, now, time.monotonic(), gap, pending)
++        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
++        # Even a forged caller-supplied job view cannot smuggle the business row through:
++        # reserve re-reads the authoritative jobs row by id.
++        forged = dict(row)
++        forged.update(cohort="catalog", stage="catalog", arg="page", appid=0)
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, forged, worker, now, time.monotonic(), 0.05, pending)
++        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
++        self.assertEqual(L.used(db), 0)
++        self.assertEqual(L.head(db)["last_wall"], L.head(db)["started"])
++        states = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
++        self.assertEqual(states, {"queued": 2})
++        # A catalog job with an invalid arg is refused by the same guard.
++        with db:
++            db.execute("INSERT INTO jobs(cohort,appid,stage,arg) VALUES('catalog',0,'catalog','english')")
++            bad_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
++            bad = dict(db.execute("SELECT * FROM jobs WHERE id=?", (bad_id,)).fetchone())
++        with self.assertRaises(P.Invalid) as caught:
++            L.reserve(db, bad, worker, now, time.monotonic(), 4.0, pending)
++        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
++        # The legitimate catalog page task still reserves normally afterwards.
++        with db:
++            db.execute("DELETE FROM jobs WHERE id=?", (bad_id,))
++            db.execute("UPDATE jobs SET due=0 WHERE stage='catalog'")
++        ready, _wait, pending = L.pick_many(db, now, 1)
++        self.assertEqual((ready[0][0]["stage"], ready[0][0]["cohort"], ready[0][0]["arg"]),
++                         ("catalog", "catalog", "page"))
++        seq = L.reserve(db, ready[0][0], worker, now, time.monotonic(), ready[0][1], pending)
++        self.assertEqual(seq, 1)
++
+     def test_catalog_snapshot_real_scheduler_reaches_natural_done(self):
+         cfg = self.catalog_config("b5b-cat-real", max_calls=10)
+         folder, marker = C.begin_batch(cfg, require_plan=True)
+@@ -1865,5 +1967,162 @@ class Stage5BCatalogSnapshotBatchTests(unittest.TestCase):
+         self.assertTrue(solo_rebuilt["byte_identical"])
+ 
+ 
++class Stage5CSpaceSidecarTests(unittest.TestCase):
++    """S5-06: legal archive names containing spaces round-trip through sidecars."""
++
++    def setUp(self):
++        scratch = L.BASE / "_scratch"
++        scratch.mkdir(exist_ok=True)
++        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++        self.area_patch = patch.object(L, "AREA", self.root / "steam-synthetic-base")
++        self.area_patch.start()
++        self.addCleanup(self.area_patch.stop)
++
++    def cli_args(self, **overrides):
++        base = dict(
++            command="metrics-shard", plan=None, catalog=None, db=None, gap_filter=None,
++            batch_id=None, retry_batch_id=None, out_dir=None, seeds=None, size=None,
++            exclude_s1=False, prefix=None, shard_size=None, cohort=None, archive_sha=None,
++            s1_baseline=False, archives=None, archive_list=None, ledger=None, target=None,
++            manifest_sha=None, shard_id=None, shard_index=None, shard_total=None, index=None,
++            shard_limit=None)
++        base.update(overrides)
++        return SimpleNamespace(**base)
++
++    def sealed_ledger(self, batch_id, start, cohorts, respond):
++        cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id=batch_id))
++        folder = self.root / f"ledger-{batch_id}"
++        L.create(folder, start, 0.0, config=cfg)
++        db = L.connect(folder)
++        try:
++            with db:
++                for cohort, ids in cohorts:
++                    L.add_sample(db, cohort, ids)
++        finally:
++            db.close()
++        self.assertEqual(simulate(folder, cfg, respond), "DONE")
++        return folder
++
++    def test_s5_06_space_archive_names_round_trip_seal_metrics_and_archive_list(self):
++        shards = self.root / "归档 shards"
++        shards.mkdir()
++        zip1 = shards / "batch 01.zip"
++        folder1 = self.sealed_ledger("b5c-space-01", E1,
++                                     [("bench_c1", [900001, 900002, 900003])],
++                                     respond_fixture01)
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            sealed1 = V.series_check(self.cli_args(command="seal-shard",
++                                                   ledger=str(folder1), target=str(zip1)))
++        sha1 = B.file_sha(zip1)
++        self.assertEqual((sealed1["archive"], sealed1["sha256"], sealed1["batch_id"]),
++                         (str(zip1), sha1, "b5c-space-01"))
++        side1 = zip1.with_name(zip1.name + ".sha256")
++        self.assertTrue(side1.is_file())
++        self.assertEqual(side1.read_bytes(), f"{sha1}  batch 01.zip\n".encode("utf-8"))
++        # open_v2_archive reads its own sidecar; the space inside the full file name stays.
++        reader = V.open_v2_archive(zip1)
++        self.addCleanup(reader.close)
++        self.assertEqual((reader.sha256, reader.batch_id, reader.mode),
++                         (sha1, "b5c-space-01", "bench"))
++        self.assertEqual(len(reader.attempts), sealed1["attempts"])
++        # metrics-shard resolves the same sidecar when no pinned digest is passed.
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            metrics = V.series_check(self.cli_args(command="metrics-shard",
++                                                   archives=[str(zip1)]))
++        self.assertEqual((metrics["archive_sha256"], metrics["batch_id"], metrics["mode"]),
++                         (sha1, "b5c-space-01", "bench"))
++        self.assertEqual(metrics["concurrency"]["attempts"], len(reader.attempts))
++        # Second archive with a space in its name, later period.
++        zip2 = shards / "batch 02.zip"
++        folder2 = self.sealed_ledger("b5c-space-02", E2, [("bench_c1", [900004])],
++                                     respond_fixture02)
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            sealed2 = V.series_check(self.cli_args(command="seal-shard",
++                                                   ledger=str(folder2), target=str(zip2)))
++        sha2 = B.file_sha(zip2)
++        self.assertEqual(sealed2["sha256"], sha2)
++        self.assertEqual((zip2.with_name(zip2.name + ".sha256")).read_bytes(),
++                         f"{sha2}  batch 02.zip\n".encode("utf-8"))
++        # archive-list with relative paths containing spaces, comments and blank lines.
++        listing = shards / "archives list.txt"
++        listing.write_text("# ordered shards with spaces in names\n\nbatch 01.zip\n"
++                           "batch 02.zip\n", encoding="utf-8")
++        self.assertEqual(V.read_archive_list(listing), [str(zip1), str(zip2)])
++        series_target = self.root / "space-series"
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            built = V.series_check(self.cli_args(command="build-series",
++                                                 archive_list=str(listing),
++                                                 target=str(series_target)))
++            audited = V.series_check(self.cli_args(command="audit-series",
++                                                   archive_list=str(listing),
++                                                   target=str(series_target)))
++        self.assertEqual([b["batch_id"] for b in built["included_batches"]],
++                         ["b5c-space-01", "b5c-space-02"])
++        self.assertEqual([b["archive_sha256"] for b in built["included_batches"]],
++                         [sha1, sha2])
++        self.assertEqual(audited["series_id"], built["series_id"])
++        self.assertEqual(sorted(b["batch_id"] for b in audited["included_batches"]),
++                         ["b5c-space-01", "b5c-space-02"])
++        # A wrong name that merely differs inside its spaces is still rejected.
++        wrong = shards / "batch wrong.zip"
++        wrong.write_bytes(zip1.read_bytes())
++        wrong.with_name(wrong.name + ".sha256").write_text(
++            f"{sha1}  batch 01.zip\n", encoding="utf-8", newline="\n")
++        with self.assertRaises(P.Invalid) as caught:
++            V.open_v2_archive(wrong)
++        self.assertEqual(caught.exception.args[0], "DETACHED_HASH")
++
++    def test_s5_06_malformed_or_misencoded_sidecar_is_detached_hash(self):
++        folder = self.sealed_ledger("b5c-space-bad", E1, [("bench_c1", [900001])],
++                                    respond_fixture01)
++        zip_path = self.root / "plain.zip"
++        with patch.object(V, "worktree_head", return_value=COMMIT):
++            sealed = V.series_check(self.cli_args(command="seal-shard",
++                                                  ledger=str(folder), target=str(zip_path)))
++        sha = sealed["sha256"]
++        side = zip_path.with_name(zip_path.name + ".sha256")
++        self.assertEqual(side.read_bytes(), f"{sha}  plain.zip\n".encode("utf-8"))
++
++        def write_side(data):
++            side.chmod(0o666)
++            side.write_bytes(data)
++
++        good = V.open_v2_archive(zip_path)
++        self.addCleanup(good.close)
++        self.assertEqual((good.sha256, good.batch_id), (sha, "b5c-space-bad"))
++        # A sidecar without a trailing newline follows the same convention.
++        write_side(f"{sha}  plain.zip".encode("utf-8"))
++        bare = V.open_v2_archive(zip_path)
++        self.addCleanup(bare.close)
++        self.assertEqual(bare.sha256, sha)
++        bad_cases = (
++            ("non-utf8", b"\xff\xfe\x00" + f"{sha}  plain.zip\n".encode("utf-8")),
++            ("single-space-separator", f"{sha} plain.zip\n".encode("utf-8")),
++            ("uppercase-digest", f"{sha.upper()}  plain.zip\n".encode("utf-8")),
++            ("short-digest", f"{sha[:-1]}  plain.zip\n".encode("utf-8")),
++            ("missing-name", f"{sha}  \n".encode("utf-8")),
++            ("wrong-name", f"{sha}  someone else.zip\n".encode("utf-8")),
++            ("extra-newline", f"{sha}  plain.zip\n\n".encode("utf-8")),
++            ("crlf", f"{sha}  plain.zip\r\n".encode("utf-8")),
++            ("empty-file", b""),
++        )
++        for label, data in bad_cases:
++            with self.subTest(case=label):
++                write_side(data)
++                with self.assertRaises(P.Invalid) as caught:
++                    V.open_v2_archive(zip_path)
++                self.assertEqual(caught.exception.args[0], "DETACHED_HASH")
++        # A missing sidecar keeps its own distinct code; an explicit digest needs none.
++        side.unlink()
++        with self.assertRaises(P.Invalid) as caught:
++            V.open_v2_archive(zip_path)
++        self.assertEqual(caught.exception.args[0], "ARCHIVE_DIGEST")
++        explicit = V.open_v2_archive(zip_path, sha)
++        self.addCleanup(explicit.close)
++        self.assertEqual(explicit.sha256, sha)
++
++
+ if __name__ == "__main__":
+     unittest.main()
