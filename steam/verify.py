@@ -62,15 +62,23 @@ def open_v2_archive(path, expected=None):
 
     F10.4: a missing sidecar without an explicit digest is rejected (``ARCHIVE_DIGEST``)
     instead of silently hashing the archive against itself.
+    S5-06: the sidecar is parsed with the sealing-side convention
+    ``package.parse_sidecar``: ``<64 lowercase hex>`` + two spaces + the complete file
+    name, internal spaces preserved. Non-UTF-8 bytes or any other layout raise
+    ``DETACHED_HASH`` like a name mismatch.
     """
     path = Path(path)
     P.require(path.is_file(), "ARCHIVE_MISSING")
     if expected is None:
         side = path.with_name(path.name + ".sha256")
         P.require(side.is_file(), "ARCHIVE_DIGEST")
-        parts = side.read_text(encoding="utf-8").split()
-        P.require(len(parts) == 2 and parts[1] == path.name, "DETACHED_HASH")
-        expected = parts[0]
+        try:
+            data = side.read_bytes()
+        except OSError:
+            raise P.Invalid("ARCHIVE_DIGEST") from None
+        side_sha, side_name = B.parse_sidecar(data)
+        P.require(side_name == path.name, "DETACHED_HASH")
+        expected = side_sha
     P.require(isinstance(expected, str) and bool(re.fullmatch("[0-9a-f]{64}", expected)),
               "ARCHIVE_HASH")
     return B.verify_bundle(path, expected)
@@ -127,11 +135,30 @@ def _incremental_shard_meta(plan):
     return item
 
 
+def _plan_targets(plans, out_dir):
+    """S5-05: resolve and preflight every target path before the first write."""
+    folder = Path(out_dir)
+    paths = [folder / f"{plan.batch_id}.json" for plan in plans]
+    names = [path.name for path in paths]
+    P.require(len(names) == len(set(names)), "BATCH_CONFLICT")
+    for path in paths:
+        P.require(not path.exists(), "PLAN_EXISTS")
+    return paths
+
+
 def _write_plan(plan, out_dir):
-    path = Path(out_dir) / f"{plan.batch_id}.json"
-    P.require(not path.exists(), "PLAN_EXISTS")
+    path = _plan_targets([plan], out_dir)[0]
     plan.write(path)
     return str(path)
+
+
+def _write_plans(plans, out_dir):
+    """Preflight all targets, then write each plan once; nothing is written on conflict."""
+    plans = list(plans)
+    paths = _plan_targets(plans, out_dir)
+    for plan, path in zip(plans, paths):
+        plan.write(path)
+    return [str(path) for path in paths]
 
 
 def _inspect_plan(path):
@@ -227,15 +254,17 @@ def _plan_command(args, commit):
         plans = PLAN.plan_ladder_shards(ids, specs,
                                         batch_prefix=getattr(args, "prefix", None) or "ladder")
         entries = []
-        for plan in plans:
+        # S5-05: preflight every target path before the first plan file is written.
+        written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
+        for plan, path in zip(plans, written):
             item = _plan_meta(plan)
             doc = plan.document
             item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"],
                         shard_index=doc["shard_index"], shard_total=doc["shard_total"],
                         shard_size=doc["shard_size"], ladder_index=doc["ladder_index"],
                         ladder_upper_fraction=doc["ladder_upper_fraction"])
-            if args.out_dir:
-                item["path"] = _write_plan(plan, args.out_dir)
+            if path is not None:
+                item["path"] = path
             entries.append(item)
         return dict(kind="ladder-shards", shard_total=len(plans), catalog_total=len(ids),
                     plans=entries, script_commit=commit)
@@ -250,26 +279,36 @@ def _plan_command(args, commit):
             args.db, ids, batch_id=args.batch_id or "incremental",
             retry_batch_id=args.retry_batch_id, gap_filter=gap_filter,
             cohort=cohort, shard_size=args.shard_size)
+        # S5-05: collect every plan of this pass (sub-plans, combined plan, retry_gap)
+        # and preflight all target paths before writing the first file.
+        to_write = list(result.shards)
+        if result.incremental is not None:
+            to_write.append(result.incremental)
+        if result.retry_gap is not None:
+            to_write.append(result.retry_gap)
+        written = {}
+        if args.out_dir:
+            P.require(bool(to_write), "NO_PLANS")
+            for plan, path in zip(to_write, _write_plans(to_write, args.out_dir)):
+                written[plan.batch_id] = path
         payload = dict(kind="incremental", counts=dict(result.counts), source=dict(result.source),
                        excluded=len(result.excluded), unclassified=len(result.unclassified),
                        absent_from_catalog=len(result.absent_from_catalog),
                        incremental=None, retry_gap=None, script_commit=commit)
         if result.shards:
             payload["shards"] = [dict(_incremental_shard_meta(plan),
-                                      **({"path": _write_plan(plan, args.out_dir)}
+                                      **({"path": written[plan.batch_id]}
                                          if args.out_dir else {}))
                                  for plan in result.shards]
         if args.out_dir:
-            P.require(result.incremental is not None or result.retry_gap is not None
-                      or bool(result.shards), "NO_PLANS")
             if result.incremental is not None:
                 payload["incremental"] = dict(
                     _plan_meta(result.incremental),
-                    path=_write_plan(result.incremental, args.out_dir))
+                    path=written[result.incremental.batch_id])
             if result.retry_gap is not None:
                 payload["retry_gap"] = dict(
                     _plan_meta(result.retry_gap),
-                    path=_write_plan(result.retry_gap, args.out_dir))
+                    path=written[result.retry_gap.batch_id])
         return payload
     if args.seeds:
         P.require(args.size is not None, "SIZE_REQUIRED")
@@ -280,22 +319,24 @@ def _plan_command(args, commit):
         plans = PLAN.plan_benchmark_cohorts(
             ids, seeds, args.size, exclude_s1=bool(args.exclude_s1),
             batch_prefix=args.prefix or "bench")
+        written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
         entries = []
-        for plan in plans:
+        for plan, path in zip(plans, written):
             item = _plan_meta(plan)
-            if args.out_dir:
-                item["path"] = _write_plan(plan, args.out_dir)
+            if path is not None:
+                item["path"] = path
             entries.append(item)
         return dict(kind="bench", plans=entries, script_commit=commit)
     P.require(args.shard_size is not None, "SHARD_SIZE_REQUIRED")
     plans = PLAN.plan_full_shards(ids, args.shard_size, batch_prefix=args.prefix or "full")
+    written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
     entries = []
-    for plan in plans:
+    for plan, path in zip(plans, written):
         item = _plan_meta(plan)
         doc = plan.document
         item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"])
-        if args.out_dir:
-            item["path"] = _write_plan(plan, args.out_dir)
+        if path is not None:
+            item["path"] = path
         entries.append(item)
     return dict(kind="full-shards", shard_total=len(plans), catalog_total=len(ids),
                 plans=entries, script_commit=commit)

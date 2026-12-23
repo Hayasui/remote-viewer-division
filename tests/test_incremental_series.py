@@ -145,6 +145,32 @@ class FakeBundle:
         return self.bodies[attempt["artifact"]]
 
 
+def merged_bundle(batch, app_ids, at_epoch=E1):
+    """One synthetic bundle carrying several sampled AppIDs (one observation each)."""
+    class Combined:
+        pass
+
+    combined = Combined()
+    sources = [FakeBundle(batch, appid, at_epoch) for appid in app_ids]
+    combined.control = dict(sources[0].control)
+    combined.manifest = dict(sources[0].manifest)
+    combined.sha256 = sources[0].sha256
+    combined.catalog = {}
+    combined.jobs, combined.attempts, combined.bodies = [], [], {}
+    for source in sources:
+        offset = len(combined.jobs)
+        for job in source.jobs:
+            combined.jobs.append(dict(job, id=job["id"] + offset))
+        for attempt in source.attempts:
+            seq = attempt["seq"] + offset
+            artifact = f"raw/{seq:06d}.body"
+            combined.attempts.append(dict(attempt, seq=seq, job=attempt["job"] + offset,
+                                          artifact=artifact))
+            combined.bodies[artifact] = source.bodies[attempt["artifact"]]
+    combined.body = lambda attempt: combined.bodies[attempt["artifact"]]
+    return combined
+
+
 class IncrementalSamples(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
@@ -767,6 +793,87 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(spy.call_count, 1)
         self.assertEqual({h["appid"] for h in M.locate(self.db, "farm")},
                          {900101, 900102, 900103})
+
+    # ------------------------------------------------------------------
+    # S5-02: a replay onto an already registered, partially applied batch must
+    # still roll the whole shard back on a later failure.
+    # ------------------------------------------------------------------
+    TABLES = ("batches", "requests", "observations", "registry", "admissions", "details",
+              "reviews", "texts", "tags", "stage_status", "aliases", "companies",
+              "classifications")
+
+    def dump(self):
+        return {table: sorted(tuple(row) for row in self.db.execute(
+            f"SELECT * FROM {table}")) for table in self.TABLES}
+
+    def test_s5_02_registered_partial_replay_failure_rolls_back_whole_shard(self):
+        bundle = merged_bundle("series-s502", [900131, 900132, 900133])
+        stream = M.observations(bundle)
+        self.assertEqual([obs.appid for obs in stream], [900131, 900132, 900133])
+        # Pre-commit the registration and only the first of the three observations.
+        with self.db:
+            self.assertTrue(M.register(self.db, bundle))
+        self.assertTrue(M.apply(self.db, stream[0]))
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.one("SELECT count(*) FROM observations"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM registry"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (1,))
+        # Registration stores the request rows of the whole 3-AppID bundle: 3 x 5.
+        self.assertEqual(self.one("SELECT count(*) FROM requests"), (15,))
+        # A real database constraint makes the third observation's write fail.
+        with self.db:
+            self.db.execute("""CREATE TRIGGER s502_block_third BEFORE INSERT ON observations
+                               WHEN NEW.appid=900133
+                               BEGIN SELECT RAISE(ABORT,'S502_INJECTED'); END""")
+        before = self.dump()
+        with self.assertRaises(sqlite3.IntegrityError) as caught:
+            M.apply_bundle(self.db, bundle, reindex_after=False)
+        self.assertIn("S502_INJECTED", str(caught.exception))
+        # Nothing from the second observation survives; the previously committed
+        # registration and first observation are intact and untouched.
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.one("SELECT count(*) FROM observations"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM registry"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM requests"), (15,))
+        self.assertEqual(self.one("SELECT count(*) FROM batches"), (1,))
+        self.assertEqual(self.one("SELECT group_concat(appid) FROM registry"), ("900131",))
+        self.assertEqual(self.one("SELECT group_concat(appid) FROM admissions"), ("900131",))
+        self.assertEqual(self.one("SELECT count(*) FROM texts"), (3,))
+        self.assertEqual(self.one("SELECT group_concat(DISTINCT appid) FROM texts"),
+                         ("900131",))
+        # With the injected fault removed the same call finishes the remaining two.
+        with self.db:
+            self.db.execute("DROP TRIGGER s502_block_third")
+        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=False), 2)
+        self.assertEqual(self.one("SELECT count(*) FROM observations"), (3,))
+        self.assertEqual(self.one("SELECT count(*) FROM registry"), (3,))
+        self.assertEqual(self.one("SELECT count(*) FROM admissions"), (3,))
+        self.assertEqual(self.one("SELECT count(*) FROM batches"), (1,))
+        before = self.dump()
+        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=False), 0)
+        self.assertEqual(self.dump(), before)
+
+    def test_s5_02_reindex_refresh_is_inside_the_whole_call_transaction(self):
+        bundle = merged_bundle("series-s502r", [900141, 900142])
+        with patch.object(M, "reindex", side_effect=Invalid("FTS_FAIL")):
+            with self.assertRaises(Invalid) as caught:
+                M.apply_bundle(self.db, bundle, reindex_after=True)
+        self.assertEqual(caught.exception.args[0], "FTS_FAIL")
+        self.assertFalse(self.db.in_transaction)
+        # Registration, every observation and the FTS refresh share one boundary: a
+        # failure in the refresh leaves no applied rows behind.
+        for table in ("batches", "requests", "observations", "registry", "admissions",
+                      "texts", "reviews", "tags", "game_fts"):
+            self.assertEqual(self.one(f"SELECT count(*) FROM {table}"), (0,), table)
+        # Without the injected refresh failure the same call completes and indexes.
+        self.assertEqual(M.apply_bundle(self.db, bundle, reindex_after=True), 2)
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(self.one("SELECT count(*) FROM observations"), (2,))
+        self.assertEqual(self.one("SELECT count(*) FROM game_fts"), (2,))
+        self.assertEqual({hit["appid"] for hit in M.locate(self.db, "farm")},
+                         {900141, 900142})
 
 
 class PlannerTests(unittest.TestCase):

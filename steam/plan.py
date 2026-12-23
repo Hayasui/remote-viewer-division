@@ -360,6 +360,12 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
       it is directly accepted by ``collect.load_plan`` and ``seal_shard``.  The ordered
       chunks are returned in ``shards`` (update, then rescan, then new); ``incremental``
       is then ``None`` so one request never emits both a combined and a sliced plan.
+
+    S5-05: after generation every emitted plan (combined plan, all sliced sub-plans and
+    the optional ``retry_gap`` plan) must have a pairwise distinct ``batch_id``. A
+    custom ``retry_batch_id`` that collides with a sliced sub-plan id such as
+    ``<batch_id>-update-001`` (or with the combined plan id) raises ``BATCH_CONFLICT``
+    and no plan is returned.
     """
     base_batch = _batch_id(batch_id)
     if cohort is not None:
@@ -491,6 +497,14 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
             items=list(cohorts["retry_gap"]),
         )
         retry_gap = _plan(document)
+    # S5-05: every plan emitted by one planning pass (combined plan, all sliced
+    # sub-plans and the optional retry_gap plan) must carry a distinct batch_id. A
+    # custom retry_batch_id can otherwise collide with a sliced sub-plan id such as
+    # "<batch_id>-update-001"; refuse the whole pass before any plan is returned/written.
+    emitted = ([incremental] if incremental is not None else []) + list(shards) + (
+        [retry_gap] if retry_gap is not None else [])
+    batch_ids = [plan.batch_id for plan in emitted]
+    P.require(len(batch_ids) == len(set(batch_ids)), "BATCH_CONFLICT")
     return IncrementalPlan(cohorts=cohorts, excluded=tuple(excluded),
                            unclassified=tuple(unclassified),
                            absent_from_catalog=tuple(absent), overlaps=overlaps,

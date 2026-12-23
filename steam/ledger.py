@@ -36,10 +36,16 @@ WINDOW = 3600
 RESERVE = 40
 INTERRUPT_AT = 100
 # F10.4: production (v2) ledgers tolerate small NTP wall-clock step-backs of up to this
-# many seconds and are governed by the monotonic window. Only a significant rollback
-# (wall earlier than last_wall by more than this tolerance) closes the batch as CLOCK.
+# many seconds; S5-01: the effective remaining time is always
+# min(deadline - wall, window_s - (mono - mono0)) so the absolute authorization deadline
+# still caps the monotonic window. Only a significant rollback (wall earlier than
+# last_wall by more than this tolerance) closes the batch as CLOCK.
 # Legacy S1-local ledgers keep their original 1 ms tolerance unchanged.
 CLOCK_TOLERANCE = 5.0
+# S5-04: an in-flight v2 attempt whose completion wall clock reads earlier than its own
+# reserved start is never stored as normal success evidence; it is settled as a
+# zero-length abnormal error record and the batch halts as CLOCK.
+CLOCK_INVERSION = "CLOCK_INVERSION"
 CLOSED = ("DONE", "TIME", "COUNT", "BLOCKED", "CHECK", "CLOCK")
 CATALOG_GAP = 4.0
 BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
@@ -319,11 +325,13 @@ def left(control, wall, mono):
         if wall < control["last_wall"] - .001 or mono < control["mono"]:
             return -1
         return min(control["deadline"] - wall, WINDOW - (mono - control["mono"]))
-    # F10.4 production ledger: tolerate small wall step-backs; the monotonic window
-    # governs the remaining run time so wall adjustments neither extend nor shorten it.
+    # F10.4/S5-01 production ledger: tolerate small wall step-backs, but the effective
+    # remaining time is the smaller of the absolute wall deadline remainder (which
+    # carries any valid_until truncation of the window) and the monotonic remainder.
+    # Scheduler, reserve, the send-time pre-check and the hard timer all use this value.
     if wall < control["last_wall"] - CLOCK_TOLERANCE or mono < control["mono"]:
         return -1
-    return window - (mono - control["mono"])
+    return min(control["deadline"] - wall, window - (mono - control["mono"]))
 
 
 def check_limits(db, now, mono):
@@ -337,11 +345,12 @@ def check_limits(db, now, mono):
     if used(db) >= max_calls:
         return "COUNT"
     if is_v2(db):
-        # F10.4: only a significant wall rollback (> CLOCK_TOLERANCE) or a backward
-        # monotonic clock triggers CLOCK; the window is controlled monotonically.
+        # F10.4/S5-01: only a significant wall rollback (> CLOCK_TOLERANCE) or a backward
+        # monotonic clock triggers CLOCK. Remaining time is the smaller of the absolute
+        # deadline remainder and the monotonic window remainder.
         if now < c["last_wall"] - CLOCK_TOLERANCE or mono < c["mono"]:
             return "CLOCK"
-        remaining = window_s - (mono - c["mono"])
+        remaining = min(c["deadline"] - now, window_s - (mono - c["mono"]))
     else:
         if now < c["last_wall"] - .001 or mono < c["mono"]:
             return "CLOCK"
@@ -712,6 +721,49 @@ def pick_many(db, now, slots):
     return ready, wait, pending
 
 
+CATALOG_ARGS = ("page", "tail")
+
+
+def valid_catalog_job(cohort, appid, stage, arg):
+    """S5-03: the only task shape a catalog snapshot ledger may hold."""
+    return (cohort == "catalog" and stage == "catalog" and
+            isinstance(arg, str) and arg in CATALOG_ARGS and
+            _is_int(appid) and appid >= 0)
+
+
+def require_catalog_only(db):
+    """S5-03: refuse a catalog snapshot ledger polluted with business work.
+
+    A catalog batch is plan-less with zero samples and only catalog jobs. Checked by
+    ``collect.run_batch`` under the exclusive lock after the configuration check and
+    before the first dispatch: any sample row refuses with ``COHORT``; any job that is
+    not a legal catalog task (stage ``catalog``, cohort ``catalog``, arg ``page`` or
+    ``tail``, non-negative integer AppID) refuses with ``MISSING_OR_EXTRA_JOB``.
+    """
+    require(is_v2(db), "LEDGER_VERSION")
+    require(db.execute("SELECT 1 FROM sample LIMIT 1").fetchone() is None, "COHORT")
+    for row in db.execute("SELECT cohort,appid,stage,arg FROM jobs"):
+        require(valid_catalog_job(row["cohort"], row["appid"], row["stage"], row["arg"]),
+                "MISSING_OR_EXTRA_JOB")
+    return True
+
+
+def dispatch_floor(control, worker_started):
+    """S5-04: earliest wall instant an attempt may record as ``started``.
+
+    ``last_wall`` is kept as a high-water mark of every recorded start/finish. Dispatch
+    waits until the wall clock is at or after the batch start, the current worker start
+    and that high-water mark, so wall intervals stay ordered and never overlap beyond
+    the configured concurrency after a tolerated step-back.
+    """
+    floor = control["started"]
+    if control["last_wall"] > floor:
+        floor = control["last_wall"]
+    if worker_started is not None and worker_started > floor:
+        floor = worker_started
+    return floor
+
+
 def reserve(db, job, worker, now, mono, gap, pending):
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -731,7 +783,17 @@ def reserve(db, job, worker, now, mono, gap, pending):
             db.execute("UPDATE control SET last_wall=?", (now,))
             return seq
         c = head(db)
-        stage = job["stage"]
+        # S5-03/S5-04: act on the authoritative jobs row, never on a caller view alone.
+        current = db.execute("SELECT * FROM jobs WHERE id=?", (job["id"],)).fetchone()
+        require(current is not None, "ALREADY_CLAIMED")
+        stage = current["stage"]
+        if c["mode"] == "catalog":
+            require(valid_catalog_job(current["cohort"], current["appid"], stage,
+                                      current["arg"]), "MISSING_OR_EXTRA_JOB")
+        worker_row = db.execute("SELECT started FROM workers WHERE id=?",
+                                (worker,)).fetchone()
+        require(worker_row is not None, "WORKER_ID")
+        require(now >= dispatch_floor(c, worker_row["started"]), "CLOCK")
         expected_gap = gap_v2(stage, c)
         require(isinstance(gap, (int, float)) and
                 abs(float(gap) - expected_gap) <= 1e-9, "GAP_MISMATCH")
@@ -749,16 +811,17 @@ def reserve(db, job, worker, now, mono, gap, pending):
         seq = used(db) + 1
         require(seq <= c["max_calls"], "COUNT")
         cur = db.execute("""UPDATE jobs SET state='flying' WHERE id=? AND
-                            state IN ('queued','wait') AND due <= ?""", (job["id"], now))
+                            state IN ('queued','wait') AND due <= ?""", (current["id"], now))
         require(cur.rowcount == 1, "ALREADY_CLAIMED")
         db.execute("""INSERT INTO attempts(seq,job,worker,try_no,started,gap,pending)
                      VALUES(?,?,?,?,?,?,?)""",
-                   (seq, job["id"], worker, 2 if job["state"] == "wait" else 1,
+                   (seq, current["id"], worker, 2 if current["state"] == "wait" else 1,
                     now, expected_gap, pending))
         db.execute("""UPDATE lane_state SET count=count+1,last_started=? WHERE lane=?""",
                    (now, lane_name))
-        db.execute("UPDATE control SET last_wall=?,pending=pending-1 WHERE singleton=1",
-                   (now,))
+        # S5-04: last_wall is a high-water mark and is never lowered by a dispatch.
+        db.execute("""UPDATE control SET last_wall=max(last_wall,?),
+                      pending=pending-1 WHERE singleton=1""", (now,))
         return seq
 
 
@@ -801,6 +864,15 @@ def finish(db, folder, ev):
         require(row is not None and row["finished"] is None, "DUPLICATE_FINISH")
         job = db.execute("SELECT * FROM jobs WHERE id=?", (row["job"],)).fetchone()
         require(job["state"] == "flying", "BAD_JOB_STATE")
+        if is_v2(db):
+            # S5-04: never commit an evidence record whose completion precedes its own
+            # reserved start or the batch start. collect.attempt() already settles such
+            # an in-flight inversion as a zero-length CLOCK_INVERSION error record; any
+            # other inverted event is refused here before anything is written.
+            control = head(db)
+            require(type(ev["finished"]) in (int, float) and
+                    ev["finished"] >= row["started"] and
+                    ev["finished"] >= control["started"], "TIME_ORDER")
         db.execute("""UPDATE attempts SET finished=:finished,http=:http,error=:error,
                      retry_after=:retry_after,wire_bytes=:wire_bytes,wire_sha=:wire_sha,
                      artifact=:artifact,bytes=:bytes,sha256=:sha256 WHERE seq=:seq""", ev)
@@ -844,6 +916,12 @@ def halt_reason(db):
         LIMIT 1""", BLOCK_ERRORS).fetchone()
     if blocked:
         return "BLOCKED"
+    # S5-04: an in-flight completion stamped earlier than its own start is an abnormal
+    # evidence-ordering record, never a normal success; the batch halts as CLOCK.
+    inverted = db.execute("SELECT 1 FROM trace WHERE error=? LIMIT 1",
+                          (CLOCK_INVERSION,)).fetchone()
+    if inverted is not None:
+        return "CLOCK"
     # Catalog faults keep their own rule: a failed second catalog attempt is fatal.
     cat = db.execute("""SELECT error,try_no FROM trace WHERE finished IS NOT NULL
                         AND stage='catalog' ORDER BY finished DESC, seq DESC LIMIT 1""").fetchone()
@@ -942,7 +1020,11 @@ def restore(db, folder, now):
 
 def worker_start(db, now):
     with db:
-        require(head(db)["status"] not in CLOSED, "CLOSED")
+        c = head(db)
+        require(c["status"] not in CLOSED, "CLOSED")
+        if is_v2(db) and now < c["started"]:
+            # S5-04: a worker never records a start earlier than the batch start.
+            now = c["started"]
         db.execute("UPDATE workers SET outcome='ABNORMAL' WHERE outcome IS NULL")
         worker = db.execute("INSERT INTO workers(pid,started,start_used) VALUES(?,?,?)",
                             (os.getpid(), now, used(db))).lastrowid
@@ -952,6 +1034,17 @@ def worker_start(db, now):
 
 def worker_stop(db, worker, outcome, now, reason=None):
     with db:
+        if is_v2(db):
+            # S5-04: the end of a worker and the batch stop instant may not precede the
+            # worker start or any evidence timestamp (last_wall is the high-water mark of
+            # every recorded start and finish). A wall clock that stepped back while the
+            # worker was running is clamped up to that mark so the ledger stays verifiable.
+            c = head(db)
+            row = db.execute("SELECT started FROM workers WHERE id=?", (worker,)).fetchone()
+            require(row is not None, "WORKER_ID")
+            low = max(row["started"], c["started"], c["last_wall"])
+            if now < low:
+                now = low
         db.execute("UPDATE workers SET ended=?,end_used=?,outcome=? WHERE id=?",
                    (now, used(db), outcome, worker))
         db.execute("""UPDATE control SET status=?,stopped=?,reason=?,

@@ -1700,6 +1700,108 @@ class Stage5BCatalogSnapshotBatchTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertFalse(target.with_suffix(".zip.part").exists())
 
+    # ------------------------------------------------------------------
+    # S5-03: a polluted catalog ledger is refused before the first dispatch.
+    # ------------------------------------------------------------------
+    def test_s5_03_polluted_catalog_ledger_refused_before_any_transport_call(self):
+        calls = []
+
+        def transport(job, tls, control):
+            calls.append((job["cohort"], job["appid"], job["stage"], job["arg"]))
+            raise AssertionError("transport must never be reached for a polluted ledger")
+
+        def polluted(batch_id, inject):
+            cfg = self.catalog_config(batch_id, max_calls=10)
+            folder, _marker = C.begin_batch(cfg, require_plan=True)
+            db = L.connect(folder)
+            try:
+                with db:
+                    inject(db)
+            finally:
+                db.close()
+            return cfg, folder
+
+        cases = (
+            ("business-sample", "COHORT",
+             lambda db: L.add_sample(db, "shard", [101])),
+            ("retry-gap-sample", "COHORT",
+             lambda db: L.add_sample(db, "retry_gap", [102], target_stages=["html"])),
+            ("business-review-job", "MISSING_OR_EXTRA_JOB",
+             lambda db: L.enqueue(db, "shard", 101, "review", "all")),
+            ("business-detail-job", "MISSING_OR_EXTRA_JOB",
+             lambda db: L.enqueue(db, "bench_c1", 103, "detail", "english")),
+            ("catalog-job-wrong-cohort", "MISSING_OR_EXTRA_JOB",
+             lambda db: db.execute(
+                 "INSERT INTO jobs(cohort,appid,stage,arg) VALUES('shard',0,'catalog','page')")),
+            ("catalog-job-wrong-arg", "MISSING_OR_EXTRA_JOB",
+             lambda db: db.execute(
+                 "INSERT INTO jobs(cohort,appid,stage,arg) VALUES('catalog',0,'catalog','english')")),
+        )
+        for label, code, inject in cases:
+            with self.subTest(case=label):
+                calls.clear()
+                cfg, folder = polluted(f"s5c-cat-{label}", inject)
+                with self.assertRaises(P.Invalid) as caught:
+                    C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                                verbose=False)
+                self.assertEqual(caught.exception.args[0], code)
+                self.assertEqual(calls, [])
+                db = L.connect(folder, readonly=True)
+                try:
+                    self.assertEqual(db.execute("SELECT count(*) FROM attempts").fetchone()[0], 0)
+                    self.assertEqual(L.head(db)["status"], "NEW")
+                    self.assertIsNone(L.head(db)["stopped"])
+                finally:
+                    db.close()
+
+    def test_s5_03_reserve_rechecks_catalog_task_stage_cohort_and_arg(self):
+        cfg = self.catalog_config("s5c-cat-reserve", max_calls=10)
+        folder, _marker = C.begin_batch(cfg, require_plan=True)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        # Inject a queued business job; park the legitimate catalog page behind it.
+        with db:
+            L.enqueue(db, "shard", 101, "review", "all")
+            db.execute("UPDATE jobs SET due=? WHERE stage='catalog'", (time.time() + 3600.0,))
+        worker = L.worker_start(db, time.time())
+        now = time.time()
+        ready, _wait, pending = L.pick_many(db, now, 1)
+        self.assertEqual((ready[0][0]["stage"], ready[0][0]["cohort"],
+                          ready[0][0]["appid"], ready[0][0]["arg"]),
+                         ("review", "shard", 101, "all"))
+        row, gap = ready[0]
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, row, worker, now, time.monotonic(), gap, pending)
+        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
+        # Even a forged caller-supplied job view cannot smuggle the business row through:
+        # reserve re-reads the authoritative jobs row by id.
+        forged = dict(row)
+        forged.update(cohort="catalog", stage="catalog", arg="page", appid=0)
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, forged, worker, now, time.monotonic(), 0.05, pending)
+        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
+        self.assertEqual(L.used(db), 0)
+        self.assertEqual(L.head(db)["last_wall"], L.head(db)["started"])
+        states = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
+        self.assertEqual(states, {"queued": 2})
+        # A catalog job with an invalid arg is refused by the same guard.
+        with db:
+            db.execute("INSERT INTO jobs(cohort,appid,stage,arg) VALUES('catalog',0,'catalog','english')")
+            bad_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            bad = dict(db.execute("SELECT * FROM jobs WHERE id=?", (bad_id,)).fetchone())
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, bad, worker, now, time.monotonic(), 4.0, pending)
+        self.assertEqual(caught.exception.args[0], "MISSING_OR_EXTRA_JOB")
+        # The legitimate catalog page task still reserves normally afterwards.
+        with db:
+            db.execute("DELETE FROM jobs WHERE id=?", (bad_id,))
+            db.execute("UPDATE jobs SET due=0 WHERE stage='catalog'")
+        ready, _wait, pending = L.pick_many(db, now, 1)
+        self.assertEqual((ready[0][0]["stage"], ready[0][0]["cohort"], ready[0][0]["arg"]),
+                         ("catalog", "catalog", "page"))
+        seq = L.reserve(db, ready[0][0], worker, now, time.monotonic(), ready[0][1], pending)
+        self.assertEqual(seq, 1)
+
     def test_catalog_snapshot_real_scheduler_reaches_natural_done(self):
         cfg = self.catalog_config("b5b-cat-real", max_calls=10)
         folder, marker = C.begin_batch(cfg, require_plan=True)
@@ -1863,6 +1965,163 @@ class Stage5BCatalogSnapshotBatchTests(unittest.TestCase):
         solo_rebuilt = E.rebuild_series(solo, [cat_reader], solo_manifest)
         self.assertEqual(solo_rebuilt["logical_tables"], len(E.TABLES))
         self.assertTrue(solo_rebuilt["byte_identical"])
+
+
+class Stage5CSpaceSidecarTests(unittest.TestCase):
+    """S5-06: legal archive names containing spaces round-trip through sidecars."""
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.area_patch = patch.object(L, "AREA", self.root / "steam-synthetic-base")
+        self.area_patch.start()
+        self.addCleanup(self.area_patch.stop)
+
+    def cli_args(self, **overrides):
+        base = dict(
+            command="metrics-shard", plan=None, catalog=None, db=None, gap_filter=None,
+            batch_id=None, retry_batch_id=None, out_dir=None, seeds=None, size=None,
+            exclude_s1=False, prefix=None, shard_size=None, cohort=None, archive_sha=None,
+            s1_baseline=False, archives=None, archive_list=None, ledger=None, target=None,
+            manifest_sha=None, shard_id=None, shard_index=None, shard_total=None, index=None,
+            shard_limit=None)
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def sealed_ledger(self, batch_id, start, cohorts, respond):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(batch_id=batch_id))
+        folder = self.root / f"ledger-{batch_id}"
+        L.create(folder, start, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                for cohort, ids in cohorts:
+                    L.add_sample(db, cohort, ids)
+        finally:
+            db.close()
+        self.assertEqual(simulate(folder, cfg, respond), "DONE")
+        return folder
+
+    def test_s5_06_space_archive_names_round_trip_seal_metrics_and_archive_list(self):
+        shards = self.root / "归档 shards"
+        shards.mkdir()
+        zip1 = shards / "batch 01.zip"
+        folder1 = self.sealed_ledger("b5c-space-01", E1,
+                                     [("bench_c1", [900001, 900002, 900003])],
+                                     respond_fixture01)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            sealed1 = V.series_check(self.cli_args(command="seal-shard",
+                                                   ledger=str(folder1), target=str(zip1)))
+        sha1 = B.file_sha(zip1)
+        self.assertEqual((sealed1["archive"], sealed1["sha256"], sealed1["batch_id"]),
+                         (str(zip1), sha1, "b5c-space-01"))
+        side1 = zip1.with_name(zip1.name + ".sha256")
+        self.assertTrue(side1.is_file())
+        self.assertEqual(side1.read_bytes(), f"{sha1}  batch 01.zip\n".encode("utf-8"))
+        # open_v2_archive reads its own sidecar; the space inside the full file name stays.
+        reader = V.open_v2_archive(zip1)
+        self.addCleanup(reader.close)
+        self.assertEqual((reader.sha256, reader.batch_id, reader.mode),
+                         (sha1, "b5c-space-01", "bench"))
+        self.assertEqual(len(reader.attempts), sealed1["attempts"])
+        # metrics-shard resolves the same sidecar when no pinned digest is passed.
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            metrics = V.series_check(self.cli_args(command="metrics-shard",
+                                                   archives=[str(zip1)]))
+        self.assertEqual((metrics["archive_sha256"], metrics["batch_id"], metrics["mode"]),
+                         (sha1, "b5c-space-01", "bench"))
+        self.assertEqual(metrics["concurrency"]["attempts"], len(reader.attempts))
+        # Second archive with a space in its name, later period.
+        zip2 = shards / "batch 02.zip"
+        folder2 = self.sealed_ledger("b5c-space-02", E2, [("bench_c1", [900004])],
+                                     respond_fixture02)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            sealed2 = V.series_check(self.cli_args(command="seal-shard",
+                                                   ledger=str(folder2), target=str(zip2)))
+        sha2 = B.file_sha(zip2)
+        self.assertEqual(sealed2["sha256"], sha2)
+        self.assertEqual((zip2.with_name(zip2.name + ".sha256")).read_bytes(),
+                         f"{sha2}  batch 02.zip\n".encode("utf-8"))
+        # archive-list with relative paths containing spaces, comments and blank lines.
+        listing = shards / "archives list.txt"
+        listing.write_text("# ordered shards with spaces in names\n\nbatch 01.zip\n"
+                           "batch 02.zip\n", encoding="utf-8")
+        self.assertEqual(V.read_archive_list(listing), [str(zip1), str(zip2)])
+        series_target = self.root / "space-series"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            built = V.series_check(self.cli_args(command="build-series",
+                                                 archive_list=str(listing),
+                                                 target=str(series_target)))
+            audited = V.series_check(self.cli_args(command="audit-series",
+                                                   archive_list=str(listing),
+                                                   target=str(series_target)))
+        self.assertEqual([b["batch_id"] for b in built["included_batches"]],
+                         ["b5c-space-01", "b5c-space-02"])
+        self.assertEqual([b["archive_sha256"] for b in built["included_batches"]],
+                         [sha1, sha2])
+        self.assertEqual(audited["series_id"], built["series_id"])
+        self.assertEqual(sorted(b["batch_id"] for b in audited["included_batches"]),
+                         ["b5c-space-01", "b5c-space-02"])
+        # A wrong name that merely differs inside its spaces is still rejected.
+        wrong = shards / "batch wrong.zip"
+        wrong.write_bytes(zip1.read_bytes())
+        wrong.with_name(wrong.name + ".sha256").write_text(
+            f"{sha1}  batch 01.zip\n", encoding="utf-8", newline="\n")
+        with self.assertRaises(P.Invalid) as caught:
+            V.open_v2_archive(wrong)
+        self.assertEqual(caught.exception.args[0], "DETACHED_HASH")
+
+    def test_s5_06_malformed_or_misencoded_sidecar_is_detached_hash(self):
+        folder = self.sealed_ledger("b5c-space-bad", E1, [("bench_c1", [900001])],
+                                    respond_fixture01)
+        zip_path = self.root / "plain.zip"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            sealed = V.series_check(self.cli_args(command="seal-shard",
+                                                  ledger=str(folder), target=str(zip_path)))
+        sha = sealed["sha256"]
+        side = zip_path.with_name(zip_path.name + ".sha256")
+        self.assertEqual(side.read_bytes(), f"{sha}  plain.zip\n".encode("utf-8"))
+
+        def write_side(data):
+            side.chmod(0o666)
+            side.write_bytes(data)
+
+        good = V.open_v2_archive(zip_path)
+        self.addCleanup(good.close)
+        self.assertEqual((good.sha256, good.batch_id), (sha, "b5c-space-bad"))
+        # A sidecar without a trailing newline follows the same convention.
+        write_side(f"{sha}  plain.zip".encode("utf-8"))
+        bare = V.open_v2_archive(zip_path)
+        self.addCleanup(bare.close)
+        self.assertEqual(bare.sha256, sha)
+        bad_cases = (
+            ("non-utf8", b"\xff\xfe\x00" + f"{sha}  plain.zip\n".encode("utf-8")),
+            ("single-space-separator", f"{sha} plain.zip\n".encode("utf-8")),
+            ("uppercase-digest", f"{sha.upper()}  plain.zip\n".encode("utf-8")),
+            ("short-digest", f"{sha[:-1]}  plain.zip\n".encode("utf-8")),
+            ("missing-name", f"{sha}  \n".encode("utf-8")),
+            ("wrong-name", f"{sha}  someone else.zip\n".encode("utf-8")),
+            ("extra-newline", f"{sha}  plain.zip\n\n".encode("utf-8")),
+            ("crlf", f"{sha}  plain.zip\r\n".encode("utf-8")),
+            ("empty-file", b""),
+        )
+        for label, data in bad_cases:
+            with self.subTest(case=label):
+                write_side(data)
+                with self.assertRaises(P.Invalid) as caught:
+                    V.open_v2_archive(zip_path)
+                self.assertEqual(caught.exception.args[0], "DETACHED_HASH")
+        # A missing sidecar keeps its own distinct code; an explicit digest needs none.
+        side.unlink()
+        with self.assertRaises(P.Invalid) as caught:
+            V.open_v2_archive(zip_path)
+        self.assertEqual(caught.exception.args[0], "ARCHIVE_DIGEST")
+        explicit = V.open_v2_archive(zip_path, sha)
+        self.addCleanup(explicit.close)
+        self.assertEqual(explicit.sha256, sha)
 
 
 if __name__ == "__main__":

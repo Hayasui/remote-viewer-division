@@ -20,10 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from steam import batch as B
 from steam import collect as C
 from steam import ledger as L
+from steam import package as PACK
 from steam import protocol as P
 
 VALID_FROM = "2020-01-01T00:00:00Z"
 VALID_UNTIL = "2035-01-01T00:00:00Z"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
 def config_dict(**overrides):
@@ -1133,10 +1135,12 @@ class Stage5ClockToleranceTests(BatchCase):
         # A backward monotonic clock still closes immediately.
         self.assertEqual(L.check_limits(db, 1005.0, 499.9), "CLOCK")
         self.assertEqual(L.left(control, 1005.0, 499.9), -1)
-        # Monotonic elapsed time governs the window: a forward wall jump cannot shorten
-        # the run (wall deadline would leave 27 s; monotonic elapsed 553 s leaves 47 s).
-        self.assertIsNone(L.check_limits(db, 1573.0, 1053.0))
-        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 47.0, places=6)
+        # S5-01: the effective remaining time is min(deadline - wall, window_s - elapsed).
+        # A forward wall jump that leaves only 27 s (monotonic elapsed 553 s would leave
+        # 47 s) is inside the 45 s reserve, so scheduling stops as TIME and left()
+        # reports the smaller wall-deadline value.
+        self.assertEqual(L.check_limits(db, 1573.0, 1053.0), "TIME")
+        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 27.0, places=6)
         # Near the end the monotonic window still stops at TIME (remaining <= reserve).
         self.assertEqual(L.check_limits(db, 1550.0, 1055.0), "TIME")
         self.assertEqual(L.check_limits(db, 1556.0, 1060.0), "TIME")
@@ -1144,6 +1148,293 @@ class Stage5ClockToleranceTests(BatchCase):
         # test_collection.Ledger.test_limit_after_restart); only v2 changes here.
         self.assertAlmostEqual(L.left(control, 995.0, 1060.0), 40.0, places=6)
         self.assertEqual(L.check_limits(db, 995.0, 1060.0), "TIME")
+
+    def test_s5_01_valid_until_truncates_window_and_send_precheck_refuses(self):
+        """S5-01: an authorization deadline shorter than window_s caps the run."""
+        start = 1_700_000_000.0
+        cfg = make_config(batch_id="b5c-s501-trunc", window_seconds=600, reserve_seconds=45,
+                          max_calls=20, valid_from_utc=VALID_FROM,
+                          valid_until_utc=P.iso(start + 100.0))
+        folder, _marker = C.begin_batch(cfg, now=start, mono=500.0)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        control = L.head(db)
+        # valid_until truncates the effective window: 100 s instead of the configured 600 s.
+        self.assertEqual((control["window_s"], control["deadline"]), (100.0, start + 100.0))
+        self.assertIsNone(L.check_limits(db, start + 10.0, 510.0))
+        self.assertAlmostEqual(L.left(control, start + 10.0, 510.0), 90.0, places=6)
+        # Forward wall jump: the absolute deadline leaves 40 s (monotonic elapsed would
+        # leave 85 s). min() gives 40 s, not above the 45 s reserve, so TIME.
+        self.assertAlmostEqual(L.left(control, start + 60.0, 515.0), 40.0, places=6)
+        self.assertEqual(L.check_limits(db, start + 60.0, 515.0), "TIME")
+        # Wall clock beyond the absolute deadline: the wall remainder is negative even
+        # though the monotonic window alone would still report 80 s.
+        self.assertAlmostEqual(L.left(control, start + 100.5, 520.0), -0.5, places=6)
+        self.assertEqual(L.check_limits(db, start + 100.5, 520.0), "TIME")
+        # The send-time pre-check in get_once refuses the request before it is sent.
+        sent = []
+
+        class ProbeConnection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def set_debuglevel(self, level):
+                pass
+
+            def request(self, *args, **kwargs):
+                sent.append((args, kwargs))
+                raise AssertionError("request left the time-guard boundary")
+
+            def close(self):
+                pass
+
+        job = dict(stage="review", appid=1, arg="all", cohort="shard")
+        snapshot = dict(L.head(db))
+        with patch.object(C.http.client, "HTTPSConnection", ProbeConnection), \
+                patch.object(C.time, "time", return_value=start + 100.5), \
+                patch.object(C.time, "monotonic", return_value=520.0):
+            with self.assertRaises(P.Invalid) as caught:
+                C.get_once(job, None, snapshot)
+        self.assertEqual(caught.exception.args[0], "TIME")
+        self.assertEqual(sent, [])
+        # At start+10 the same pre-check passes the time guard and reaches request();
+        # this proves the refusal above came from the absolute deadline.
+        with patch.object(C.http.client, "HTTPSConnection", ProbeConnection), \
+                patch.object(C.time, "time", return_value=start + 10.0), \
+                patch.object(C.time, "monotonic", return_value=510.0):
+            with self.assertRaises(AssertionError) as probe:
+                C.get_once(job, None, snapshot)
+        self.assertEqual(str(probe.exception), "request left the time-guard boundary")
+        self.assertEqual(len(sent), 1)
+
+    def test_s5_01_forward_wall_jump_crossing_reserve_and_deadline_blocks_reserve(self):
+        """S5-01: reserve also uses min(deadline - wall, window_s - elapsed)."""
+        cfg = make_config(batch_id="b5c-s501-jump", mode="retry_gap", window_seconds=600,
+                          reserve_seconds=45, max_calls=20, review_min_gap_s=0.02,
+                          store_min_gap_s=0.04)
+        folder = self.root / "s501-jump"
+        L.create(folder, 1000.0, 500.0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        with db:
+            L.add_sample(db, "retry_gap", [901, 902], target_stages=["html"])
+        worker = L.worker_start(db, 1000.0)
+        control = L.head(db)
+        self.assertEqual((control["window_s"], control["deadline"]), (600.0, 1600.0))
+        # Forward jump crosses the reserve boundary: wall deadline leaves 27 s while the
+        # monotonic window alone would leave 47 s. min() leaves 27 s <= 45 s reserve.
+        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 27.0, places=6)
+        self.assertEqual(L.check_limits(db, 1573.0, 1053.0), "TIME")
+        ready, _wait, pending = L.pick_many(db, 1573.0, 1)
+        self.assertEqual((ready[0][0]["stage"], ready[0][0]["arg"], ready[0][0]["appid"]),
+                         ("html", "english", 901))
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, ready[0][0], worker, 1573.0, 1053.0, ready[0][1], pending)
+        self.assertEqual(caught.exception.args[0], "TIME")
+        self.assertEqual(L.used(db), 0)
+        self.assertEqual(self.control(db)["last_wall"], 1000.0)
+        # Forward jump past the absolute deadline: the wall remainder is negative,
+        # though the monotonic window alone would still leave 47 s.
+        self.assertAlmostEqual(L.left(control, 1600.5, 1053.0), -0.5, places=6)
+        self.assertEqual(L.check_limits(db, 1600.5, 1053.0), "TIME")
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, ready[0][0], worker, 1600.5, 1053.0, ready[0][1], pending)
+        self.assertEqual(caught.exception.args[0], "TIME")
+        self.assertEqual(L.used(db), 0)
+
+
+class Stage5CClockOrderingTests(BatchCase):
+    """S5-04: rollback tolerance never overrides evidence time ordering."""
+
+    def test_s5_04_rollback_full_chain_reserve_finish_worker_stop_close_seal(self):
+        start, mono0 = 1_700_000_000.0, 500.0
+        cfg = make_config(batch_id="b5c-s504-chain", mode="retry_gap", concurrency=1,
+                          max_calls=10, window_seconds=600, reserve_seconds=45,
+                          review_min_gap_s=0.03, store_min_gap_s=0.04)
+        folder = self.root / "s504-chain"
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        with db:
+            L.add_sample(db, "retry_gap", [601, 602], target_stages=["html"])
+        worker = L.worker_start(db, start)
+        # Wall clock steps back 1 s: inside the 5 s tolerance, but earlier than both the
+        # batch start and the current worker start. No dispatch may record started < floor.
+        ready, _wait, pending = L.pick_many(db, start - 1.0, 1)
+        self.assertEqual((ready[0][0]["stage"], ready[0][0]["appid"]), ("html", 601))
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, ready[0][0], worker, start - 1.0, mono0 + 3.0, ready[0][1], pending)
+        self.assertEqual(caught.exception.args[0], "CLOCK")
+        self.assertEqual((L.used(db), self.control(db)["last_wall"]), (0, start))
+        self.assertEqual(db.execute("SELECT state FROM jobs WHERE appid=601").fetchone()[0],
+                         "queued")
+        # Wall clock catches up to the batch/worker start: dispatch is allowed again.
+        seq1 = L.reserve(db, ready[0][0], worker, start, mono0 + 5.0, ready[0][1], pending)
+        self.assertEqual(seq1, 1)
+        self.assertEqual(self.control(db)["last_wall"], start)
+        wire1 = html_wire(601)
+        result1, body1 = P.decode("html", 601, "english", wire1, start + 3.0)
+        ev1 = L.event(seq1, start + 3.0, 200, result=result1, wire=wire1)
+        width = L.head(db)["seq_width"]
+        L.save(folder, ev1, body1, width=width)
+        L.finish(db, folder, ev1)
+        self.assertEqual(self.control(db)["last_wall"], start + 3.0)
+        # A second 2 s rollback (inside tolerance of last_wall = start + 3) leaves wall at
+        # start + 1: not before the worker start, but before last_wall and the previous
+        # attempt's finish. Dispatching now would overlap wall intervals in a
+        # concurrency-1 ledger, so the high-water mark refuses it.
+        ready2, _wait2, pending2 = L.pick_many(db, start + 1.0, 1)
+        self.assertEqual((ready2[0][0]["stage"], ready2[0][0]["appid"]), ("html", 602))
+        with self.assertRaises(P.Invalid) as caught:
+            L.reserve(db, ready2[0][0], worker, start + 1.0, mono0 + 10.0, ready2[0][1],
+                      pending2)
+        self.assertEqual(caught.exception.args[0], "CLOCK")
+        self.assertEqual((L.used(db), self.control(db)["last_wall"]), (1, start + 3.0))
+        # Wall recovers to the high-water mark: reserve succeeds and never lowers last_wall.
+        self.assertIsNone(L.check_limits(db, start + 3.0, mono0 + 12.0))
+        seq2 = L.reserve(db, ready2[0][0], worker, start + 3.0, mono0 + 12.0, ready2[0][1],
+                         pending2)
+        self.assertEqual(seq2, 2)
+        self.assertEqual(self.control(db)["last_wall"], start + 3.0)
+        wire2 = html_wire(602)
+        result2, body2 = P.decode("html", 602, "english", wire2, start + 3.5)
+        ev2 = L.event(seq2, start + 3.5, 200, result=result2, wire=wire2)
+        L.save(folder, ev2, body2, width=width)
+        L.finish(db, folder, ev2)
+        self.assertEqual(self.control(db)["last_wall"], start + 3.5)
+        # Worker stops while wall reads earlier than the last finish: ended and stopped are
+        # clamped to the evidence high-water mark and never go backwards.
+        L.worker_stop(db, worker, "DONE", start + 1.0)
+        control = self.control(db)
+        self.assertEqual((control["status"], control["stopped"]), ("DONE", start + 3.5))
+        worker_row = dict(db.execute(
+            "SELECT started,ended,end_used,outcome FROM workers WHERE id=1").fetchone())
+        self.assertEqual(worker_row, dict(started=start, ended=start + 3.5, end_used=2,
+                                          outcome="DONE"))
+        attempts = self.attempts(db)
+        self.assertEqual([(a["seq"], a["started"], a["finished"], a["error"])
+                          for a in attempts],
+                         [(1, start, start + 3.0, None), (2, start + 3.0, start + 3.5, None)])
+        # close-abandoned on the already closed ledger is a reported no-op.
+        from steam import verify as V
+        closed = V._close_abandoned(folder, COMMIT)
+        self.assertEqual((closed["changed"], closed["status"]), (False, "DONE"))
+        # The sealed shard verifies: wall intervals do not overlap, worker and batch
+        # start/end bounds hold for both attempts.
+        target = self.root / "s504-chain.zip"
+        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        verified = PACK.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertEqual((verified.control["status"], verified.control["stopped"]),
+                         ("DONE", start + 3.5))
+        self.assertEqual([(a["started"], a["finished"]) for a in verified.attempts],
+                         [(start, start + 3.0), (start + 3.0, start + 3.5)])
+
+    def test_s5_04_inflight_completion_earlier_than_start_is_abnormal_clock_stop(self):
+        start, mono0 = 1_700_000_000.0, 500.0
+        cfg = make_config(batch_id="b5c-s504-invert", mode="retry_gap", concurrency=1,
+                          max_calls=10, window_seconds=600, reserve_seconds=45,
+                          review_min_gap_s=0.03, store_min_gap_s=0.04)
+        folder = self.root / "s504-invert"
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        with db:
+            L.add_sample(db, "retry_gap", [701, 702], target_stages=["html"])
+        worker = L.worker_start(db, start)
+        ready, _wait, pending = L.pick_many(db, start + 10.0, 1)
+        row, gap = ready[0]
+        seq = L.reserve(db, row, worker, start + 10.0, mono0 + 10.0, gap, pending)
+        self.assertEqual(seq, 1)
+        control = dict(L.head(db))  # snapshot handed to attempt(): last_wall == start
+        self.assertEqual(control["last_wall"], start + 10.0)
+        wire = html_wire(701)
+        calls = []
+
+        def transport(job, tls, ctl):
+            calls.append(job["appid"])
+            return 200, None, wire
+
+        # The request was reserved at start+10; the wall clock then steps back 2 s and the
+        # response returns at start+8.5. attempt() must not stamp a normal success record
+        # whose finished time is earlier than its own started time.
+        with patch.object(C.time, "time", return_value=start + 8.5):
+            ev, body = C.attempt(dict(row), seq, None, control, transport)
+        self.assertEqual(calls, [701])
+        self.assertEqual((ev["error"], ev["http"], ev["result"], ev["wire_bytes"],
+                          ev["wire_sha"]),
+                         ("CLOCK_INVERSION", None, None, None, None))
+        self.assertEqual(ev["finished"], start + 10.0)
+        self.assertIsNone(body)
+        width = L.head(db)["seq_width"]
+        L.save(folder, ev, body, width=width)
+        self.assertFalse((folder / "raw" / "000001.body").exists())
+        self.assertTrue((folder / "events" / "000001.json").is_file())
+        L.finish(db, folder, ev)
+        attempt_row = self.attempts(db)[0]
+        self.assertEqual((attempt_row["error"], attempt_row["http"], attempt_row["artifact"],
+                          attempt_row["started"], attempt_row["finished"]),
+                         ("CLOCK_INVERSION", None, None, start + 10.0, start + 10.0))
+        job_row = dict(db.execute("SELECT state,result FROM jobs WHERE appid=701").fetchone())
+        self.assertEqual((job_row["state"], job_row["result"]), ("wait", None))
+        self.assertEqual(L.halt_reason(db), "CLOCK")
+        self.assertEqual(self.control(db)["last_wall"], start + 10.0)
+        # Stop while wall still reads behind: worker end and control.stopped are clamped.
+        L.worker_stop(db, worker, "CLOCK", start + 9.0)
+        stopped = self.control(db)
+        self.assertEqual((stopped["status"], stopped["stopped"]), ("CLOCK", start + 10.0))
+        worker_row = dict(db.execute(
+            "SELECT started,ended,outcome FROM workers WHERE id=1").fetchone())
+        self.assertEqual(worker_row, dict(started=start, ended=start + 10.0, outcome="CLOCK"))
+        target = self.root / "s504-invert.zip"
+        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        verified = PACK.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertEqual((verified.control["status"], verified.attempts[0]["error"],
+                          verified.attempts[0]["finished"]),
+                         ("CLOCK", "CLOCK_INVERSION", start + 10.0))
+        self.assertNotIn("raw/000001.body", verified.records)
+
+    def test_s5_04_close_abandoned_settles_after_rollback_and_seals(self):
+        start, mono0 = 1_700_000_000.0, 500.0
+        cfg = make_config(batch_id="b5c-s504-abandoned", mode="retry_gap", concurrency=1,
+                          max_calls=10, window_seconds=600, reserve_seconds=45,
+                          review_min_gap_s=0.03, store_min_gap_s=0.04)
+        folder = self.root / "s504-abandoned"
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [801, 802], target_stages=["html"])
+            worker = L.worker_start(db, start)
+            ready, _wait, pending = L.pick_many(db, start + 5.0, 1)
+            seq = L.reserve(db, ready[0][0], worker, start + 5.0, mono0 + 5.0,
+                            ready[0][1], pending)
+            self.assertEqual(seq, 1)
+            # Process dies before any evidence. Meanwhile the wall clock steps back 2 s.
+        finally:
+            db.close()
+        from steam import verify as V
+        fake_now = start + 3.0
+        with patch.object(V.time, "time", return_value=fake_now):
+            result = V._close_abandoned(folder, COMMIT)
+        # The unsettled in-flight attempt is clamped to its own start; settled/stopped
+        # never precede it, so the closed ledger still verifies after the rollback.
+        self.assertEqual((result["status"], result["changed"], result["attempts"]),
+                         ("TIME", True, 1))
+        self.assertEqual(result["settled"], start + 5.0)
+        self.assertEqual(result["stopped"], P.iso(start + 5.0))
+        target = self.root / "s504-abandoned.zip"
+        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        verified = PACK.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        first = verified.attempts[0]
+        self.assertEqual((first["error"], first["started"], first["finished"]),
+                         ("INTERRUPTED", start + 5.0, start + 5.0))
+        self.assertGreaterEqual(verified.control["stopped"], first["finished"])
 
 
 if __name__ == "__main__":

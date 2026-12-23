@@ -735,10 +735,16 @@ def apply_bundle(db, bundle, *, reindex_after=False):
     shards can be merged with ``False`` and ``reindex(db)`` run once at the end.
     Returns the number of newly applied observations (0 for a full replay).
 
-    F7b: registration and every observation of one shard are written in a single outer
-    transaction (one commit/fsync per shard instead of one per observation). Each
-    observation uses a SAVEPOINT, so any failure rolls the whole shard back atomically:
-    no partial shard or half-registered batch survives an exception.
+    F7b/S5-02: the whole call is one atomic unit. The transaction is opened explicitly
+    with ``BEGIN IMMEDIATE`` *before* ``register`` so it also spans a replay onto a
+    batch that is already registered (``register`` then only reads) and its partially
+    applied observations; each observation uses a nested SAVEPOINT. Any failure rolls
+    the entire scope back: no partial shard or half-registered batch survives, and
+    previously committed observations are neither rolled back nor polluted. The optional
+    ``reindex_after`` refresh runs inside the same transaction, so a refresh failure also
+    rolls the whole call back and a successful call commits registration, observations
+    and the FTS index together. Standalone ``apply`` / ``reindex`` keep their own
+    ``with db:`` commit semantics.
     """
     tables = {row[0] for row in db.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -748,12 +754,15 @@ def apply_bundle(db, bundle, *, reindex_after=False):
     _check_order(db, stream)
     applied = 0
     with db:
+        if not db.in_transaction:
+            # Explicit outermost transaction: register() alone may only SELECT.
+            db.execute("BEGIN IMMEDIATE")
         register(db, bundle)
         for obs in stream:
             if apply(db, obs, savepoint=True):
                 applied += 1
-    if reindex_after:
-        reindex(db)
+        if reindex_after:
+            reindex(db)  # derived FTS refresh inside the same atomic unit
     return applied
 
 

@@ -1043,6 +1043,129 @@ class Stage5IncrementalShardTests(PlanCase):
                 V.series_check(args)
         self.assertEqual(caught.exception.args[0], "ARGS_REQUIRED")
 
+    # ------------------------------------------------------------------
+    # S5-05: batch_id uniqueness across every emitted plan and write preflight.
+    # ------------------------------------------------------------------
+    def s505_args(self, **overrides):
+        base = dict(
+            command="plan", plan=None, catalog=None, db=None, gap_filter=None,
+            batch_id=None, retry_batch_id=None, cohorts=None, out_dir=None, seeds=None,
+            size=None, exclude_s1=False, prefix=None, shard_size=None, cohort=None,
+            archive_sha=None, s1_baseline=False, archives=None, archive_list=None,
+            ledger=None, target=None, manifest_sha=None, shard_id=None, shard_index=None,
+            shard_total=None, index=None, shard_limit=None)
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_s5_05_sliced_incremental_plan_and_retry_gap_batch_ids_are_unique(self):
+        db_path = self.history_db([(101, "html", "english", "ERROR", "HTTP_302")])
+        catalog = list(range(101, 111))
+        # cohort + shard_size + gap_filter + custom retry_batch_id: the sliced sub-plan
+        # "inc-update-001" and the retry plan would carry the same batch id.
+        with self.assertRaises(Invalid) as caught:
+            PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
+                                  shard_size=1, gap_filter={"stage": "html"},
+                                  retry_batch_id="inc-update-001")
+        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
+        # Colliding with the second slice or with the default retry id is refused too.
+        for retry_id in ("inc-update-002", "inc-update-001"):
+            with self.subTest(retry_batch_id=retry_id):
+                with self.assertRaises(Invalid) as caught:
+                    PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
+                                          shard_size=1, gap_filter={"stage": "html"},
+                                          retry_batch_id=retry_id)
+                self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
+        # A non-colliding custom id emits every plan with pairwise distinct batch ids.
+        ok = PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
+                                   shard_size=1, gap_filter={"stage": "html"},
+                                   retry_batch_id="inc-update-gap")
+        self.assertIsNone(ok.incremental)
+        self.assertEqual([p.batch_id for p in ok.shards],
+                         ["inc-update-001", "inc-update-002"])
+        self.assertEqual(ok.retry_gap.batch_id, "inc-update-gap")
+        self.assertEqual([item["appid"] for item in ok.retry_gap.items], [101])
+        ids = [p.batch_id for p in ok.shards] + [ok.retry_gap.batch_id]
+        self.assertEqual(len(ids), len(set(ids)))
+        # Without a custom id the default retry plan coexists with the slices.
+        default = PLAN.plan_incremental(db_path, catalog, batch_id="inc", cohort="update",
+                                        shard_size=1, gap_filter={"stage": "html"})
+        self.assertEqual(default.retry_gap.batch_id, "inc-gaps")
+        ids = [p.batch_id for p in default.shards] + [default.retry_gap.batch_id]
+        self.assertEqual(len(ids), len(set(ids)))
+        # Combined plan and a custom retry id equal to the combined batch id collide.
+        with self.assertRaises(Invalid) as caught:
+            PLAN.plan_incremental(db_path, catalog, batch_id="inc", gap_filter={"stage": "html"},
+                                  retry_batch_id="inc")
+        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
+
+    def test_s5_05_cli_preflights_all_targets_before_writing_any_plan(self):
+        db_path = self.history_db([(101, "html", "english", "ERROR", "HTTP_302")])
+        catalog = list(range(101, 111))
+        catalog_file = self.root / "s505-catalog.json"
+        catalog_file.write_text(json.dumps(catalog), encoding="utf-8")
+        gap_filter = json.dumps({"stage": "html"})
+        # (a) colliding batch ids are refused before the output folder is even created.
+        out_collide = self.root / "s505-collide"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(Invalid) as caught:
+                V.series_check(self.s505_args(
+                    catalog=str(catalog_file), db=str(db_path), batch_id="inc",
+                    cohort="update", shard_size=1, gap_filter=gap_filter,
+                    retry_batch_id="inc-update-001", out_dir=str(out_collide)))
+        self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
+        self.assertFalse(out_collide.exists() and any(out_collide.iterdir()))
+        # (b) a pre-existing file for the retry plan stops the run before the first shard
+        # file is written; the existing file is untouched.
+        out_pre = self.root / "s505-pre"
+        out_pre.mkdir()
+        sentinel = b'{"sentinel":true}\n'
+        (out_pre / "inc-update-gap.json").write_bytes(sentinel)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(Invalid) as caught:
+                V.series_check(self.s505_args(
+                    catalog=str(catalog_file), db=str(db_path), batch_id="inc",
+                    cohort="update", shard_size=1, gap_filter=gap_filter,
+                    retry_batch_id="inc-update-gap", out_dir=str(out_pre)))
+        self.assertEqual(caught.exception.args[0], "PLAN_EXISTS")
+        self.assertEqual([p.name for p in out_pre.iterdir()], ["inc-update-gap.json"])
+        self.assertEqual((out_pre / "inc-update-gap.json").read_bytes(), sentinel)
+        # (c) clean run with group + shard_size + gap_filter + custom retry id writes all.
+        out_ok = self.root / "s505-ok"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            payload = V.series_check(self.s505_args(
+                catalog=str(catalog_file), db=str(db_path), batch_id="inc",
+                cohort="update", shard_size=1, gap_filter=gap_filter,
+                retry_batch_id="inc-update-gap", out_dir=str(out_ok)))
+        self.assertIsNone(payload["incremental"])
+        self.assertEqual([row["batch_id"] for row in payload["shards"]],
+                         ["inc-update-001", "inc-update-002"])
+        self.assertEqual(payload["retry_gap"]["batch_id"], "inc-update-gap")
+        self.assertEqual(sorted(p.name for p in out_ok.iterdir()),
+                         ["inc-update-001.json", "inc-update-002.json",
+                          "inc-update-gap.json"])
+        expected = PLAN.plan_incremental(str(db_path), catalog, batch_id="inc",
+                                         cohort="update", shard_size=1,
+                                         gap_filter={"stage": "html"},
+                                         retry_batch_id="inc-update-gap")
+        by_id = {p.batch_id: p for p in expected.shards}
+        by_id[expected.retry_gap.batch_id] = expected.retry_gap
+        for row in payload["shards"] + [payload["retry_gap"]]:
+            path = Path(row["path"])
+            self.assertEqual(path.read_bytes(), by_id[row["batch_id"]].data)
+            self.assertEqual(row["plan_sha256"], P.digest(path.read_bytes()))
+        # (d) the same preflight protects multi-plan full-shard runs.
+        out_full = self.root / "s505-full"
+        out_full.mkdir()
+        (out_full / "pre-002.json").write_bytes(sentinel)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(Invalid) as caught:
+                V.series_check(self.s505_args(
+                    catalog=str(catalog_file), shard_size=2, prefix="pre",
+                    out_dir=str(out_full)))
+        self.assertEqual(caught.exception.args[0], "PLAN_EXISTS")
+        self.assertEqual([p.name for p in out_full.iterdir()], ["pre-002.json"])
+        self.assertEqual((out_full / "pre-002.json").read_bytes(), sentinel)
+
 
 class Stage5BCatalogModeConfigTests(PlanCase):
     """Stage 5B: plan-less 0-sample catalog snapshot mode configuration and start."""

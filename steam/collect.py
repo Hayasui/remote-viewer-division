@@ -112,6 +112,24 @@ def get_once(job, tls, control):
 BLOCK_HTTP = (401, 403, 429)
 
 
+def _reserved_start(control):
+    """S5-04: the reserved wall start of this attempt for a v2 control snapshot.
+
+    ``ledger.reserve`` stores ``last_wall = max(last_wall, started)`` and dispatch never
+    starts before the high-water mark, so the snapshot taken right after ``reserve``
+    carries the attempt's own ``started`` in ``last_wall``. Legacy controls (no
+    ``window_s``) and empty test controls return ``None`` and keep their old behaviour.
+    """
+    if control is None:
+        return None
+    try:
+        if L._field(control, "window_s", None) is None:
+            return None
+        return control["last_wall"]
+    except (KeyError, IndexError, TypeError):
+        return None
+
+
 def attempt(job, seq, tls, control, transport=get_once, stop=None):
     """Only safe status codes escape the transport boundary.
 
@@ -122,19 +140,34 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
     transport entirely and records a local ``INTERRUPTED`` settlement (the journal
     keeps the earlier reservation; the job becomes retryable ``wait`` on try 1 or
     ``failed`` on try 2, and the block still closes the batch).
+
+    S5-04: for a v2 ledger the wall clock may step back while a request is in flight.
+    If the completion instant reads earlier than the attempt's own reserved start, the
+    result is never stored as normal success evidence: no body, no result and no wire
+    digest are kept; the attempt is settled as a zero-length abnormal error record
+    ``ledger.CLOCK_INVERSION`` stamped at the reserved start (so ``started <= finished``
+    still holds), and ``halt_reason`` closes the batch as ``CLOCK``. A local
+    ``INTERRUPTED`` settlement taken after the stop event is clamped up to the reserved
+    start for the same ordering reason.
     """
     code = retry = wire = None
+    reserved = _reserved_start(control)
     if stop is not None and stop.is_set():
         # F3: the block was already observed before this worker thread reached the
         # transport (it was reserved earlier, while the blocker was still in flight).
         # Do not issue the external request; settle locally as the retryable
         # INTERRUPTED record used by crash recovery. No response, no Location.
-        return L.event(seq, time.time(), None, "INTERRUPTED"), None
+        finished = time.time()
+        if reserved is not None and finished < reserved:
+            finished = reserved
+        return L.event(seq, finished, None, "INTERRUPTED"), None
     try:
         code, retry, wire = transport(job, tls, control)
         if stop is not None and code in BLOCK_HTTP:
             stop.set()
         completed = time.time()
+        if reserved is not None and completed < reserved:
+            return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
         if code != 200:
             return L.event(seq, completed, code, f"HTTP_{code}", retry), None
         result, body = decode(job["stage"], job["appid"], job["arg"], wire, completed)
@@ -151,7 +184,10 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
         reason = "INTERNAL"
     if stop is not None and (code in BLOCK_HTTP or reason in L.BLOCK_ERRORS):
         stop.set()
-    return L.event(seq, time.time(), code, reason, retry, wire=wire), None
+    completed = time.time()
+    if reserved is not None and completed < reserved:
+        return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
+    return L.event(seq, completed, code, reason, retry, wire=wire), None
 
 
 def print_status(db):
@@ -470,11 +506,22 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     sequence number. Catalog pages are a strict serial barrier. On BLOCKED / CHECK /
     TIME / COUNT / PAUSE_TEST / KeyboardInterrupt no new job is reserved; in-flight
     requests are drained, settled and only then is the worker closed.
+
+    S5-04: reservations are made only when the wall clock is at or after
+    ``ledger.dispatch_floor`` (batch start, current worker start and the ``last_wall``
+    evidence high-water mark). While a tolerated step-back leaves the wall clock below
+    that floor the loop waits briefly instead of reserving; the monotonic/absolute
+    remaining time still bounds the wait. An in-flight completion stamped earlier than
+    its own reserved start is settled by ``attempt`` as ``CLOCK_INVERSION`` and closes
+    the batch as ``CLOCK`` after draining.
     """
     c0 = L.head(db)
     require(L.is_v2(db), "LEDGER_VERSION")
     width = c0["seq_width"]
     concurrency = c0["concurrency"]
+    worker_row = db.execute("SELECT started FROM workers WHERE id=?", (worker,)).fetchone()
+    require(worker_row is not None, "WORKER_ID")
+    worker_started = worker_row["started"]
     executor = ThreadPoolExecutor(max_workers=concurrency)
     inflight = {}
     outcome = None
@@ -542,6 +589,14 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
                 harvest(done)
                 continue
             head = L.head(db)
+            floor = L.dispatch_floor(head, worker_started)
+            if now < floor:
+                # S5-04: the wall clock stepped back below the batch start, the current
+                # worker start or the last recorded evidence timestamp. Do not reserve
+                # now; wait for the wall clock to catch up. The monotonic window keeps
+                # running, so check_limits still bounds this wait.
+                time.sleep(min(floor - now, 0.05))
+                continue
             pending = head["pending"]
             free = concurrency - len(inflight)
             ready, wait = [], None
@@ -559,6 +614,8 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
                         # still clear, any later block timestamp is strictly after it.
                         if stop_dispatch.is_set():
                             break
+                        if started < L.dispatch_floor(L.head(db), worker_started):
+                            break  # S5-04: wall stepped behind the floor mid-wave
                         seq = L.reserve(db, row, worker, started, started_mono, gap, pending)
                         submit(row, seq, dict(L.head(db)))
                 except Invalid as exc:
@@ -621,6 +678,11 @@ def run_batch(folder, cfg, *, tls=None, transport=None, hard_timer=True, verbose
                                        c["started"], c["mono"])
             require(marker.exists() and marker.read_bytes() == expected, "MARKER")
             require(c["status"] not in L.CLOSED, "CLOSED")
+            if cfg.mode == "catalog":
+                # S5-03: under the exclusive lock, after the configuration check and
+                # before restore/worker_start or any dispatch, a catalog snapshot ledger
+                # must still have zero samples and only legal catalog jobs.
+                L.require_catalog_only(db)
             wall, mono = time.time(), time.monotonic()
             cfg.check_window(wall)
             remaining = L.left(c, wall, mono)

@@ -1148,6 +1148,39 @@ def verify_shards(index_path, *, base_dir=None, limit=None):
     return ShardSet(meta["batch_id"], index_path, file_sha(index_path), shards)
 
 
+SIDECAR_RE = re.compile(r"([0-9a-f]{64})  ([^\r\n\x00]+)")
+
+
+def sidecar_bytes(sha256, name):
+    """Detached digest sidecar written next to a sealed shard (S5-06 convention).
+
+    Exactly ``<64 lowercase hex sha256>`` + two spaces + the complete archive file
+    name + ``\\n``. Spaces inside the file name are kept verbatim; the reader resolves
+    the sidecar against ``Path.name`` of the archive it sits beside.
+    """
+    return f"{sha256}  {name}\n".encode("utf-8")
+
+
+def parse_sidecar(data):
+    """Parse a detached digest sidecar written by :func:`sidecar_bytes`.
+
+    Returns ``(sha256, file_name)``. One optional trailing LF is accepted; the digest
+    must be 64 lowercase hex digits followed by exactly two spaces and a non-empty
+    file name that may contain internal spaces. Non-UTF-8 bytes, CR/LF/NUL inside the
+    name or any other layout raises ``DETACHED_HASH``.
+    """
+    P.require(isinstance(data, (bytes, bytearray)), "DETACHED_HASH")
+    try:
+        text = bytes(data).decode("utf-8")
+    except UnicodeDecodeError:
+        raise P.Invalid("DETACHED_HASH") from None
+    if text.endswith("\n"):
+        text = text[:-1]
+    match = SIDECAR_RE.fullmatch(text)
+    P.require(match is not None, "DETACHED_HASH")
+    return match.group(1), match.group(2)
+
+
 def _append_index(index_path, entry):
     path = Path(index_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1326,7 +1359,7 @@ def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
         reader = verify_bundle(staging, sha, limit=shard_limit)
         staging.rename(target)
         reader.path = target
-        L.persist(detached, f"{sha}  {target.name}\n".encode("utf-8"))
+        L.persist(detached, sidecar_bytes(sha, target.name))
         for path in (target, detached):
             path.chmod(stat.S_IREAD)
         _append_index(index_path, dict(
