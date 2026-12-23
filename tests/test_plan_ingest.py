@@ -8,6 +8,7 @@ temporary scratch area with an injected fake transport.
 """
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -1165,6 +1166,53 @@ class Stage5IncrementalShardTests(PlanCase):
         self.assertEqual(caught.exception.args[0], "PLAN_EXISTS")
         self.assertEqual([p.name for p in out_full.iterdir()], ["pre-002.json"])
         self.assertEqual((out_full / "pre-002.json").read_bytes(), sentinel)
+
+    def test_5d_n5_windows_case_insensitive_targets_refused_before_first_write(self):
+        """N5: target names are folded through os.path.normcase before any plan is written."""
+        db_path = self.history_db([(101, "html", "english", "ERROR", "HTTP_302")])
+        catalog = list(range(101, 111))
+        catalog_file = self.root / "s5d-n5-catalog.json"
+        catalog_file.write_text(json.dumps(catalog), encoding="utf-8")
+        gap_filter = json.dumps({"stage": "html"})
+        if os.name == "nt":
+            # "inc-update-001" and "INC-UPDATE-001" are distinct batch_id strings, so
+            # plan_incremental accepts them; on a case-insensitive file system both would
+            # be written to the same file name. Before the fix the CLI wrote the two
+            # shard plans and only then failed with FileExistsError, leaving half a plan.
+            out_case = self.root / "s5d-n5-case"
+            with patch.object(V, "worktree_head", return_value=COMMIT):
+                with self.assertRaises(Invalid) as caught:
+                    V.series_check(self.s505_args(
+                        catalog=str(catalog_file), db=str(db_path), batch_id="inc",
+                        cohort="update", shard_size=1, gap_filter=gap_filter,
+                        retry_batch_id="INC-UPDATE-001", out_dir=str(out_case)))
+            self.assertEqual(caught.exception.args[0], "BATCH_CONFLICT")
+            self.assertFalse(out_case.exists() and any(out_case.iterdir()))
+        # Different letter case that does not fold onto an existing target is no conflict:
+        # every plan is written under its own batch_id spelling.
+        out_ok = self.root / "s5d-n5-ok"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            payload = V.series_check(self.s505_args(
+                catalog=str(catalog_file), db=str(db_path), batch_id="inc",
+                cohort="update", shard_size=1, gap_filter=gap_filter,
+                retry_batch_id="INC-UPDATE-GAP", out_dir=str(out_ok)))
+        self.assertIsNone(payload["incremental"])
+        self.assertEqual([row["batch_id"] for row in payload["shards"]],
+                         ["inc-update-001", "inc-update-002"])
+        self.assertEqual(payload["retry_gap"]["batch_id"], "INC-UPDATE-GAP")
+        self.assertEqual(sorted(p.name for p in out_ok.iterdir()),
+                         ["INC-UPDATE-GAP.json", "inc-update-001.json",
+                          "inc-update-002.json"])
+        expected = PLAN.plan_incremental(str(db_path), catalog, batch_id="inc",
+                                         cohort="update", shard_size=1,
+                                         gap_filter={"stage": "html"},
+                                         retry_batch_id="INC-UPDATE-GAP")
+        by_id = {p.batch_id: p for p in expected.shards}
+        by_id[expected.retry_gap.batch_id] = expected.retry_gap
+        for row in payload["shards"] + [payload["retry_gap"]]:
+            path = Path(row["path"])
+            self.assertEqual(path.read_bytes(), by_id[row["batch_id"]].data)
+            self.assertEqual(row["plan_sha256"], P.digest(path.read_bytes()))
 
 
 class Stage5BCatalogModeConfigTests(PlanCase):

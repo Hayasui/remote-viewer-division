@@ -1022,9 +1022,15 @@ def worker_start(db, now):
     with db:
         c = head(db)
         require(c["status"] not in CLOSED, "CLOSED")
-        if is_v2(db) and now < c["started"]:
+        if is_v2(db):
             # S5-04: a worker never records a start earlier than the batch start.
-            now = c["started"]
+            # N2: nor earlier than ``last_wall``, the high-water mark of every recorded
+            # start and finish, so a resume after a tolerated wall step-back cannot
+            # record a worker start before the previous evidence timestamp (which made
+            # the reported resume pause negative).
+            low = c["started"] if c["started"] > c["last_wall"] else c["last_wall"]
+            if now < low:
+                now = low
         db.execute("UPDATE workers SET outcome='ABNORMAL' WHERE outcome IS NULL")
         worker = db.execute("INSERT INTO workers(pid,started,start_used) VALUES(?,?,?)",
                             (os.getpid(), now, used(db))).lastrowid

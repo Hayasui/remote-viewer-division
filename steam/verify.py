@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import statistics
@@ -136,10 +137,16 @@ def _incremental_shard_meta(plan):
 
 
 def _plan_targets(plans, out_dir):
-    """S5-05: resolve and preflight every target path before the first write."""
+    """S5-05/N5: resolve and preflight every target path before the first write.
+
+    Target names are folded with ``os.path.normcase`` before the duplicate check, so on
+    a case-insensitive file system (Windows) two batch ids that differ only in letter
+    case and would land on the same file (e.g. ``inc-update-001`` and
+    ``INC-UPDATE-001``) are refused with ``BATCH_CONFLICT`` before anything is written.
+    """
     folder = Path(out_dir)
     paths = [folder / f"{plan.batch_id}.json" for plan in plans]
-    names = [path.name for path in paths]
+    names = [os.path.normcase(path.name) for path in paths]
     P.require(len(names) == len(set(names)), "BATCH_CONFLICT")
     for path in paths:
         P.require(not path.exists(), "PLAN_EXISTS")

@@ -130,7 +130,56 @@ def _reserved_start(control):
         return None
 
 
-def attempt(job, seq, tls, control, transport=get_once, stop=None):
+class _DispatchGuard:
+    """N1: shared block/start bookkeeping between the scheduler and its worker threads.
+
+    ``lock`` serialises the scheduler's "check stop, take started, update max_reserved"
+    step with a worker's "set stop, take completion" step. ``max_reserved`` is the
+    high-water mark of every reservation start published by the scheduler; it is never
+    held while a transport call runs, so requests still overlap freely.
+    """
+
+    __slots__ = ("lock", "stop", "max_reserved")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.max_reserved = None
+
+    def mark_block(self, reserved):
+        """F3 + N1: set the stop flag first, then stamp a real block completion.
+
+        Under the guard lock the flag is set *before* the completion instant is taken
+        (F3). The instant is clamped up to ``max_reserved`` (and the attempt's own
+        reserved start) so that, with several requests in flight and a tolerated wall
+        step-back, every reservation made before the block was observed still satisfies
+        ``started <= block finished``. Every published start passed the window check
+        just before it was taken, so the clamped completion still fits the deadline.
+        """
+        with self.lock:
+            self.stop.set()
+            completed = time.time()
+            high = self.max_reserved
+        if high is not None and completed < high:
+            completed = high
+        if reserved is not None and completed < reserved:
+            completed = reserved
+        return completed
+
+
+def _block_completion(stop, guard, reserved):
+    """Completion instant for a real block signal (N1); never downgraded to CLOCK_INVERSION."""
+    if guard is not None:
+        return guard.mark_block(reserved)
+    if stop is not None:
+        stop.set()
+    completed = time.time()
+    if reserved is not None and completed < reserved:
+        completed = reserved
+    return completed
+
+
+def attempt(job, seq, tls, control, transport=get_once, stop=None, guard=None):
     """Only safe status codes escape the transport boundary.
 
     F3: ``stop`` is an optional shared ``threading.Event``. It is set *before* the
@@ -149,6 +198,14 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
     still holds), and ``halt_reason`` closes the batch as ``CLOCK``. A local
     ``INTERRUPTED`` settlement taken after the stop event is clamped up to the reserved
     start for the same ordering reason.
+
+    N1: a real block signal (401/403/429 or a ``BLOCK_ERRORS`` code/reason) is never
+    rewritten as ``CLOCK_INVERSION``. Its completion is taken through
+    ``_block_completion``: when ``guard`` (the scheduler's ``_DispatchGuard``) is given
+    the stop flag is set and the completion instant is taken under the same lock the
+    scheduler uses, clamped up to the shared reservation high-water mark. A non-block
+    completion that reads earlier than its own reserved start still becomes
+    ``CLOCK_INVERSION`` as above.
     """
     code = retry = wire = None
     reserved = _reserved_start(control)
@@ -163,8 +220,11 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
         return L.event(seq, finished, None, "INTERRUPTED"), None
     try:
         code, retry, wire = transport(job, tls, control)
-        if stop is not None and code in BLOCK_HTTP:
-            stop.set()
+        if code in BLOCK_HTTP:
+            # N1: a real block response keeps its status and error code even when the
+            # wall clock stepped back while it was in flight.
+            completed = _block_completion(stop, guard, reserved)
+            return L.event(seq, completed, code, f"HTTP_{code}", retry), None
         completed = time.time()
         if reserved is not None and completed < reserved:
             return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
@@ -182,8 +242,11 @@ def attempt(job, seq, tls, control, transport=get_once, stop=None):
         reason = "TRANSPORT"
     except Exception:
         reason = "INTERNAL"
-    if stop is not None and (code in BLOCK_HTTP or reason in L.BLOCK_ERRORS):
-        stop.set()
+    if reason in L.BLOCK_ERRORS or code in BLOCK_HTTP:
+        # N1: block-class failures (e.g. CHALLENGE, TLS, CREDENTIAL, INTERNAL) keep their
+        # real error code and are likewise never downgraded to CLOCK_INVERSION.
+        completed = _block_completion(stop, guard, reserved)
+        return L.event(seq, completed, code, reason, retry, wire=wire), None
     completed = time.time()
     if reserved is not None and completed < reserved:
         return L.event(seq, reserved, None, L.CLOCK_INVERSION), None
@@ -490,10 +553,10 @@ def begin_batch(cfg, *, now=None, mono=None, require_plan=False, check_credentia
     return folder, marker
 
 
-def _perform(job, seq, tls, control, folder, width, transport, stop=None):
+def _perform(job, seq, tls, control, folder, width, transport, stop=None, guard=None):
     """Worker-thread part: network transport or fake, then write-once evidence files."""
     ev, body = attempt(job, seq, tls, control, get_once if transport is None else transport,
-                       stop=stop)
+                       stop=stop, guard=guard)
     L.save(folder, ev, body, width=width)
     return ev
 
@@ -514,6 +577,19 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     remaining time still bounds the wait. An in-flight completion stamped earlier than
     its own reserved start is settled by ``attempt`` as ``CLOCK_INVERSION`` and closes
     the batch as ``CLOCK`` after draining.
+
+    N3: that wait only guards dispatching. When nothing is in flight and nothing is
+    pending the loop finishes (including the sample anchor top-up branch or ``DONE``)
+    before consulting the floor, so a step-back after the last completion can neither
+    idle the loop nor let the wait cross the reserve line and turn a finished batch
+    into ``TIME``.
+
+    N1: ``_DispatchGuard`` pairs the stop event with a ``max_reserved`` high-water mark
+    under one lock. The scheduler holds the lock while it re-checks the stop flag, takes
+    the start instant, enforces the dispatch floor and publishes the new high-water
+    mark; a worker that receives a block sets the flag and takes its completion instant
+    under the same lock, clamped up to the high-water mark. The lock is never held
+    across a transport call, so requests still run concurrently.
     """
     c0 = L.head(db)
     require(L.is_v2(db), "LEDGER_VERSION")
@@ -526,14 +602,16 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     inflight = {}
     outcome = None
     send = get_once if transport is None else transport
-    # F3: workers raise this before stamping a block result; the main thread never
-    # reserves a request after it could have started later than the block completion.
-    stop_dispatch = threading.Event()
+    # F3 + N1: workers set the stop flag before stamping a block result; the main thread
+    # never reserves a request after it could have started later than the block
+    # completion. The guard lock orders both sides and carries max_reserved.
+    guard = _DispatchGuard()
+    stop_dispatch = guard.stop
 
     def submit(row, seq, control_snapshot):
         job = {key: row[key] for key in ("id", "cohort", "appid", "stage", "arg")}
         future = executor.submit(_perform, job, seq, tls, control_snapshot,
-                                 folder, width, send, stop_dispatch)
+                                 folder, width, send, stop_dispatch, guard)
         inflight[future] = (job, seq)
 
     def harvest(futures):
@@ -589,15 +667,21 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
                 harvest(done)
                 continue
             head = L.head(db)
-            floor = L.dispatch_floor(head, worker_started)
-            if now < floor:
-                # S5-04: the wall clock stepped back below the batch start, the current
-                # worker start or the last recorded evidence timestamp. Do not reserve
-                # now; wait for the wall clock to catch up. The monotonic window keeps
-                # running, so check_limits still bounds this wait.
-                time.sleep(min(floor - now, 0.05))
-                continue
             pending = head["pending"]
+            # N3: the dispatch floor only guards work that still needs a reservation.
+            # With nothing in flight and nothing pending the loop goes straight to the
+            # finish check below (DONE or the sample anchor top-up); waiting here for a
+            # stepped-back wall clock would idle until it catches up and could let the
+            # monotonic window cross the reserve line, turning DONE into TIME.
+            if inflight or pending:
+                floor = L.dispatch_floor(head, worker_started)
+                if now < floor:
+                    # S5-04: the wall clock stepped back below the batch start, the
+                    # current worker start or the last recorded evidence timestamp. Do
+                    # not reserve now; wait for the wall clock to catch up. The monotonic
+                    # window keeps running, so check_limits still bounds this wait.
+                    time.sleep(min(floor - now, 0.05))
+                    continue
             free = concurrency - len(inflight)
             ready, wait = [], None
             if free > 0:
@@ -607,15 +691,20 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
             if ready:
                 try:
                     for row, gap in ready:
-                        if stop_dispatch.is_set():
-                            break
-                        started, started_mono = time.time(), time.monotonic()
-                        # Capture the start instant first, then re-check: if the event is
-                        # still clear, any later block timestamp is strictly after it.
-                        if stop_dispatch.is_set():
-                            break
-                        if started < L.dispatch_floor(L.head(db), worker_started):
-                            break  # S5-04: wall stepped behind the floor mid-wave
+                        with guard.lock:
+                            # N1: the same critical section as _DispatchGuard.mark_block().
+                            # Re-check the stop flag, take the start instant, enforce the
+                            # S5-04 dispatch floor and publish the reservation high-water
+                            # mark before any worker can stamp a block completion. The
+                            # lock is released before reserve()/submit() so network calls
+                            # are never serialised.
+                            if guard.stop.is_set():
+                                break
+                            started, started_mono = time.time(), time.monotonic()
+                            if started < L.dispatch_floor(L.head(db), worker_started):
+                                break  # S5-04: wall stepped behind the floor mid-wave
+                            if guard.max_reserved is None or started > guard.max_reserved:
+                                guard.max_reserved = started
                         seq = L.reserve(db, row, worker, started, started_mono, gap, pending)
                         submit(row, seq, dict(L.head(db)))
                 except Invalid as exc:

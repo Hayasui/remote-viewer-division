@@ -875,6 +875,82 @@ class MergeTests(unittest.TestCase):
         self.assertEqual({hit["appid"] for hit in M.locate(self.db, "farm")},
                          {900141, 900142})
 
+    def test_5d_n4_s502_reindex_after_midrefresh_failure_rolls_back_whole_call(self):
+        """N4 (S5-02): reindex really runs inside the call; a failure after DELETE rolls back."""
+        base = FakeBundle("series-s502-base", 900151, E1)
+        self.assertEqual(M.apply_bundle(self.db, base, reindex_after=True), 1)
+        self.assertEqual(self.one("SELECT count(*) FROM game_fts"), (1,))
+        self.assertEqual({h["appid"] for h in M.locate(self.db, "farm")}, {900151})
+
+        def fts_rows(db):
+            return [tuple(r) for r in db.execute(
+                "SELECT rowid,appid,name FROM game_fts ORDER BY rowid")]
+
+        before_tables = self.dump()
+        before_fts = fts_rows(self.db)
+        bundle = merged_bundle("series-s502-mid", [900161, 900162], at_epoch=E2)
+        real_index_rows = M.index_rows
+        produced = []
+
+        def failing_index_rows(db):
+            for n, row in enumerate(real_index_rows(db)):
+                produced.append(row[0])
+                if n == 1:
+                    # Controlled injection after DELETE FROM game_fts has run and the
+                    # first rebuilt row has already been inserted inside the transaction.
+                    raise Invalid("FTS_MID_FAIL")
+                yield row
+
+        log = []
+        self.db.set_trace_callback(lambda sql: log.append(sql.strip().upper()))
+        try:
+            with patch.object(M, "index_rows", side_effect=failing_index_rows):
+                with self.assertRaises(Invalid) as caught:
+                    M.apply_bundle(self.db, bundle, reindex_after=True)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual(caught.exception.args[0], "FTS_MID_FAIL")
+        # The refresh really executed inside the call: the old index was deleted and at
+        # least one new row was inserted before the fault aborted the rebuild.
+        self.assertTrue(any(sql.startswith("DELETE FROM GAME_FTS") for sql in log), log)
+        self.assertTrue(any(sql.startswith("INSERT INTO GAME_FTS") for sql in log), log)
+        self.assertEqual(produced, [900151, 900161])
+        self.assertEqual(log.count("COMMIT"), 0)
+        self.assertEqual(log.count("ROLLBACK"), 1)
+        # Whole-call rollback: the registration, both new observations and the partial
+        # FTS rebuild are gone; the pre-existing index and every table stay intact.
+        self.assertFalse(self.db.in_transaction)
+        self.assertEqual(fts_rows(self.db), before_fts)
+        self.assertEqual(self.dump(), before_tables)
+        self.assertEqual(self.one("SELECT count(*) FROM observations"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM batches"), (1,))
+        self.assertEqual(self.one("SELECT count(*) FROM game_fts"), (1,))
+        self.assertEqual({h["appid"] for h in M.locate(self.db, "farm")}, {900151})
+
+        # A successful reindex_after=True call commits exactly once for registration,
+        # both observations and the complete refresh (DELETE + rebuild + integrity-check).
+        fresh = sqlite3.connect(":memory:")
+        self.addCleanup(fresh.close)
+        M.initialize(fresh, schema=M.SCHEMA_V3)
+        self.assertEqual(M.apply_bundle(fresh, base, reindex_after=False), 1)
+        fresh_log = []
+        fresh.set_trace_callback(lambda sql: fresh_log.append(sql.strip().upper()))
+        try:
+            applied = M.apply_bundle(fresh, bundle, reindex_after=True)
+        finally:
+            fresh.set_trace_callback(None)
+        self.assertEqual(applied, 2)
+        self.assertEqual(fresh_log.count("COMMIT"), 1)
+        self.assertEqual(fresh_log.count("ROLLBACK"), 0)
+        self.assertEqual(sum(1 for sql in fresh_log if sql.startswith("SAVEPOINT ")), 2)
+        self.assertEqual(sum(1 for sql in fresh_log if sql.startswith("RELEASE ")), 2)
+        self.assertTrue(any(sql.startswith("DELETE FROM GAME_FTS") for sql in fresh_log))
+        self.assertTrue(any(sql.startswith("INSERT INTO GAME_FTS") for sql in fresh_log))
+        self.assertFalse(fresh.in_transaction)
+        self.assertEqual(fresh.execute("SELECT count(*) FROM game_fts").fetchone()[0], 3)
+        self.assertEqual({h["appid"] for h in M.locate(fresh, "farm")},
+                         {900151, 900161, 900162})
+
 
 class PlannerTests(unittest.TestCase):
     def test_plan_full_shards_disjoint_complete_and_reproducible(self):

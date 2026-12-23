@@ -22,6 +22,7 @@ from steam import collect as C
 from steam import ledger as L
 from steam import package as PACK
 from steam import protocol as P
+from steam import report as R
 
 VALID_FROM = "2020-01-01T00:00:00Z"
 VALID_UNTIL = "2035-01-01T00:00:00Z"
@@ -1435,6 +1436,525 @@ class Stage5CClockOrderingTests(BatchCase):
         self.assertEqual((first["error"], first["started"], first["finished"]),
                          ("INTERRUPTED", start + 5.0, start + 5.0))
         self.assertGreaterEqual(verified.control["stopped"], first["finished"])
+
+
+class _ShiftedWall:
+    """Wall-clock shim for ``collect.time``: real wall time plus a controlled offset.
+
+    Only ``collect.time`` is replaced (``patch.object(C, "time", shim)``); the real time
+    module used by the test itself, by ``threading`` and by ``concurrent.futures`` stays
+    untouched, so thread timeouts keep running on the real monotonic clock.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._offset = 0.0
+
+    def shift(self, delta):
+        with self._lock:
+            self._offset += delta
+
+    def set_wall(self, value):
+        """Shift the wall clock so that the next ``time()`` reads ``value``."""
+        with self._lock:
+            self._offset = value - time.time()
+
+    def offset(self):
+        with self._lock:
+            return self._offset
+
+    def time(self):
+        with self._lock:
+            offset = self._offset
+        return time.time() + offset
+
+    def monotonic(self):
+        return time.monotonic()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+class Stage5DRegressionTests(BatchCase):
+    """Stage 5D regressions for the Neon high re-review findings N1-N4 (offline)."""
+
+    def _gap_cfg(self, batch_id, **overrides):
+        base = dict(mode="retry_gap", max_calls=10, window_seconds=600, reserve_seconds=45,
+                    review_min_gap_s=0.03, store_min_gap_s=0.04)
+        base.update(overrides)
+        return make_config(batch_id=batch_id, **base)
+
+    def _publish(self, folder, name):
+        target = self.root / name
+        reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        try:
+            verified = PACK.verify_bundle(target, reader.sha256)
+        except P.Invalid as exc:
+            self.fail(f"verify_bundle rejected the sealed ledger: {exc.args!r}")
+        self.addCleanup(verified.close)
+        return verified
+
+    # ------------------------------------------------------------------
+    # N1: concurrency >= 2 with a tolerated wall step-back and a block response.
+    # ------------------------------------------------------------------
+    def test_5d_n1_rollback_with_concurrent_block_still_seals_and_verifies(self):
+        """N1 (1): a 429 whose rolled-back completion precedes a later reserved start."""
+        cfg = self._gap_cfg("b5d-n1-a", concurrency=2, store_min_gap_s=0.5)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [2001, 2002], target_stages=["html"])
+        clock = _ShiftedWall()
+        entered = threading.Event()
+        calls = []
+
+        def transport(job, tls, control):
+            calls.append((job["appid"], clock.time()))
+            if job["appid"] == 2001:
+                # The 429 only lands once the companion, reserved 0.5 s later, is in flight.
+                entered.wait(timeout=15.0)
+                # Wall steps back 0.4 s. The completion then reads 0.1 s after attempt #1's
+                # own reserved start, but 0.4 s before the companion's later reserved start.
+                clock.set_wall(calls[0][1] + 0.1)
+                return 429, 5, None
+            entered.set()
+            time.sleep(0.6)
+            return 200, None, html_wire(job["appid"])
+
+        with patch.object(C, "time", clock):
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+        self.assertEqual(code, 2)
+        self.assertEqual([appid for appid, _ in calls], [2001, 2002])
+        rows = self.attempts(db)
+        self.assertEqual([(r["seq"], r["appid"]) for r in rows], [(1, 2001), (2, 2002)])
+        self.assertEqual(self.control(db)["status"], "BLOCKED")
+        self.assertEqual(L.halt_reason(db), "BLOCKED")
+        # Before the fix the block completion read 0.1 s after its own start and seal ->
+        # verify_bundle rejected the shard with REQUEST_AFTER_BLOCK.
+        verified = self._publish(folder, "b5d-n1-a.zip")
+        attempts = sorted(verified.attempts, key=lambda r: r["seq"])
+        block, companion = attempts
+        self.assertEqual((block["appid"], block["http"], block["error"]),
+                         (2001, 429, "HTTP_429"))
+        self.assertEqual((companion["appid"], companion["http"], companion["error"]),
+                         (2002, 200, None))
+        self.assertGreater(companion["started"], block["started"])
+        # The block completion is clamped up to the reservation high-water mark, so no
+        # request appears to start after the block.
+        self.assertEqual(block["finished"], companion["started"])
+        self.assertIsNone(block["artifact"])
+        self.assertEqual(verified.control["status"], "BLOCKED")
+        metrics = R.concurrency_metrics(verified)
+        self.assertEqual((metrics["rate_limited"], metrics["starts_after_block"]), (1, 0))
+        self.assertEqual(metrics["first_block_at"], P.iso(block["finished"]))
+        self.assertEqual(metrics["error_counts"], {"HTTP_429": 1})
+        self.assertLessEqual(PACK.scan_overlap(attempts)["peak"], cfg.concurrency)
+
+    def test_5d_n1_rollback_past_block_start_keeps_real_block_signal(self):
+        """N1 (2): the rollback makes the block completion earlier than its own start."""
+        cfg = self._gap_cfg("b5d-n1-b", concurrency=2, store_min_gap_s=0.5)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [2001, 2002], target_stages=["html"])
+        clock = _ShiftedWall()
+        entered = threading.Event()
+        calls = []
+
+        def transport(job, tls, control):
+            calls.append(job["appid"])
+            if job["appid"] == 2001:
+                own_entry = clock.time()
+                entered.wait(timeout=15.0)
+                # Wall steps back so far that the 429 completion reads 0.15 s before this
+                # attempt's own reserved start (still inside the 5 s clock tolerance).
+                clock.set_wall(own_entry - 0.15)
+                return 429, 5, None
+            entered.set()
+            time.sleep(0.8)
+            return 200, None, html_wire(job["appid"])
+
+        with patch.object(C, "time", clock):
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+        self.assertEqual(code, 2)
+        self.assertEqual(calls, [2001, 2002])
+        # Before the fix the 429 was rewritten as a zero-length CLOCK_INVERSION record:
+        # halt_reason closed the batch as CLOCK and metrics lost rate_limited/first_block_at.
+        self.assertEqual(self.control(db)["status"], "BLOCKED")
+        self.assertEqual(L.halt_reason(db), "BLOCKED")
+        rows = self.attempts(db)
+        self.assertEqual([(r["appid"], r["http"], r["error"]) for r in rows],
+                         [(2001, 429, "HTTP_429"), (2002, 200, None)])
+        self.assertNotIn("CLOCK_INVERSION", [r["error"] for r in rows])
+        verified = self._publish(folder, "b5d-n1-b.zip")
+        attempts = sorted(verified.attempts, key=lambda r: r["seq"])
+        block, companion = attempts
+        self.assertEqual((block["http"], block["error"], block["artifact"],
+                          block["bytes"], block["sha256"]),
+                         (429, "HTTP_429", None, None, None))
+        self.assertEqual(block["finished"], companion["started"])
+        self.assertGreater(block["finished"], block["started"])
+        self.assertNotIn("raw/000001.body", verified.records)
+        self.assertIn("raw/000002.body", verified.records)
+        self.assertEqual((companion["http"], companion["error"]), (200, None))
+        self.assertEqual(verified.control["status"], "BLOCKED")
+        metrics = R.concurrency_metrics(verified)
+        self.assertEqual((metrics["rate_limited"], metrics["failed"],
+                          metrics["starts_after_block"]), (1, 1, 0))
+        self.assertEqual(metrics["first_block_at"], P.iso(block["finished"]))
+        self.assertEqual(metrics["error_counts"], {"HTTP_429": 1})
+        self.assertEqual((metrics["system_failed"], metrics["item_failed"]), (1, 0))
+
+    def test_5d_n1_normal_concurrent_path_unchanged(self):
+        """The lock only guards the critical section; normal concurrency is not serialised."""
+        cfg = self._gap_cfg("b5d-n1-ok", concurrency=2, max_calls=10)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [3001, 3002],
+                         target_stages=["html", "review:english"])
+        transport = FakeTransport(simple_responder(latency=0.15))
+        code = C.run_batch(folder, cfg, transport=transport, hard_timer=False, verbose=False)
+        self.assertEqual(code, 0)
+        rows = self.attempts(db)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(transport.calls), 4)
+        self.assertEqual([r["seq"] for r in rows], [1, 2, 3, 4])
+        self.assertTrue(all(r["error"] is None and r["http"] == 200 for r in rows))
+        self.assertEqual(transport.peak, 2)
+        self.assertEqual(sweep_peak(rows)[0], 2)
+        self.assertLessEqual(sweep_peak(rows)[0], cfg.concurrency)
+        self.assertTrue(all(r["started"] <= r["finished"] for r in rows))
+        self.assertEqual([r["started"] for r in rows], sorted(r["started"] for r in rows))
+        self.assertEqual(self.control(db)["status"], "DONE")
+        verified = self._publish(folder, "b5d-n1-ok.zip")
+        metrics = R.concurrency_metrics(verified)
+        self.assertEqual((metrics["peak_concurrency"], metrics["starts_after_block"],
+                          metrics["rate_limited"]), (2, 0, 0))
+
+    # ------------------------------------------------------------------
+    # N2: worker_start clamps a resume after wall rollback to last_wall.
+    # ------------------------------------------------------------------
+    def test_5d_n2_worker_start_clamps_resume_to_last_wall(self):
+        start, mono0 = 1_700_000_000.0, 500.0
+        cfg = self._gap_cfg("b5d-n2-resume", concurrency=1)
+        folder = self.root / "b5d-n2-resume"
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        with db:
+            L.add_sample(db, "retry_gap", [901, 902], target_stages=["html"])
+        worker1 = L.worker_start(db, start)
+        ready, _wait, pending = L.pick_many(db, start, 1)
+        seq1 = L.reserve(db, ready[0][0], worker1, start, mono0 + 1.0, ready[0][1], pending)
+        wire1 = html_wire(901)
+        result1, body1 = P.decode("html", 901, "english", wire1, start + 50.0)
+        ev1 = L.event(seq1, start + 50.0, 200, result=result1, wire=wire1)
+        width = L.head(db)["seq_width"]
+        L.save(folder, ev1, body1, width=width)
+        L.finish(db, folder, ev1)
+        # Worker 1 pauses at start+50: ended = stopped = last_wall = start+50.
+        L.worker_stop(db, worker1, "PAUSE_TEST", start + 50.0)
+        control = self.control(db)
+        self.assertEqual((control["last_wall"], control["stopped"], control["status"]),
+                         (start + 50.0, start + 50.0, "PAUSE_TEST"))
+        # Wall steps back 2 s: resume at start+48 must not record a worker start before
+        # last_wall (and hence before worker 1's ended).
+        worker2 = L.worker_start(db, start + 48.0)
+        workers = [dict(r) for r in db.execute("SELECT * FROM workers ORDER BY id")]
+        self.assertEqual((workers[0]["started"], workers[0]["ended"], workers[0]["outcome"]),
+                         (start, start + 50.0, "PAUSE_TEST"))
+        self.assertEqual(workers[1]["id"], worker2)
+        self.assertEqual(workers[1]["started"], start + 50.0)
+        self.assertGreaterEqual(workers[1]["started"], control["last_wall"])
+        # The resumed worker settles the remaining job normally and closes as DONE.
+        ready2, _wait2, pending2 = L.pick_many(db, start + 50.0, 1)
+        self.assertEqual((ready2[0][0]["stage"], ready2[0][0]["appid"]), ("html", 902))
+        seq2 = L.reserve(db, ready2[0][0], worker2, start + 50.0, mono0 + 52.0,
+                         ready2[0][1], pending2)
+        self.assertEqual(seq2, 2)
+        wire2 = html_wire(902)
+        result2, body2 = P.decode("html", 902, "english", wire2, start + 51.0)
+        ev2 = L.event(seq2, start + 51.0, 200, result=result2, wire=wire2)
+        L.save(folder, ev2, body2, width=width)
+        L.finish(db, folder, ev2)
+        L.worker_stop(db, worker2, "DONE", start + 52.0)
+        self.assertEqual(self.control(db)["status"], "DONE")
+        verified = self._publish(folder, "b5d-n2-resume.zip")
+        metrics = R.metrics(verified)
+        self.assertEqual(len(metrics["resume"]), 1)
+        resume = metrics["resume"][0]
+        self.assertEqual((resume["from_worker"], resume["to_worker"],
+                          resume["previous_outcome"]), (1, 2, "PAUSE_TEST"))
+        # Before the fix worker 2 started at start+48 and pause_seconds was -2.0.
+        self.assertEqual(resume["pause_seconds"], 0.0)
+        self.assertGreaterEqual(resume["pause_seconds"], 0.0)
+        # Normal resume (no rollback) still records the actual resume instant.
+        folder2 = self.root / "b5d-n2-normal"
+        L.create(folder2, start, mono0, config=cfg)
+        db2 = L.connect(folder2)
+        self.addCleanup(db2.close)
+        w1 = L.worker_start(db2, start)
+        L.worker_stop(db2, w1, "PAUSE_TEST", start + 10.0)
+        w2 = L.worker_start(db2, start + 15.0)
+        row = db2.execute("SELECT started FROM workers WHERE id=?", (w2,)).fetchone()
+        self.assertEqual(row["started"], start + 15.0)
+
+    # ------------------------------------------------------------------
+    # N3: finish before waiting for the dispatch floor; still wait when work remains.
+    # ------------------------------------------------------------------
+    def test_5d_n3_rollback_after_last_job_still_finishes_done(self):
+        # window 48 s / reserve 45 s: a 3 s wall catch-up wait would cross the reserve
+        # line as TIME; the batch has nothing left to do and must close as DONE at once.
+        cfg = self._gap_cfg("b5d-n3-done", concurrency=1, window_seconds=48,
+                            reserve_seconds=45)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [2101], target_stages=["html"])
+        clock = _ShiftedWall()
+        real_finish = L.finish
+
+        def finish_then_rollback(db_, folder_, ev):
+            real_finish(db_, folder_, ev)
+            clock.shift(-3.0)  # wall steps back 3 s right after the last completion
+
+        with patch.object(C, "time", clock), \
+                patch.object(L, "finish", side_effect=finish_then_rollback):
+            began = time.monotonic()
+            code = C.run_batch(folder, cfg,
+                               transport=FakeTransport(simple_responder(latency=0.3)),
+                               hard_timer=False, verbose=False)
+            elapsed = time.monotonic() - began
+        self.assertEqual(code, 0)
+        # Before the fix the loop slept for the wall clock to catch up, hit the reserve
+        # line after ~3 s and closed the finished batch as TIME.
+        self.assertEqual(self.control(db)["status"], "DONE")
+        self.assertEqual(L.status(db)["state"], "DONE")
+        rows = self.attempts(db)
+        self.assertEqual([(r["appid"], r["error"], r["http"]) for r in rows],
+                         [(2101, None, 200)])
+        self.assertLess(elapsed, 1.5)
+        control = self.control(db)
+        self.assertEqual((control["stopped"], control["last_wall"]),
+                         (rows[0]["finished"], rows[0]["finished"]))
+        verified = self._publish(folder, "b5d-n3-done.zip")
+        self.assertEqual((verified.control["status"], verified.attempts[0]["error"]),
+                         ("DONE", None))
+
+    def test_5d_n3_pending_and_inflight_still_wait_for_dispatch_floor(self):
+        # (a) rollback while one job is still queued: the loop waits for the floor before
+        # dispatching the remaining job (reserve would refuse CLOCK otherwise).
+        cfg = self._gap_cfg("b5d-n3-floor-a", concurrency=1)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [2201, 2202], target_stages=["html"])
+        clock = _ShiftedWall()
+        real_finish = L.finish
+        finished = []
+
+        def finish_then_rollback_once(db_, folder_, ev):
+            real_finish(db_, folder_, ev)
+            finished.append(ev["seq"])
+            if len(finished) == 1:
+                clock.shift(-0.5)
+
+        transport = FakeTransport(simple_responder(latency=0.05))
+        with patch.object(C, "time", clock), \
+                patch.object(L, "finish", side_effect=finish_then_rollback_once):
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.control(db)["status"], "DONE")
+        rows = self.attempts(db)
+        self.assertEqual([(r["appid"], r["error"]) for r in rows],
+                         [(2201, None), (2202, None)])
+        self.assertGreaterEqual(rows[1]["started"], rows[0]["finished"])
+        # The second transport call started only after the wall clock caught up (~0.5 s).
+        self.assertGreaterEqual(transport.calls[1]["started"] - transport.calls[0]["started"],
+                                0.4)
+        # (b) rollback while a request is in flight: nothing new is reserved behind the
+        # floor; once the flight lands, the next attempt starts at or after its finish.
+        cfg2 = self._gap_cfg("b5d-n3-floor-b", concurrency=1)
+        folder2, _, db2, _ = self.open_batch(cfg2, start_worker=False)
+        with db2:
+            L.add_sample(db2, "retry_gap", [2301, 2302], target_stages=["html"])
+        clock2 = _ShiftedWall()
+        seen = []
+
+        def transport2(job, tls, control):
+            seen.append(job["appid"])
+            if len(seen) == 1:
+                clock2.shift(-0.25)  # wall steps back while the first request is in flight
+                time.sleep(0.4)
+                return 200, None, html_wire(job["appid"])
+            time.sleep(0.05)
+            return 200, None, html_wire(job["appid"])
+
+        with patch.object(C, "time", clock2):
+            code2 = C.run_batch(folder2, cfg2, transport=transport2, hard_timer=False,
+                                verbose=False)
+        self.assertEqual(code2, 0)
+        self.assertEqual(seen, [2301, 2302])
+        self.assertEqual(self.control(db2)["status"], "DONE")
+        rows2 = self.attempts(db2)
+        self.assertEqual([(r["appid"], r["error"], r["http"]) for r in rows2],
+                         [(2301, None, 200), (2302, None, 200)])
+        self.assertGreaterEqual(rows2[1]["started"], rows2[0]["finished"])
+
+    # ------------------------------------------------------------------
+    # N4: branches of the 5C S5-04 fixes that were not driven through work_batch.
+    # ------------------------------------------------------------------
+    def test_5d_n4_work_batch_midwave_floor_break_then_dispatch_after_catchup(self):
+        cfg = self._gap_cfg("b5d-n4-wave", concurrency=2)
+        folder, _, db, _ = self.open_batch(cfg, start_worker=False)
+        with db:
+            L.add_sample(db, "retry_gap", [3001], target_stages=["html", "review:english"])
+        clock = _ShiftedWall()
+        real_reserve = L.reserve
+        reserved = []
+
+        def reserve_then_rollback(db_, job_, worker_, now_, mono_, gap_, pending_):
+            seq = real_reserve(db_, job_, worker_, now_, mono_, gap_, pending_)
+            reserved.append((job_["stage"], now_, time.monotonic()))
+            if len(reserved) == 1:
+                clock.shift(-1.0)  # wall steps back right after the first reservation
+            return seq
+
+        calls = []
+
+        def transport(job, tls, control):
+            calls.append(job["stage"])
+            if job["stage"] == "html":
+                time.sleep(1.2)
+                return 200, None, html_wire(job["appid"])
+            time.sleep(0.02)
+            return 200, None, review_wire(50)
+
+        with patch.object(C, "time", clock), \
+                patch.object(L, "reserve", side_effect=reserve_then_rollback):
+            code = C.run_batch(folder, cfg, transport=transport, hard_timer=False,
+                               verbose=False)
+        self.assertEqual(code, 0)
+        # Both rows of the first wave were ready (one per lane), but after the rollback the
+        # second row saw started < dispatch_floor mid-wave and broke out instead of letting
+        # reserve() refuse with CLOCK. It was dispatched only once the wall caught up.
+        self.assertEqual([stage for stage, _, _ in reserved], ["html", "review"])
+        self.assertEqual(calls, ["html", "review"])
+        self.assertGreaterEqual(reserved[1][2] - reserved[0][2], 0.9)
+        self.assertGreaterEqual(reserved[1][1], reserved[0][1])
+        self.assertEqual(self.control(db)["status"], "DONE")
+        rows = self.attempts(db)
+        self.assertEqual([(r["stage"], r["error"], r["http"]) for r in rows],
+                         [("html", None, 200), ("review", None, 200)])
+        self.assertGreaterEqual(rows[1]["started"], rows[0]["started"])
+        self.assertLessEqual(PACK.scan_overlap(rows)["peak"], cfg.concurrency)
+        verified = self._publish(folder, "b5d-n4-wave.zip")
+        self.assertEqual([(a["stage"], a["error"]) for a in verified.attempts],
+                         [("html", None), ("review", None)])
+
+    def test_5d_n4_finish_rejects_time_order_events_without_writing(self):
+        start, mono0 = 1_700_000_000.0, 500.0
+        cfg = self._gap_cfg("b5d-n4-order", concurrency=1)
+        folder = self.root / "b5d-n4-order"
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        with db:
+            L.add_sample(db, "retry_gap", [2401], target_stages=["html"])
+        worker = L.worker_start(db, start)
+        ready, _wait, pending = L.pick_many(db, start, 1)
+        seq = L.reserve(db, ready[0][0], worker, start, mono0 + 1.0, ready[0][1], pending)
+        self.assertEqual(seq, 1)
+        job_id = self.attempts(db)[0]["job"]
+        # (1) finished earlier than the attempt's own started: refused, nothing written.
+        early = L.event(seq, start - 0.25, 429, "HTTP_429", 5)
+        with self.assertRaises(P.Invalid) as caught:
+            L.finish(db, folder, early)
+        self.assertEqual(caught.exception.args[0], "TIME_ORDER")
+        self.assertFalse(db.in_transaction)
+        row = self.attempts(db)[0]
+        self.assertEqual((row["finished"], row["http"], row["error"], row["artifact"],
+                          row["bytes"], row["sha256"]), (None, None, None, None, None, None))
+        self.assertEqual(self.control(db)["last_wall"], start)
+        self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",
+                                    (job_id,)).fetchone()[0], "flying")
+        self.assertEqual(self.control(db)["pending"], 0)
+        # (2) finished not earlier than the (white-box damaged) attempt row but earlier
+        # than the batch started: the batch-start bound refuses with the same code.
+        with db:
+            db.execute("UPDATE attempts SET started=? WHERE seq=?", (start - 10.0, seq))
+        early_batch = L.event(seq, start - 5.0, 429, "HTTP_429", 5)
+        with self.assertRaises(P.Invalid) as caught:
+            L.finish(db, folder, early_batch)
+        self.assertEqual(caught.exception.args[0], "TIME_ORDER")
+        self.assertFalse(db.in_transaction)
+        self.assertIsNone(self.attempts(db)[0]["finished"])
+        self.assertIsNone(self.attempts(db)[0]["error"])
+        self.assertEqual(self.control(db)["last_wall"], start)
+        self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",
+                                    (job_id,)).fetchone()[0], "flying")
+        # A valid settlement of the still-pending attempt is accepted afterwards.
+        with db:
+            db.execute("UPDATE attempts SET started=? WHERE seq=?", (start, seq))
+        wire = html_wire(2401)
+        result, body = P.decode("html", 2401, "english", wire, start + 1.0)
+        ev = L.event(seq, start + 1.0, 200, result=result, wire=wire)
+        L.save(folder, ev, body, width=L.head(db)["seq_width"])
+        L.finish(db, folder, ev)
+        done = self.attempts(db)[0]
+        self.assertEqual((done["finished"], done["error"], done["http"]),
+                         (start + 1.0, None, 200))
+
+    def test_5d_n4_attempt_interrupted_clamp_and_exception_branch_inversion(self):
+        start = 1_700_000_000.0
+        job = dict(id=1, cohort="retry_gap", appid=2402, stage="html", arg="english")
+        control = dict(started=start, mono=500.0, deadline=start + 600.0,
+                       last_wall=start + 10.0, window_s=600.0, reserve_s=45, status="RUNNING")
+
+        def forbidden(*_args):
+            raise AssertionError("transport must not be called after stop is set")
+
+        # (a) F3 local INTERRUPTED after the stop event: a completion earlier than the
+        # reserved start is clamped up to it and the transport is never called.
+        stop = threading.Event()
+        stop.set()
+        with patch.object(C.time, "time", return_value=start + 8.5):
+            ev, body = C.attempt(job, 3, None, control, forbidden, stop=stop)
+        self.assertIsNone(body)
+        self.assertEqual((ev["error"], ev["http"], ev["finished"], ev["result"],
+                          ev["artifact"], ev["wire_bytes"], ev["wire_sha"]),
+                         ("INTERRUPTED", None, start + 10.0, None, None, None, None))
+        # (b) exception-branch inversion: an in-flight non-block failure whose completion
+        # reads earlier than its reserved start is a zero-length CLOCK_INVERSION record.
+        stop2 = threading.Event()
+
+        def timing_out(*_args):
+            raise TimeoutError("synthetic")
+
+        with patch.object(C.time, "time", return_value=start + 8.5):
+            ev2, body2 = C.attempt(job, 4, None, control, timing_out, stop=stop2)
+        self.assertIsNone(body2)
+        self.assertFalse(stop2.is_set())
+        self.assertEqual((ev2["error"], ev2["http"], ev2["finished"], ev2["result"],
+                          ev2["wire_bytes"], ev2["wire_sha"], ev2["artifact"]),
+                         ("CLOCK_INVERSION", None, start + 10.0, None, None, None, None))
+        # (c) a block-class exception is a real block signal: stop is set before the
+        # completion is taken and the completion is clamped to the reserved start instead
+        # of being downgraded to CLOCK_INVERSION.
+        stop3 = threading.Event()
+        calls = []
+
+        def challenge(*_args):
+            calls.append(time.time())
+            raise P.Invalid("CHALLENGE")
+
+        with patch.object(C.time, "time", return_value=start + 8.5):
+            ev3, body3 = C.attempt(job, 5, None, control, challenge, stop=stop3)
+        self.assertIsNone(body3)
+        self.assertTrue(stop3.is_set())
+        self.assertEqual(calls, [start + 8.5])
+        self.assertEqual((ev3["error"], ev3["http"], ev3["finished"], ev3["result"],
+                          ev3["artifact"]), ("CHALLENGE", None, start + 10.0, None, None))
 
 
 if __name__ == "__main__":
