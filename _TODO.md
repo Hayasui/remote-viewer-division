@@ -37,9 +37,10 @@
 
 ## 2026-12-23 阶段 5 与极小验证
 
-- [ ] 阶段 5A｜纯离线代码改造（进行中，施工 `three-seven/deepseek-v4.1-flash` high）：F7b（`apply_bundle` 按片事务、`check_lineage_series` 单遍分组解包、消除双套句柄常驻、`verify.py` 清单式归档输入）；F9 `plan_incremental` 分片切片（`--cohort`/`--shard-size`）；F10.4 遗留（NTP 回拨 `CLOCK` 容忍、`open_v2_archive` 缺侧边摘要须显式要求）；阶段 2 遗留 D3 `settled` 极端时钟边角与 D4 `residual_system_jobs` 未排除 catalog 阶段；新增只读指标 `non_302_item_failure_ratio`（旧键不变）；补对应离线单测。不改业务口径、不联网、不改治理文档、不自行提交；管家独立复跑验收后提交。
-- [ ] 阶段 5B｜纯离线（待 5A 验收后）：0 样本纯目录快照批最小支持（`fetch_catalog=1`、空样本可自然 `DONE`、verify/export 兼容）；`steam/plan.py` 静态阶梯切片函数（产出标准 `rv-steam-plan-1` `mode="shard"`）；全历史 S1 6 + B6-C 3 例 `html/HTTP_302` 离线 `details` 特征对照；10 片真实 ZIP 全路径 `build-series`/`audit-series`/`rebuild-series` 验速与全量预算/盘容回校；完成后送 Neon high 独立审核。
-- [ ] RV-COOKIE-20261223 极小匿名 Cookie 验证：见[极小验证授权单](过程记录/极小验证授权单_20261223.md)；只写 `_scratch\极小验证_20261223\`，匿名、不登录、不读凭据、最多 45 次请求；执行一次即关闭，结果回执待写；若旧脚本做法有效再另议升 `rv-s1-b0.2` 与口径修改。
+- [x] 阶段 5A｜纯离线代码改造（已完成并验收 2026-12-23，施工 `three-seven/deepseek-v4.1-flash` high）：提交 `4d2a157`（本地未推送；基线 `4678480`；11 文件 +837/−52）——F7b（`apply_bundle` 按片单事务+观察级 SAVEPOINT、`check_lineage_series` `texts` 每 detail 单次解包、`requests` 流式、`build_series` 释放首套 v2 读者、`verify.py --archive-list`）；F9 `plan_incremental --cohort/--shard-size` 有序子计划；F10.4 遗留（v2 `CLOCK_TOLERANCE=5.0`、`open_v2_archive` 缺侧边摘要拒收 `ARCHIVE_DIGEST`）；D3 `settled` 取 `restore` 后最新 `last_wall` 与 D4 `residual_system_jobs` 计入 catalog 阶段；新增只读指标 `non_302_item_failure_ratio`（旧键不变）。管家干净 HEAD 独立复跑 `Ran 121 tests / OK (skipped=1) / EXIT=0`；施工方真实 B7 三片只读冒烟 build 46.75s/audit 18.39s/rebuild 28.14s/`byte_identical=true`（管家仅核日志）。见[阶段5A验收回执](过程记录/Steam_阶段5A验收回执_20261223.md)。
+- [ ] 阶段 5B｜纯离线（待开工）：0 样本纯目录快照批最小支持（`fetch_catalog=1`、空样本可自然 `DONE`、verify/export 兼容）；`steam/plan.py` 静态阶梯切片函数（产出标准 `rv-steam-plan-1` `mode="shard"`）；全历史 S1 6 + B6-C 3 例 `html/HTTP_302` 离线 `details` 特征对照；10 片真实 ZIP 全路径 `build-series`/`audit-series`/`rebuild-series` 验速与全量预算/盘容回校；完成后送 Neon high 独立审核。
+- [x] RV-COOKIE-20261223 极小匿名 Cookie 验证（2026-12-23 执行一次并关闭）：见[授权单](过程记录/极小验证授权单_20261223.md)；26 次请求、零中止、间隔 2609–2610 ms；臂 A 旧脚本原样 6 个 302 全部 `302→302→200` 到 login 页、标签 0（对照 521790 得 20 标签）；臂 B 新管线最小版 6 个 302 全部直接 302 `agecheck`、对照 200 得 20 标签。结论：**放弃把旧脚本匿名 Cookie 做法搬入（A2），维持 A1**，不升 `rv-s1-b0.2`；见[极小验证回执](过程记录/极小验证_旧脚本Cookie_回执_20261223.md)。
+- [ ] 阶段 5 后「基于现实场景」测试咨询（用户 2026-12-23 新指示）：在继续阶段 5B/6 前把分叉会话讨论（笔记 X7ZECS）发 Neon high，问是否先做一轮低成本、尽量只读的现实场景侦察/验证及如何沉淀治理；回执回来后据其建议决定是否插入及怎么改治理（待办细节回执后回填）。
 - [ ] 阶段 6A 采集授权单草案（待阶段 5 末 10 片验速后落定）：写入 B1 三档门禁、D1 3+1 档静态阶梯（0–5% 探针 `2×1,200` 校准后回校）、独立纯 v2 新库不挂 S1 报备、分段授权（6A 上限约 12,000 次；校准后 15–20 片/批滚动）、磁盘红线 ≥50 GiB、`retry_gap` 首轮不混且不对 `HTTP_302` 盲目重跑；全网请求须用户签字才生效。
 - [ ] 下游 Searchlight 口径同步：按标签检索/聚合须联查 `games.html_status`/`gaps`，无标签不等于无该标签；按跨项目流程在两侧落档由用户签认。
 
