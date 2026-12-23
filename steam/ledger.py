@@ -35,6 +35,11 @@ MAX_CALLS = 2000
 WINDOW = 3600
 RESERVE = 40
 INTERRUPT_AT = 100
+# F10.4: production (v2) ledgers tolerate small NTP wall-clock step-backs of up to this
+# many seconds and are governed by the monotonic window. Only a significant rollback
+# (wall earlier than last_wall by more than this tolerance) closes the batch as CLOCK.
+# Legacy S1-local ledgers keep their original 1 ms tolerance unchanged.
+CLOCK_TOLERANCE = 5.0
 CLOSED = ("DONE", "TIME", "COUNT", "BLOCKED", "CHECK", "CLOCK")
 CATALOG_GAP = 4.0
 BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
@@ -308,10 +313,17 @@ def _field(row, key, default=None):
 
 
 def left(control, wall, mono):
-    if wall < control["last_wall"] - .001 or mono < control["mono"]:
+    window = _field(control, "window_s", None)
+    if window is None:
+        # Legacy S1-local ledger: original strict wall/monotonic behaviour.
+        if wall < control["last_wall"] - .001 or mono < control["mono"]:
+            return -1
+        return min(control["deadline"] - wall, WINDOW - (mono - control["mono"]))
+    # F10.4 production ledger: tolerate small wall step-backs; the monotonic window
+    # governs the remaining run time so wall adjustments neither extend nor shorten it.
+    if wall < control["last_wall"] - CLOCK_TOLERANCE or mono < control["mono"]:
         return -1
-    window = _field(control, "window_s", WINDOW)
-    return min(control["deadline"] - wall, window - (mono - control["mono"]))
+    return window - (mono - control["mono"])
 
 
 def check_limits(db, now, mono):
@@ -324,9 +336,16 @@ def check_limits(db, now, mono):
         max_calls, reserve_s, window_s = MAX_CALLS, RESERVE, WINDOW
     if used(db) >= max_calls:
         return "COUNT"
-    if now < c["last_wall"] - .001 or mono < c["mono"]:
-        return "CLOCK"
-    remaining = min(c["deadline"] - now, window_s - (mono - c["mono"]))
+    if is_v2(db):
+        # F10.4: only a significant wall rollback (> CLOCK_TOLERANCE) or a backward
+        # monotonic clock triggers CLOCK; the window is controlled monotonically.
+        if now < c["last_wall"] - CLOCK_TOLERANCE or mono < c["mono"]:
+            return "CLOCK"
+        remaining = window_s - (mono - c["mono"])
+    else:
+        if now < c["last_wall"] - .001 or mono < c["mono"]:
+            return "CLOCK"
+        remaining = min(c["deadline"] - now, window_s - (mono - c["mono"]))
     return "TIME" if remaining <= reserve_s else None
 
 

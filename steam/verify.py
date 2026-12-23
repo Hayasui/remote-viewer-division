@@ -58,20 +58,45 @@ def worktree_head():
 
 
 def open_v2_archive(path, expected=None):
-    """Stream-verify one v2 shard; use a pinned digest, its .sha256 sidecar, or its own hash."""
+    """Stream-verify one v2 shard against a pinned digest or its ``.sha256`` sidecar.
+
+    F10.4: a missing sidecar without an explicit digest is rejected (``ARCHIVE_DIGEST``)
+    instead of silently hashing the archive against itself.
+    """
     path = Path(path)
     P.require(path.is_file(), "ARCHIVE_MISSING")
     if expected is None:
         side = path.with_name(path.name + ".sha256")
-        if side.is_file():
-            parts = side.read_text(encoding="utf-8").split()
-            P.require(len(parts) == 2 and parts[1] == path.name, "DETACHED_HASH")
-            expected = parts[0]
-        else:
-            expected = B.file_sha(path)
+        P.require(side.is_file(), "ARCHIVE_DIGEST")
+        parts = side.read_text(encoding="utf-8").split()
+        P.require(len(parts) == 2 and parts[1] == path.name, "DETACHED_HASH")
+        expected = parts[0]
     P.require(isinstance(expected, str) and bool(re.fullmatch("[0-9a-f]{64}", expected)),
               "ARCHIVE_HASH")
     return B.verify_bundle(path, expected)
+
+
+def read_archive_list(path):
+    """Read an ordered archive manifest: one path per line, blank lines and # comments skip.
+
+    Relative paths resolve against the list file's own folder.
+    """
+    file = Path(path)
+    P.require(file.is_file(), "ARCHIVE_LIST")
+    try:
+        text = file.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        raise P.Invalid("ARCHIVE_LIST") from None
+    entries = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        candidate = Path(line)
+        if not candidate.is_absolute():
+            candidate = file.parent / candidate
+        entries.append(str(candidate))
+    return entries
 
 
 def _parse_catalog(path):
@@ -92,6 +117,14 @@ def _plan_meta(plan):
     doc = plan.document
     return dict(batch_id=doc["batch_id"], kind=doc["kind"], mode=doc["mode"],
                 plan_sha256=plan.sha256, count=len(doc.get("items", [])))
+
+
+def _incremental_shard_meta(plan):
+    item = _plan_meta(plan)
+    doc = plan.document
+    item.update(cohort=doc["shard_cohort"], shard_index=doc["shard_index"],
+                shard_total=doc["shard_total"])
+    return item
 
 
 def _write_plan(plan, out_dir):
@@ -140,9 +173,11 @@ def _close_abandoned(folder, commit):
     instant is clamped into the ledger's own window rather than the wall clock of this
     command, so a late offline closure cannot overlap a later shard or inflate batch
     duration: ``settled = max(min(now, deadline), last_wall, max(ended))`` with
-    ``last_wall``/``max(ended)`` taken from the ledger as it was before restore (worker
-    end falls back to ``started`` when no worker ever ended). An already closed ledger
-    is reported unchanged.
+    ``last_wall`` taken from the ledger after ``restore`` has committed any landed
+    orphan events (D3 micro-fix: a wall-clock rollback after the last event cannot make
+    ``control.stopped`` earlier than that attempt's ``finished``) and ``max(ended)``
+    from the workers table before restore (falling back to ``started`` when no worker
+    ever ended). An already closed ledger is reported unchanged.
     """
     folder = Path(folder)
     P.require(folder.is_dir() and (folder / "ledger.sqlite").is_file(), "LEDGER_MISSING")
@@ -160,8 +195,10 @@ def _close_abandoned(folder, commit):
                 "SELECT max(ended) FROM workers WHERE ended IS NOT NULL").fetchone()[0]
             if max_ended is None:
                 max_ended = before["started"]
-            settled = max(min(now, before["deadline"]), before["last_wall"], max_ended)
             L.restore(db, folder, now)
+            # D3 micro-fix: restore may commit orphan events and advance last_wall.
+            latest = L.head(db)
+            settled = max(min(now, latest["deadline"]), latest["last_wall"], max_ended)
             outcome = L.halt_reason(db) or "TIME"
             worker = L.worker_start(db, settled)
             L.worker_stop(db, worker, outcome, settled)
@@ -178,6 +215,9 @@ def _plan_command(args, commit):
         result = _inspect_plan(args.plan)
         result["script_commit"] = commit
         return result
+    cohort = getattr(args, "cohort", None)
+    if cohort is not None:
+        P.require(bool(args.db), "ARGS_REQUIRED")
     ids = _parse_catalog(args.catalog)
     if args.db:
         gap_filter = None
@@ -188,13 +228,20 @@ def _plan_command(args, commit):
                 raise P.Invalid("GAP_FILTER") from None
         result = PLAN.plan_incremental(
             args.db, ids, batch_id=args.batch_id or "incremental",
-            retry_batch_id=args.retry_batch_id, gap_filter=gap_filter)
+            retry_batch_id=args.retry_batch_id, gap_filter=gap_filter,
+            cohort=cohort, shard_size=args.shard_size)
         payload = dict(kind="incremental", counts=dict(result.counts), source=dict(result.source),
                        excluded=len(result.excluded), unclassified=len(result.unclassified),
                        absent_from_catalog=len(result.absent_from_catalog),
                        incremental=None, retry_gap=None, script_commit=commit)
+        if result.shards:
+            payload["shards"] = [dict(_incremental_shard_meta(plan),
+                                      **({"path": _write_plan(plan, args.out_dir)}
+                                         if args.out_dir else {}))
+                                 for plan in result.shards]
         if args.out_dir:
-            P.require(result.incremental is not None or result.retry_gap is not None, "NO_PLANS")
+            P.require(result.incremental is not None or result.retry_gap is not None
+                      or bool(result.shards), "NO_PLANS")
             if result.incremental is not None:
                 payload["incremental"] = dict(
                     _plan_meta(result.incremental),
@@ -243,7 +290,11 @@ def series_check(args):
         return _close_abandoned(args.ledger, commit)
     if command == "plan":
         return _plan_command(args, commit)
-    paths = args.archives or []
+    paths = list(args.archives or [])
+    archive_list = getattr(args, "archive_list", None)
+    if archive_list is not None:
+        P.require(not paths, "ARCHIVE_ARGS")
+        paths = read_archive_list(archive_list)
     if command == "seal-shard":
         P.require(args.ledger and args.target, "ARGS_REQUIRED")
         options = dict(script_commit=commit)
@@ -286,12 +337,15 @@ def series_check(args):
             reader.close()
     P.require(command in ("build-series", "audit-series", "rebuild-series"), "UNKNOWN_COMMAND")
     P.require(bool(paths), "ARCHIVE_REQUIRED")
+    if args.archive_sha is not None:
+        P.require(len(paths) == 1, "ARCHIVE_ARGS")
     readers = []
     try:
         if args.s1_baseline:
             readers.append(E.open_s1_baseline())
         for path in paths:
-            readers.append(open_v2_archive(path))
+            readers.append(open_v2_archive(
+                path, args.archive_sha if len(paths) == 1 else None))
         identity = E.series_id(readers)
         target = Path(args.target) if args.target else E.series_target(identity)
         if command == "build-series":
@@ -388,6 +442,9 @@ def main():
     # v2 shard / multi-batch series options (ignored by the legacy commands above).
     ap.add_argument("--archive", action="append", dest="archives",
                     help="v2 shard ZIP; repeat in series order for series commands")
+    ap.add_argument("--archive-list",
+                    help="Text file with one v2 shard ZIP path per line in series order; "
+                         "blank lines and lines starting with # are ignored")
     ap.add_argument("--s1-baseline", action="store_true",
                     help="Prepend the pinned local S1 archive to one or more v2 series inputs")
     ap.add_argument("--ledger", help="v2 ledger folder to seal (seal-shard)")
@@ -399,7 +456,10 @@ def main():
     ap.add_argument("--shard-limit", type=int, help="Uncompressed shard ceiling in bytes")
     ap.add_argument("--plan", help="Inspect one existing canonical plan.json offline")
     ap.add_argument("--catalog", help="JSON file with the AppID list for plan")
-    ap.add_argument("--shard-size", type=int, help="AppIDs per shard for full-shard plans")
+    ap.add_argument("--shard-size", type=int,
+                    help="AppIDs per shard for full-shard plans, or items per sub-plan for "
+                         "incremental plans (--db)")
+    ap.add_argument("--cohort", help="Incremental plan cohort filter: update, rescan or new")
     ap.add_argument("--prefix", help="Batch id prefix for full-shard or bench plans")
     ap.add_argument("--db", help="Previous SQLite file for incremental planning (read-only)")
     ap.add_argument("--batch-id", help="Batch id for the incremental plan")

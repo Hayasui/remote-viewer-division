@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
@@ -466,7 +467,31 @@ def _review_evidence(entry, explicit):
     return item
 
 
-def apply(db, obs):
+@contextmanager
+def _write_scope(db, savepoint):
+    """One atomic unit for an observation.
+
+    Standalone callers keep the original ``with db:`` commit per observation. Inside
+    :func:`apply_bundle`, where one outer transaction spans the whole shard, a named
+    SAVEPOINT gives the same per-observation rollback on error without committing (and
+    fsyncing) every single observation.
+    """
+    if not savepoint:
+        with db:
+            yield
+        return
+    name = "apply_observation"
+    db.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    except BaseException:
+        db.execute(f"ROLLBACK TO {name}")
+        db.execute(f"RELEASE {name}")
+        raise
+    db.execute(f"RELEASE {name}")
+
+
+def apply(db, obs, *, savepoint=False):
     """Idempotent transaction per observation. Conflicts never silently overwrite history.
 
     Targeted follow-ups only carry the stages they fetched. When a stage has no reading
@@ -570,7 +595,7 @@ def apply(db, obs):
         decision, queue = "detail_unknown", "rescan"
     cat = obs.catalog
     P.require(not cat or cat.get("appid") == obs.appid, "CATALOG_ID")
-    with db:
+    with _write_scope(db, savepoint):
         db.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?)",
                    (*key, obs.at, incoming, route, gate, decision))
         registry_sql = """INSERT INTO registry(appid,directory_name,catalog_seq,catalog_row,
@@ -709,6 +734,11 @@ def apply_bundle(db, bundle, *, reindex_after=False):
     The derived FTS index is rebuilt only when ``reindex_after`` is true, so several
     shards can be merged with ``False`` and ``reindex(db)`` run once at the end.
     Returns the number of newly applied observations (0 for a full replay).
+
+    F7b: registration and every observation of one shard are written in a single outer
+    transaction (one commit/fsync per shard instead of one per observation). Each
+    observation uses a SAVEPOINT, so any failure rolls the whole shard back atomically:
+    no partial shard or half-registered batch survives an exception.
     """
     tables = {row[0] for row in db.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -716,12 +746,12 @@ def apply_bundle(db, bundle, *, reindex_after=False):
               "NOT_INITIALIZED")
     stream = observations(bundle)
     _check_order(db, stream)
+    applied = 0
     with db:
         register(db, bundle)
-    applied = 0
-    for obs in stream:
-        if apply(db, obs):
-            applied += 1
+        for obs in stream:
+            if apply(db, obs, savepoint=True):
+                applied += 1
     if reindex_after:
         reindex(db)
     return applied

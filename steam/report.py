@@ -320,7 +320,9 @@ def concurrency_metrics(bundle):
             continue
         final = last_attempt.get(j["id"])
         final_error = None if final is None else final["error"]
-        if final_error not in L.ITEM_ERRORS:
+        # D4 micro-fix: catalog-stage failures are system failures even when the error
+        # code belongs to ITEM_ERRORS (e.g. a catalog HTTP_302).
+        if final is None or final["stage"] == "catalog" or final_error not in L.ITEM_ERRORS:
             residual_system_jobs += 1
     html_attempts = sum(1 for r in rows if r["stage"] == "html")
     html_302 = sum(1 for r in rows if r["stage"] == "html" and r["error"] == "HTTP_302")
@@ -357,6 +359,8 @@ def concurrency_metrics(bundle):
         html_302=html_302,
         html_302_ratio=html_302 / html_attempts if html_attempts else None,
         store_item_failure_ratio=item_failed / store_attempts if store_attempts else None,
+        non_302_item_failure_ratio=((item_failed - html_302) / store_attempts
+                                    if store_attempts else None),
         lanes=lanes)
 
 

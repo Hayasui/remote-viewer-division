@@ -785,6 +785,26 @@ def _detail_lists(history, first, bundle_map, indexes, appid, latest):
     return result
 
 
+def _check_texts(db, bundle_map, indexes):
+    """F7b: verify current texts by ``(appid, batch_id, seq)`` group.
+
+    The three text fields of one detail observation share the same source page, so the
+    body is read and parsed exactly once per detail instead of once per field.
+    """
+    rows = db.execute("SELECT * FROM texts ORDER BY appid,batch_id,seq,field")
+    for (appid, batch, seq), group in groupby(rows, itemgetter("appid", "batch_id", "seq")):
+        attempt = _link_attempt(indexes, batch, seq, "TEXT_REF")
+        P.require(attempt["appid"] == appid and attempt["stage"] == "detail" and
+                  not attempt["error"], "TEXT_REF")
+        stamp = P.iso(attempt["finished"])
+        doc = P.details(bundle_map[batch].body(attempt), appid)
+        for t in group:
+            P.require(t["verified_at"] == stamp, "TEXT_REF")
+            P.require(doc.get(t["field"]) == t["raw_html"] and
+                      t["plain_text"] == M.plain(t["raw_html"]) and
+                      t["source_pointer"] == f"/{t['appid']}/data/{t['field']}", "TEXT_EVIDENCE")
+
+
 def check_lineage_series(db, bundle_map):
     """Trace every stored reference to its physical input in the owning shard archive.
 
@@ -815,11 +835,13 @@ def check_lineage_series(db, bundle_map):
 
     _check_directory_sources(db, bundle_map.values())
 
-    stored_requests = db.execute("SELECT * FROM requests ORDER BY batch_id,seq").fetchall()
+    # F7b: count first, then stream the requests cursor row by row instead of loading
+    # every historical request into a list in memory.
     expected_requests = sum(len(bundle.attempts) for bundle in bundle_map.values())
-    P.require(len(stored_requests) == expected_requests, "REQUEST_SIZE")
+    P.require(db.execute("SELECT count(*) FROM requests").fetchone()[0] == expected_requests,
+              "REQUEST_SIZE")
     seen_requests = set()
-    for item in stored_requests:
+    for item in db.execute("SELECT * FROM requests ORDER BY batch_id,seq"):
         batch = item["batch_id"]
         attempt = _link_attempt(indexes, batch, item["seq"], "REQUEST_PROOF")
         key = (batch, item["seq"])
@@ -896,15 +918,7 @@ def check_lineage_series(db, bundle_map):
                        WHERE appid=? AND kind=? ORDER BY ordinal""", (appid, key))]
             P.require(labels == expected.get(key, []), "CLASSIFICATION_PROOF")
 
-    for t in db.execute("SELECT * FROM texts ORDER BY appid,field"):
-        attempt = _link_attempt(indexes, t["batch_id"], t["seq"], "TEXT_REF")
-        P.require(attempt["appid"] == t["appid"] and attempt["stage"] == "detail" and
-                  not attempt["error"], "TEXT_REF")
-        P.require(t["verified_at"] == P.iso(attempt["finished"]), "TEXT_REF")
-        doc = P.details(bundle_map[t["batch_id"]].body(attempt), t["appid"])
-        P.require(doc.get(t["field"]) == t["raw_html"] and
-                  t["plain_text"] == M.plain(t["raw_html"]) and
-                  t["source_pointer"] == f"/{t['appid']}/data/{t['field']}", "TEXT_EVIDENCE")
+    _check_texts(db, bundle_map, indexes)
 
     for r in db.execute("SELECT * FROM reviews ORDER BY appid,language"):
         attempt = _link_attempt(indexes, r["batch_id"], r["seq"], "COUNTS_EVIDENCE")
@@ -1087,6 +1101,12 @@ def build_series(bundles, target_dir, code_commit):
     stage = staging_root / "series"
     try:
         sha = prepare_series(stage, ordered, bundle_map, code_commit)
+        # F7b: release the first set of v2 shard ZIP handles before the independent audit
+        # reopens every archive; closed BundleReaders stay reusable (lazy reopen).
+        bundle_map = None
+        for reader in ordered:
+            if not isinstance(reader, _S1Baseline):
+                reader.close()
         audit_series(stage, ordered, sha)
         stage.rename(target)
     except BaseException:

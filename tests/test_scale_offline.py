@@ -19,8 +19,10 @@ import tempfile
 import time
 import unittest
 import zipfile
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,7 @@ from steam import package as B
 from steam import plan as PLAN
 from steam import protocol as P
 from steam import report as R
+from steam import verify as V
 
 T1 = "2026-11-30T00:00:00Z"
 T2 = "2026-12-01T00:00:00Z"
@@ -553,6 +556,181 @@ class R8Series(unittest.TestCase):
                                             newline="\n")
         self.assertInvalid("LOGICAL_HASH", E.audit_series, logic_bad, [self.pkg1, self.pkg2])
         self.assertEqual(checksum, B.file_sha(target / E.MANIFEST))
+
+    # ------------------------------------------------------------------
+    # F7b / F10.4 stage 5 offline regressions (in-process, no clean tree needed).
+    # ------------------------------------------------------------------
+    def series_args(self, **overrides):
+        base = dict(
+            command="build-series", plan=None, catalog=None, db=None, gap_filter=None,
+            batch_id=None, retry_batch_id=None, out_dir=None, seeds=None, size=None,
+            exclude_s1=False, prefix=None, shard_size=None, cohort=None, archive_sha=None,
+            s1_baseline=False, archives=None, archive_list=None, ledger=None, target=None,
+            manifest_sha=None, shard_id=None, shard_index=None, shard_total=None, index=None,
+            shard_limit=None)
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    def test_f7b_build_releases_readers_and_lineage_streams_text_once(self):
+        target = self.root / "series-f7b"
+        readers = [V.open_v2_archive(self.pkg1_zip), V.open_v2_archive(self.pkg2_zip)]
+        self.addCleanup(lambda: [reader.close() for reader in readers])
+        original_audit = E.audit_series
+        seen = []
+
+        def checking_audit(target_dir, bundles, expected=None):
+            seen.append([getattr(bundle, "_zip", "missing") for bundle in bundles])
+            return original_audit(target_dir, bundles, expected)
+
+        with patch.object(E, "audit_series", side_effect=checking_audit):
+            checksum = E.build_series(readers, target, COMMIT)
+        self.assertEqual(len(checksum), 64)
+        # At audit entry the first set of v2 readers was already closed (no second open
+        # set coexisting with live ZIP handles); closed readers reopen lazily afterwards.
+        self.assertEqual(seen, [[None, None]])
+        self.assertTrue(E.audit_series(target, readers, checksum)["series_id"].startswith(
+            "steam-series-"))
+        self.assertTrue(readers[0].body(readers[0].attempts[0]))
+
+        db = E.open_ro(target / E.DB)
+        self.addCleanup(db.close)
+        bundle_map = {reader.batch_id: reader for reader in readers}
+        indexes = {reader.batch_id: {a["seq"]: a for a in reader.attempts}
+                   for reader in readers}
+        groups = [tuple(row) for row in db.execute(
+            "SELECT appid,batch_id,seq,count(*) FROM texts "
+            "GROUP BY appid,batch_id,seq ORDER BY appid,batch_id,seq")]
+        self.assertGreaterEqual(len(groups), 2)
+        self.assertTrue(all(row[3] == 3 for row in groups))
+        original_body = B.BundleReader.body
+        calls = Counter()
+
+        def counting_body(reader, attempt):
+            calls[(reader.batch_id, attempt["seq"])] += 1
+            return original_body(reader, attempt)
+
+        with patch.object(B.BundleReader, "body", counting_body):
+            E._check_texts(db, bundle_map, indexes)
+        # Each detail is unpacked once for all three text fields of its group.
+        self.assertEqual(sum(calls.values()), len(groups))
+        for _appid, batch, seq, _fields in groups:
+            self.assertEqual(calls[(batch, seq)], 1)
+
+        class StreamOnlyRequests:
+            """Fail if lineage loads the whole requests table with fetchall()."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=()):
+                cursor = self._inner.execute(sql, params)
+                if "FROM requests ORDER BY" in sql:
+                    class Cursor:
+                        def __iter__(self_cursor):
+                            return iter(cursor)
+
+                        def fetchall(self_cursor):
+                            raise AssertionError("requests must be streamed")
+
+                        def __getattr__(self_cursor, name):
+                            return getattr(cursor, name)
+                    return Cursor()
+                return cursor
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        E.check_lineage_series(StreamOnlyRequests(db), bundle_map)
+
+    def test_f10_4_archive_sidecar_or_explicit_digest_required(self):
+        orphan = self.root / "orphan-copy.zip"
+        shutil.copyfile(self.pkg1_zip, orphan)
+        self.assertFalse(orphan.with_name(orphan.name + ".sha256").exists())
+        with self.assertRaises(P.Invalid) as caught:
+            V.open_v2_archive(orphan)
+        self.assertEqual(caught.exception.args[0], "ARCHIVE_DIGEST")
+        explicit = V.open_v2_archive(orphan, self.pkg1.sha256)
+        self.addCleanup(explicit.close)
+        self.assertEqual((explicit.sha256, len(explicit.attempts)),
+                         (self.pkg1.sha256, len(self.pkg1.attempts)))
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(P.Invalid) as caught:
+                V.series_check(self.series_args(
+                    archives=[str(orphan)], target=str(self.root / "orphan-target")))
+            self.assertEqual(caught.exception.args[0], "ARCHIVE_DIGEST")
+            self.assertFalse((self.root / "orphan-target").exists())
+            # Explicit pinned digest through the CLI path works without a sidecar.
+            built = V.series_check(self.series_args(
+                archives=[str(orphan)], archive_sha=self.pkg1.sha256,
+                target=str(self.root / "orphan-explicit")))
+            self.assertEqual(built["included_batches"][0]["archive_sha256"],
+                             self.pkg1.sha256)
+            self.assertTrue((self.root / "orphan-explicit" / E.MANIFEST).is_file())
+            # A sidecar with the wrong file name is rejected as before.
+            bad_side = self.root / "orphan-bad.zip"
+            shutil.copyfile(self.pkg1_zip, bad_side)
+            bad_side.with_name(bad_side.name + ".sha256").write_text(
+                f"{self.pkg1.sha256}  someone-else.zip\n", encoding="utf-8")
+            with self.assertRaises(P.Invalid) as caught:
+                V.open_v2_archive(bad_side)
+            self.assertEqual(caught.exception.args[0], "DETACHED_HASH")
+
+    def test_archive_list_matches_ordered_archives(self):
+        manual_target = self.root / "series-manual"
+        list_target = self.root / "series-list"
+        archive_list = self.root / "archives.txt"
+        # Relative entries resolve against the list file's folder; blanks and # comments skip.
+        lines = ["# ordered v2 shards", "", "  fixture-01.zip  ",
+                 "# second shard follows", "fixture-02.zip", ""]
+        archive_list.write_text("\n".join(lines), encoding="utf-8")
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            manual = V.series_check(self.series_args(
+                archives=[str(self.pkg1_zip), str(self.pkg2_zip)],
+                target=str(manual_target)))
+            listed = V.series_check(self.series_args(
+                archive_list=str(archive_list), target=str(list_target)))
+        for key in ("series_id", "build_commit", "script_commit", "schema",
+                    "included_batches"):
+            self.assertEqual(listed[key], manual[key], key)
+        m1 = json.loads((manual_target / E.MANIFEST).read_bytes())
+        m2 = json.loads((list_target / E.MANIFEST).read_bytes())
+        self.assertEqual({k: v for k, v in m1.items() if k != "generated_at"},
+                         {k: v for k, v in m2.items() if k != "generated_at"})
+        # Order in the list is honoured: reversed order is refused as OUT_OF_ORDER.
+        reversed_list = self.root / "archives-reversed.txt"
+        reversed_list.write_text("fixture-02.zip\nfixture-01.zip\n", encoding="utf-8")
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(P.Invalid) as caught:
+                V.series_check(self.series_args(
+                    archive_list=str(reversed_list),
+                    target=str(self.root / "series-reversed")))
+        self.assertEqual(caught.exception.args[0], "OUT_OF_ORDER")
+        # audit/rebuild accept the same list; mixing --archive and --archive-list is refused.
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            audited = V.series_check(self.series_args(
+                command="audit-series", archive_list=str(archive_list),
+                target=str(list_target)))
+            rebuilt = V.series_check(self.series_args(
+                command="rebuild-series", archive_list=str(archive_list),
+                target=str(list_target)))
+            with self.assertRaises(P.Invalid) as caught:
+                V.series_check(self.series_args(
+                    command="audit-series", archives=[str(self.pkg1_zip)],
+                    archive_list=str(archive_list), target=str(list_target)))
+        self.assertEqual(audited["series_id"], m1["series_id"])
+        self.assertTrue(rebuilt["rebuilt"]["logical_tables"])
+        self.assertEqual(caught.exception.args[0], "ARCHIVE_ARGS")
+        # Missing list or list left empty after comments gives explicit failures.
+        with self.assertRaises(P.Invalid) as caught:
+            V.read_archive_list(self.root / "no-such-list.txt")
+        self.assertEqual(caught.exception.args[0], "ARCHIVE_LIST")
+        empty_list = self.root / "empty.txt"
+        empty_list.write_text("# nothing\n\n", encoding="utf-8")
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(P.Invalid) as caught:
+                V.series_check(self.series_args(
+                    archive_list=str(empty_list), target=str(self.root / "series-empty")))
+        self.assertEqual(caught.exception.args[0], "ARCHIVE_REQUIRED")
 
     # ------------------------------------------------------------------
     # New offline CLI commands (requires a clean committed worktree).

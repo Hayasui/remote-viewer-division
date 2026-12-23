@@ -98,6 +98,9 @@ class IncrementalPlan:
     gap_filter: Mapping | None
     incremental: Plan | None
     retry_gap: Plan | None
+    # F9: ordered sub-plans when ``cohort`` and/or ``shard_size`` is requested. Empty
+    # tuple for the unchanged default single-plan behaviour.
+    shards: tuple = ()
 
     @property
     def update(self):
@@ -207,7 +210,7 @@ def _gap_filter(raw):
 
 
 def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batch_id=None,
-                     gap_filter=None):
+                     gap_filter=None, cohort=None, shard_size=None):
     """Classify stock, rescan, new and explicit gap-retry work from a previous database.
 
     The previous SQLite file is opened read-only and immutable; nothing is written to it
@@ -225,8 +228,24 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
     ``update``/``rescan``/``new`` are pairwise disjoint.  ``retry_gap`` is an explicit
     overlay and each of its items records ``overlaps`` with the base cohorts.  Excluded
     and unrecognised registry rows are listed verbatim in the plan document, never queued.
+
+    F9 optional slicing (defaults keep the single combined plan above byte-identical):
+
+    * ``cohort`` limits the regular items to one base cohort (``update``/``rescan``/
+      ``new``);
+    * ``shard_size`` splits every selected cohort separately into ordered chunks of at
+      most that many items.  Each chunk is a standard ``rv-steam-plan-1`` document with
+      ``kind='incremental'``, ``mode='incremental'``, its own batch id
+      ``<batch_id>-<cohort>-<NNN>``, ordinals restarting at 1 and per-shard ``counts``;
+      it is directly accepted by ``collect.load_plan`` and ``seal_shard``.  The ordered
+      chunks are returned in ``shards`` (update, then rescan, then new); ``incremental``
+      is then ``None`` so one request never emits both a combined and a sliced plan.
     """
     base_batch = _batch_id(batch_id)
+    if cohort is not None:
+        P.require(isinstance(cohort, str) and cohort in BASE_COHORTS, "COHORT")
+    if shard_size is not None:
+        P.require(type(shard_size) is int and shard_size >= 1, "SHARD_SIZE")
     catalog = _catalog(catalog_ids)
     catalog_set = set(catalog)
     selected = normalized = None
@@ -303,16 +322,43 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
                   catalog_total=len(catalog), absent_from_catalog=len(absent),
                   excluded=len(excluded), unclassified=len(unclassified))
 
-    regular_items = [item for cohort in BASE_COHORTS for item in cohorts[cohort]]
     incremental = None
-    if regular_items:
-        document = dict(
-            schema=PLAN_SCHEMA, kind="incremental", batch_id=base_batch,
-            mode="incremental", source=source,
-            counts={cohort: counts[cohort] for cohort in BASE_COHORTS},
-            excluded=excluded, unclassified=unclassified, items=regular_items,
-        )
-        incremental = _plan(document)
+    shards = ()
+    if cohort is None and shard_size is None:
+        regular_items = [item for name in BASE_COHORTS for item in cohorts[name]]
+        if regular_items:
+            document = dict(
+                schema=PLAN_SCHEMA, kind="incremental", batch_id=base_batch,
+                mode="incremental", source=source,
+                counts={name: counts[name] for name in BASE_COHORTS},
+                excluded=excluded, unclassified=unclassified, items=regular_items,
+            )
+            incremental = _plan(document)
+    else:
+        selected = BASE_COHORTS if cohort is None else (cohort,)
+        plans = []
+        for name in selected:
+            items = cohorts[name]
+            if not items:
+                continue
+            size = len(items) if shard_size is None else shard_size
+            shard_total = math.ceil(len(items) / size)
+            for index in range(1, shard_total + 1):
+                chunk = items[(index - 1) * size:index * size]
+                chunk_items = [dict(item, ordinal=position)
+                               for position, item in enumerate(chunk, 1)]
+                sub_batch = _batch_id(f"{base_batch}-{name}-{index:03d}")
+                document = dict(
+                    schema=PLAN_SCHEMA, kind="incremental", batch_id=sub_batch,
+                    mode="incremental", source=source,
+                    counts={key: (len(chunk_items) if key == name else 0)
+                            for key in BASE_COHORTS},
+                    shard_cohort=name, shard_index=index, shard_total=shard_total,
+                    shard_size=size, excluded=excluded, unclassified=unclassified,
+                    items=chunk_items,
+                )
+                plans.append(_plan(document))
+        shards = tuple(plans)
     retry_gap = None
     if retry_ids:
         gap_batch = _batch_id(f"{base_batch}-gaps" if retry_batch_id is None
@@ -329,7 +375,7 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
                            unclassified=tuple(unclassified),
                            absent_from_catalog=tuple(absent), overlaps=overlaps,
                            counts=counts, source=source, gap_filter=normalized,
-                           incremental=incremental, retry_gap=retry_gap)
+                           incremental=incremental, retry_gap=retry_gap, shards=shards)
 
 
 def plan_benchmark_cohorts(catalog_ids, seeds, size_per_tier, *, exclude=(),

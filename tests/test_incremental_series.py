@@ -669,6 +669,82 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(self.one("SELECT count(*) FROM observations"), (2,))
         self.assertEqual(self.one("SELECT checked_at FROM registry"), (P.iso(E3),))
 
+    def test_f7b_apply_bundle_single_transaction_and_atomic_rollback(self):
+        def trace(db):
+            log = []
+            db.set_trace_callback(lambda sql: log.append(sql.strip().upper()))
+            return log
+
+        def combine(batch, first_appid, second_appid):
+            class Combined:
+                pass
+            combined = Combined()
+            sources = [FakeBundle(batch, first_appid, E1),
+                       FakeBundle(batch, second_appid, E1)]
+            combined.control = dict(sources[0].control)
+            combined.manifest = dict(sources[0].manifest)
+            combined.sha256 = sources[0].sha256
+            combined.catalog = {}
+            combined.jobs, combined.attempts, combined.bodies = [], [], {}
+            for source in sources:
+                offset = len(combined.jobs)
+                for job in source.jobs:
+                    combined.jobs.append(dict(job, id=job["id"] + offset))
+                for attempt in source.attempts:
+                    seq = attempt["seq"] + offset
+                    artifact = f"raw/{seq:06d}.body"
+                    combined.attempts.append(dict(attempt, seq=seq, job=attempt["job"] + offset,
+                                                  artifact=artifact))
+                    combined.bodies[artifact] = source.bodies[attempt["artifact"]]
+
+            def body(attempt):
+                return combined.bodies[attempt["artifact"]]
+
+            combined.body = body
+            return combined
+
+        bundle = combine("series-f7b", 900111, 900112)
+        self.assertEqual(len(M.observations(bundle)), 2)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        M.initialize(db, schema=M.SCHEMA_V3)
+        log = trace(db)
+        self.assertEqual(M.apply_bundle(db, bundle, reindex_after=False), 2)
+        # One outer COMMIT for registration + every observation of the shard; each
+        # observation is one SAVEPOINT/RELEASE pair without its own commit.
+        self.assertEqual(log.count("COMMIT"), 1)
+        self.assertEqual(log.count("ROLLBACK"), 0)
+        self.assertEqual(sum(1 for sql in log if sql.startswith("SAVEPOINT ")), 2)
+        self.assertEqual(sum(1 for sql in log if sql.startswith("RELEASE ")), 2)
+        self.assertEqual(db.execute("SELECT count(*) FROM observations").fetchone()[0], 2)
+        self.assertEqual(db.execute("SELECT count(*) FROM admissions").fetchone()[0], 2)
+        self.assertEqual(db.execute("SELECT count(*) FROM requests").fetchone()[0], 10)
+
+        # A failure in the second observation rolls the whole shard back atomically.
+        failed = sqlite3.connect(":memory:")
+        self.addCleanup(failed.close)
+        M.initialize(failed, schema=M.SCHEMA_V3)
+        failed_log = trace(failed)
+        real_apply = M.apply
+        calls = []
+
+        def flaky(db_, obs, *, savepoint=False):
+            calls.append(obs.appid)
+            if len(calls) == 2:
+                raise Invalid("TEST_ABORT")
+            return real_apply(db_, obs, savepoint=savepoint)
+
+        with patch.object(M, "apply", side_effect=flaky):
+            with self.assertRaises(Invalid) as caught:
+                M.apply_bundle(failed, bundle, reindex_after=False)
+        self.assertEqual(caught.exception.args[0], "TEST_ABORT")
+        self.assertEqual(calls, [900111, 900112])
+        self.assertEqual(failed_log.count("COMMIT"), 0)
+        self.assertEqual(failed_log.count("ROLLBACK"), 1)
+        for table in ("batches", "requests", "observations", "registry", "admissions"):
+            count = failed.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            self.assertEqual(count, 0, table)
+
     def test_apply_bundle_reindexes_only_when_requested(self):
         b1 = FakeBundle("series-01", 900101, E1)
         b2 = FakeBundle("series-02", 900102, E2)

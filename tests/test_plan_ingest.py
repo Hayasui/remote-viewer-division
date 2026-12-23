@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ from steam import ledger as L
 from steam import package as PACK
 from steam import plan as PLAN
 from steam import protocol as P
+from steam import verify as V
 from steam.protocol import Invalid
 
 VALID_FROM = "2020-01-01T00:00:00Z"
@@ -847,6 +849,196 @@ class GuardTests(PlanCase):
         summary = self.status(folder)
         self.assertEqual((summary["state"], summary["used"], summary["pending"]),
                          ("DONE", len(plan.items), 0))
+
+
+class Stage5IncrementalShardTests(PlanCase):
+    """F9: cohort filter and per-cohort sharding of incremental plans."""
+
+    def shard_history(self):
+        """2,000 planned items: 600 update, 900 rescan, 400 new (plus 2 excluded)."""
+        path = self.root / "history-2000.sqlite"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript("""
+                CREATE TABLE registry(appid INTEGER PRIMARY KEY, next_queue TEXT,
+                                      decision TEXT);
+                CREATE TABLE admissions(appid INTEGER PRIMARY KEY);
+                CREATE TABLE stage_status(appid INTEGER, stage TEXT, arg TEXT,
+                                          status TEXT, failure TEXT);
+            """)
+            update_ids = list(range(100000, 100600))
+            rescan_ids = list(range(200000, 200900))
+            excluded = [(900001, "excluded", "pre_2010"), (900002, "excluded", "pre_2010")]
+            with conn:
+                conn.executemany("INSERT INTO admissions(appid) VALUES(?)",
+                                 [(appid,) for appid in update_ids])
+                conn.executemany("INSERT INTO registry VALUES(?,?,?)",
+                                 [(appid, "update", "admitted") for appid in update_ids] +
+                                 [(appid, "rescan", "below_threshold") for appid in rescan_ids] +
+                                 excluded)
+        finally:
+            conn.close()
+        new_ids = list(range(300000, 300400))
+        catalog = update_ids + rescan_ids + new_ids
+        return path, catalog, update_ids, rescan_ids, new_ids
+
+    def test_f9_incremental_shards_disjoint_complete_and_ingestible(self):
+        db_path, catalog, update_ids, rescan_ids, new_ids = self.shard_history()
+        result = PLAN.plan_incremental(db_path, catalog, batch_id="inc5", shard_size=300)
+        self.assertEqual(dict(result.counts),
+                         {"update": 600, "rescan": 900, "new": 400, "retry_gap": 0})
+        self.assertIsNone(result.incremental)
+        # Cohorts are sliced separately in BASE_COHORTS order; each chunk keeps AppID order.
+        expected = [("update", 300), ("update", 300),
+                    ("rescan", 300), ("rescan", 300), ("rescan", 300),
+                    ("new", 300), ("new", 100)]
+        self.assertEqual([(p.document["shard_cohort"], len(p.items)) for p in result.shards],
+                         expected)
+        self.assertEqual([p.batch_id for p in result.shards], [
+            "inc5-update-001", "inc5-update-002", "inc5-rescan-001", "inc5-rescan-002",
+            "inc5-rescan-003", "inc5-new-001", "inc5-new-002"])
+        self.assertEqual([(p.document["shard_index"], p.document["shard_total"])
+                          for p in result.shards],
+                         [(1, 2), (2, 2), (1, 3), (2, 3), (3, 3), (1, 2), (2, 2)])
+        all_appids = []
+        for plan in result.shards:
+            doc = plan.document
+            self.assertEqual((doc["schema"], doc["kind"], doc["mode"]),
+                             (PLAN.PLAN_SCHEMA, "incremental", "incremental"))
+            self.assertEqual((doc["shard_size"], doc["source"]), (300, dict(result.source)))
+            self.assertEqual(doc["excluded"], list(result.excluded))
+            self.assertEqual(doc["unclassified"], [])
+            self.assertEqual([item["ordinal"] for item in plan.items],
+                             list(range(1, len(plan.items) + 1)))
+            cohort = doc["shard_cohort"]
+            self.assertTrue(all(item["cohort"] == cohort for item in plan.items))
+            self.assertEqual(doc["counts"], {name: (len(plan.items) if name == cohort else 0)
+                                             for name in ("update", "rescan", "new")})
+            self.assertEqual([item["force_full"] for item in plan.items],
+                             [1 if cohort == "update" else 0] * len(plan.items))
+            self.assertEqual(plan.appids, sorted(plan.appids))
+            self.assertEqual(plan.sha256, P.digest(plan.data))
+            self.assertEqual(P.packed(P.parse_json(plan.data)), plan.data)
+            self.assertTrue(BATCH.BATCH_ID_RE.fullmatch(plan.batch_id))
+            all_appids.extend(plan.appids)
+        # Pairwise disjoint, union complete and ordered.
+        self.assertEqual(len(all_appids), len(set(all_appids)))
+        self.assertEqual(all_appids, sorted(update_ids) + sorted(rescan_ids) + sorted(new_ids))
+        self.assertEqual(set(all_appids), set(catalog) - {900001, 900002})
+        # Deterministic: same input yields identical bytes and digests.
+        again = PLAN.plan_incremental(db_path, catalog, batch_id="inc5", shard_size=300)
+        self.assertEqual([p.data for p in again.shards], [p.data for p in result.shards])
+
+        # Every shard passes collect.load_plan and can be ingested, run and sealed.
+        for plan in result.shards:
+            with self.subTest(batch=plan.batch_id):
+                path = self.write_plan(plan)
+                cfg = self.plan_config(plan, path, max_calls=1, window_seconds=600,
+                                       reserve_seconds=45, concurrency=1,
+                                       review_min_gap_s=0.03, store_min_gap_s=0.04)
+                folder = self.root / "steam-synthetic-base" / plan.batch_id
+                items, data = C.load_plan(cfg, folder, required=True)
+                self.assertEqual(items, plan.items)
+                self.assertEqual(data, plan.data)
+                folder, marker = C.begin_batch(cfg, require_plan=True)
+                self.assertTrue(marker.is_file())
+                transport = FakeTransport(responder(review_total=50))
+                self.assertEqual(C.run_batch(folder, cfg, transport=transport,
+                                             hard_timer=False, verbose=False), 0)
+                self.assertEqual(len(transport.calls), 1)
+                target = self.root / "sealed" / f"{plan.batch_id}.zip"
+                reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+                self.addCleanup(reader.close)
+                self.assertEqual((reader.mode, reader.batch_id), ("incremental", plan.batch_id))
+                self.assertEqual(len(reader.samples), len(plan.items))
+                self.assertEqual(reader.plan_sha256, plan.sha256)
+                self.assertEqual(reader.read_member("plan.json"), plan.data)
+
+    def test_f9_cohort_filter_and_parameter_validation(self):
+        db_path, catalog, update_ids, rescan_ids, new_ids = self.shard_history()
+        only_rescan = PLAN.plan_incremental(db_path, catalog, cohort="rescan",
+                                            shard_size=400)
+        self.assertIsNone(only_rescan.incremental)
+        self.assertEqual([(p.document["shard_cohort"], len(p.items), p.document["shard_total"])
+                          for p in only_rescan.shards],
+                         [("rescan", 400, 3), ("rescan", 400, 3), ("rescan", 100, 3)])
+        self.assertEqual([p.batch_id for p in only_rescan.shards],
+                         ["incremental-rescan-001", "incremental-rescan-002",
+                          "incremental-rescan-003"])
+        self.assertEqual([item["appid"] for p in only_rescan.shards for item in p.items],
+                         sorted(rescan_ids))
+        # Classification counts remain the full provenance counts of the pass.
+        self.assertEqual(dict(only_rescan.counts),
+                         {"update": 600, "rescan": 900, "new": 400, "retry_gap": 0})
+        # --cohort without --shard-size emits one unsharded sub-plan for that cohort only.
+        only_new = PLAN.plan_incremental(db_path, catalog, cohort="new")
+        self.assertIsNone(only_new.incremental)
+        self.assertEqual(len(only_new.shards), 1)
+        single = only_new.shards[0]
+        self.assertEqual((single.batch_id, single.document["shard_cohort"],
+                          single.document["shard_index"], single.document["shard_total"],
+                          single.document["shard_size"]),
+                         ("incremental-new-001", "new", 1, 1, 400))
+        self.assertEqual(single.appids, sorted(new_ids))
+        for bad in ("retry_gap", "bogus", 1, ["update"]):
+            with self.assertRaises(Invalid) as caught:
+                PLAN.plan_incremental(db_path, catalog, cohort=bad)
+            self.assertEqual(caught.exception.args[0], "COHORT")
+        for bad in (0, -1, True, 1.5, "300"):
+            with self.assertRaises(Invalid) as caught:
+                PLAN.plan_incremental(db_path, catalog, shard_size=bad)
+            self.assertEqual(caught.exception.args[0], "SHARD_SIZE")
+        # White-box default: no options keeps the combined plan and no shards.
+        plain = PLAN.plan_incremental(db_path, catalog)
+        self.assertIsNotNone(plain.incremental)
+        self.assertEqual(plain.shards, ())
+        self.assertEqual(len(plain.incremental.items), 1900)
+
+    def test_f9_cli_plan_passes_cohort_and_shard_size(self):
+        db_path = self.history_db()
+        catalog = self.root / "cli-catalog.json"
+        catalog.write_text(json.dumps(list(range(101, 111))), encoding="utf-8")
+        out_dir = self.root / "cli-inc-shards"
+        args = SimpleNamespace(
+            command="plan", plan=None, catalog=str(catalog), db=str(db_path),
+            gap_filter=None, batch_id="cli-inc", retry_batch_id=None,
+            cohorts=None, out_dir=str(out_dir), seeds=None, size=None, exclude_s1=False,
+            prefix=None, shard_size=1, cohort="rescan", archive_sha=None, s1_baseline=False,
+            archives=None, archive_list=None, ledger=None, target=None, manifest_sha=None,
+            shard_id=None, shard_index=None, shard_total=None, index=None, shard_limit=None)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            payload = V.series_check(args)
+        expected = PLAN.plan_incremental(str(db_path), list(range(101, 111)),
+                                         batch_id="cli-inc", cohort="rescan", shard_size=1)
+        self.assertEqual(payload["kind"], "incremental")
+        self.assertEqual(payload["counts"],
+                         {"update": 2, "rescan": 2, "new": 4, "retry_gap": 0})
+        self.assertIsNone(payload["incremental"])
+        self.assertIsNone(payload["retry_gap"])
+        self.assertEqual(payload["script_commit"], COMMIT)
+        self.assertEqual([(row["batch_id"], row["cohort"], row["shard_index"],
+                           row["shard_total"], row["count"]) for row in payload["shards"]],
+                         [("cli-inc-rescan-001", "rescan", 1, 2, 1),
+                          ("cli-inc-rescan-002", "rescan", 2, 2, 1)])
+        for row, plan in zip(payload["shards"], expected.shards):
+            path = Path(row["path"])
+            self.assertEqual(path.name, f"{plan.batch_id}.json")
+            self.assertEqual(path.read_bytes(), plan.data)
+            self.assertEqual(row["plan_sha256"], plan.sha256)
+        # Without the new options the payload keeps its original combined shape.
+        default_dir = self.root / "cli-inc-default"
+        args.cohort, args.shard_size, args.out_dir = None, None, str(default_dir)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            plain = V.series_check(args)
+        self.assertNotIn("shards", plain)
+        self.assertEqual(plain["incremental"]["batch_id"], "cli-inc")
+        self.assertTrue((default_dir / "cli-inc.json").is_file())
+        # --cohort without --db is refused before planning.
+        args.db, args.cohort = None, "update"
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            with self.assertRaises(Invalid) as caught:
+                V.series_check(args)
+        self.assertEqual(caught.exception.args[0], "ARGS_REQUIRED")
 
 
 if __name__ == "__main__":

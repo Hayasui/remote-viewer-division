@@ -1108,5 +1108,43 @@ class OfflinePatchTests(BatchCase):
             self.assertEqual(L.halt_reason(db), "CHECK")
 
 
+class Stage5ClockToleranceTests(BatchCase):
+    """F10.4: v2 ledgers tolerate <=5 s wall rollback and govern windows monotonically."""
+
+    def test_f10_4_v2_clock_tolerance_and_monotonic_window(self):
+        cfg = make_config(batch_id="b5-clock-tol", window_seconds=600,
+                          reserve_seconds=45, max_calls=20)
+        folder = self.root / "clock-tolerance-ledger"
+        L.create(folder, 1000.0, 500.0, config=cfg)
+        db = L.connect(folder)
+        self.addCleanup(db.close)
+        control = L.head(db)
+        self.assertEqual((control["window_s"], control["last_wall"], control["deadline"]),
+                         (600.0, 1000.0, 1600.0))
+        # Wall rollback up to and including the 5 s tolerance does not close as CLOCK.
+        self.assertIsNone(L.check_limits(db, 995.0, 510.0))
+        self.assertIsNone(L.check_limits(db, 996.0, 510.0))
+        self.assertAlmostEqual(L.left(control, 995.0, 510.0), 590.0, places=6)
+        # A significant rollback (> 5 s) triggers CLOCK and makes left() negative.
+        self.assertEqual(L.check_limits(db, 994.999, 510.0), "CLOCK")
+        self.assertEqual(L.left(control, 994.999, 510.0), -1)
+        self.assertAlmostEqual(L.left(control, 1000.0 - 5.0, 510.0), 590.0, places=6)
+        self.assertEqual(L.left(control, 1000.0 - 5.001, 510.0), -1)
+        # A backward monotonic clock still closes immediately.
+        self.assertEqual(L.check_limits(db, 1005.0, 499.9), "CLOCK")
+        self.assertEqual(L.left(control, 1005.0, 499.9), -1)
+        # Monotonic elapsed time governs the window: a forward wall jump cannot shorten
+        # the run (wall deadline would leave 27 s; monotonic elapsed 553 s leaves 47 s).
+        self.assertIsNone(L.check_limits(db, 1573.0, 1053.0))
+        self.assertAlmostEqual(L.left(control, 1573.0, 1053.0), 47.0, places=6)
+        # Near the end the monotonic window still stops at TIME (remaining <= reserve).
+        self.assertEqual(L.check_limits(db, 1550.0, 1055.0), "TIME")
+        self.assertEqual(L.check_limits(db, 1556.0, 1060.0), "TIME")
+        # Legacy S1-local ledgers keep the original 1 ms wall tolerance (covered by
+        # test_collection.Ledger.test_limit_after_restart); only v2 changes here.
+        self.assertAlmostEqual(L.left(control, 995.0, 1060.0), 40.0, places=6)
+        self.assertEqual(L.check_limits(db, 995.0, 1060.0), "TIME")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1645,5 +1645,127 @@ class Stage2OfflinePatchTests(unittest.TestCase):
         self.assertEqual(m["starts_after_block"], 0)
 
 
+class Stage5OfflinePatchTests(unittest.TestCase):
+    """Stage 5A offline micro-fixes: D3 clock rollback, D4 catalog residual, 302 split."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=L.BASE / "_scratch")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_d3_close_abandoned_settled_not_before_orphan_event_after_rollback(self):
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id="b5-clock-rollback", mode="retry_gap", concurrency=1, max_calls=5,
+            window_seconds=300, reserve_seconds=45, review_min_gap_s=0.02,
+            store_min_gap_s=0.02))
+        folder = self.root / "clock-rollback-ledger"
+        start = time.time() - 1000.0
+        mono0 = time.monotonic() - 1000.0
+        L.create(folder, start, mono0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                L.add_sample(db, "retry_gap", [6001], target_stages=["html"])
+            worker = L.worker_start(db, start + 1.0)
+            ready, _wait, pending = L.pick_many(db, start + 1.0, 1)
+            seq = L.reserve(db, ready[0][0], worker, start + 5.0, mono0 + 5.0,
+                            ready[0][1], pending)
+            self.assertEqual(seq, 1)
+            # The event landed at start+50; the process died before finish() and then
+            # the wall clock was corrected backwards to start+40.
+            L.save(folder, L.event(seq, start + 50.0, 500, "HTTP_500", 10), None,
+                   width=L.head(db)["seq_width"])
+        finally:
+            db.close()
+        fake_now = start + 40.0
+        with patch.object(V, "time", SimpleNamespace(time=lambda: fake_now)):
+            result = V._close_abandoned(folder, COMMIT)
+        self.assertEqual(result["status"], "TIME")
+        self.assertAlmostEqual(result["settled"], start + 50.0, places=6)
+        self.assertEqual(result["stopped"], P.iso(start + 50.0))
+        self.assertGreaterEqual(result["settled"], start + 50.0)
+        db = L.connect(folder, readonly=True)
+        try:
+            self.assertAlmostEqual(L.head(db)["stopped"], start + 50.0, places=6)
+            attempts = [dict(row) for row in db.execute("SELECT * FROM trace")]
+            self.assertEqual(len(attempts), 1)
+            self.assertAlmostEqual(attempts[0]["finished"], start + 50.0, places=6)
+            self.assertGreaterEqual(L.head(db)["stopped"], attempts[0]["finished"])
+        finally:
+            db.close()
+        target = self.root / "clock-rollback.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        verified = B.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertGreaterEqual(verified.control["stopped"], verified.attempts[0]["finished"])
+        self.assertEqual(verified.control["status"], "TIME")
+
+    def test_d4_residual_system_jobs_counts_catalog_item_error(self):
+        def row(seq, job, stage, error=None, http=200, try_no=1):
+            return dict(seq=seq, job=job, stage=stage, arg="english", appid=9400 + job,
+                        started=float(seq), finished=seq + 0.5, error=error, http=http,
+                        gap=0.1, bytes=None, try_no=try_no)
+        jobs = [dict(id=1, state="failed", stage="catalog"),
+                dict(id=2, state="failed", stage="catalog"),
+                dict(id=3, state="failed", stage="detail"),
+                dict(id=4, state="queued", stage="review"),
+                dict(id=5, state="wait", stage="catalog")]
+        rows = [row(1, 1, "catalog", "HTTP_302", 302),
+                row(2, 2, "catalog", "HTTP_404", 404),
+                row(3, 3, "detail", "HTTP_302", 302)]
+        bundle = SimpleNamespace(
+            control=dict(started=0.0, stopped=30.0, concurrency=1), attempts=rows,
+            workers=[dict(id=1, started=0.0, ended=30.0, outcome="DONE")], jobs=jobs)
+        m = R.concurrency_metrics(bundle)
+        # Executed jobs: 1,2,3,5 (job 4 is queued). Residual system failures: both
+        # catalog jobs (even though HTTP_302/HTTP_404 are ITEM_ERRORS) and job 5 whose
+        # final attempt is missing; job 3 is a non-catalog item anomaly only.
+        self.assertEqual(m["executed_jobs"], 4)
+        self.assertEqual(m["residual_system_jobs"], 3)
+        self.assertAlmostEqual(m["residual_system_ratio"], 3 / 4, places=6)
+        # Catalog rows never count as html_302 or item_failed.
+        self.assertEqual((m["html_attempts"], m["html_302"], m["item_failed"]), (0, 0, 1))
+
+    def test_non_302_item_failure_ratio_value_and_old_keys_unchanged(self):
+        def row(seq, job, stage, error=None, http=200, try_no=1):
+            return dict(seq=seq, job=job, stage=stage, arg="english", appid=9500 + job,
+                        started=float(seq), finished=seq + 0.5, error=error, http=http,
+                        gap=0.1, bytes=None, try_no=try_no)
+        jobs = [dict(id=1, state="ok", stage="review"),
+                dict(id=2, state="failed", stage="html"),
+                dict(id=3, state="failed", stage="detail"),
+                dict(id=4, state="failed", stage="review"),
+                dict(id=5, state="queued", stage="review")]
+        rows = [row(1, 1, "review"), row(2, 2, "html", "HTTP_302", 302),
+                row(3, 3, "detail", "HTTP_404", 404),
+                row(4, 4, "review", "HTTP_503", 503)]
+        bundle = SimpleNamespace(
+            control=dict(started=0.0, stopped=30.0, concurrency=2), attempts=rows,
+            workers=[dict(id=1, started=0.0, ended=30.0, outcome="DONE")], jobs=jobs)
+        m = R.concurrency_metrics(bundle)
+        # Old keys keep their exact formulas: item_failed=2 over 2 store attempts.
+        self.assertEqual((m["attempts"], m["valid"], m["failed"]), (4, 1, 3))
+        self.assertEqual((m["item_failed"], m["system_failed"]), (2, 1))
+        self.assertEqual(m["item_error_counts"], {"HTTP_302": 1, "HTTP_404": 1})
+        self.assertAlmostEqual(m["item_failure_ratio"], 2 / 4, places=6)
+        self.assertEqual(m["lanes"]["store"]["attempts"], 2)
+        self.assertAlmostEqual(m["store_item_failure_ratio"], 2 / 2, places=6)
+        self.assertEqual((m["html_attempts"], m["html_302"]), (1, 1))
+        self.assertAlmostEqual(m["html_302_ratio"], 1.0, places=6)
+        # New read-only key strips only html HTTP_302 from the item failure numerator.
+        self.assertAlmostEqual(m["non_302_item_failure_ratio"], (2 - 1) / 2, places=6)
+        # Zero store-lane attempts: both ratios are None, never a ZeroDivisionError.
+        empty_rows = [row(1, 1, "review")]
+        empty_jobs = [dict(id=1, state="ok", stage="review")]
+        empty = SimpleNamespace(
+            control=dict(started=0.0, stopped=5.0, concurrency=1), attempts=empty_rows,
+            workers=[dict(id=1, started=0.0, ended=5.0, outcome="DONE")], jobs=empty_jobs)
+        me = R.concurrency_metrics(empty)
+        self.assertEqual(me["lanes"]["store"]["attempts"], 0)
+        self.assertIsNone(me["store_item_failure_ratio"])
+        self.assertIsNone(me["non_302_item_failure_ratio"])
+
+
 if __name__ == "__main__":
     unittest.main()
