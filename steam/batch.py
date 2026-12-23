@@ -17,7 +17,9 @@ from pathlib import Path
 
 from .protocol import Invalid, digest, packed, require
 
-MODES = ("sample", "shard", "incremental", "retry_gap", "bench")
+# "catalog" is the plan-less 0-sample pure directory snapshot batch: fetch_catalog must
+# be true, include_anchors false and no plan may be authorized.
+MODES = ("sample", "shard", "incremental", "retry_gap", "bench", "catalog")
 CONCURRENCIES = (1, 2, 4)
 HARD_CONCURRENCY = 4
 HARD_MAX_CALLS = 20000
@@ -119,6 +121,10 @@ class BatchConfig:
         require((self.plan_path is None) == (self.plan_sha256 is None), "CONFIG_PLAN")
         require(type(self.fetch_catalog) is bool, "CONFIG_TYPE")
         require(type(self.include_anchors) is bool, "CONFIG_TYPE")
+        if self.mode == "catalog":
+            # Pure directory snapshot batch: catalog pages only, never samples or anchors.
+            require(self.fetch_catalog is True and self.include_anchors is False and
+                    self.plan_path is None and self.plan_sha256 is None, "CONFIG_CATALOG")
         # Normalize before hashing so the same authorization hashes identically whether
         # timestamps used "Z" or "+00:00" and whether gaps were written as ints or floats.
         object.__setattr__(self, "valid_from_utc", from_text)
@@ -189,6 +195,9 @@ class BatchConfig:
             values[name] = value
         values["plan_sha256"] = raw["plan_sha256"]
         require((raw["plan_path"] is None) == (raw["plan_sha256"] is None), "CONFIG_PLAN")
+        if raw["mode"] == "catalog":
+            # Reject a stray plan_path before the plan-less normalization below drops it.
+            require(raw["plan_path"] is None, "CONFIG_CATALOG")
         if raw["plan_sha256"] is not None:
             require(bool(SHA256_RE.fullmatch(raw["plan_sha256"])), "CONFIG_PLAN")
             values["plan_path"] = raw["plan_path"]

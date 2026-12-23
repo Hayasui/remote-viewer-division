@@ -82,6 +82,23 @@ class Parsers(unittest.TestCase):
             P.store_tags(b'<html lang="en"><title>Just a moment...</title>'
                          b'<body>x</body></html>', 42)
 
+    def test_store_page_captures_hidden_anchors_and_literal_plus(self):
+        # Stage 5B: StorePage has no visibility filter. Hidden app_tag anchors are kept,
+        # nested inline text is flattened, a literal "+" inside an app_tag anchor stays
+        # in the list, "+" outside app_tag never enters it, and duplicate tags fail.
+        raw = (b'<html lang="en"><title>T</title><link rel="canonical" '
+               b'href="https://store.steampowered.com/app/42/X/"><div class="popular_tags">'
+               b'<a class="app_tag" style="display:none">Hidden</a>'
+               b'<a class="app_tag">Shown <span>tag</span></a>'
+               b'<a class="app_tag">+</a>'
+               b'<div><a class="app_tag" hidden="hidden"> Nested  Space </a></div>'
+               b'</div><a class="app_tag">Outside</a><a class="other">+</a></html>')
+        self.assertEqual(P.store_tags(raw, 42), ["Hidden", "Shown tag", "+", "Nested Space"])
+        twice = raw.replace(b'<a class="app_tag">+</a>', b'<a class="app_tag">+</a>'
+                            b'<a class="app_tag">+</a>')
+        with self.assertRaisesRegex(P.Invalid, "^TAGS_UNKNOWN$"):
+            P.store_tags(twice, 42)
+
     def test_detail_identity_and_date(self):
         with self.assertRaises(P.Invalid):
             P.details(P.packed({"42": {"success": True, "data": {"steam_appid": 43}}}), 42)

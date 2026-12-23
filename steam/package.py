@@ -404,7 +404,7 @@ def _v2_config(c):
               c["deadline"] == c["started"] + c["window_s"], "CONFIG_TAMPER")
     if cfg.mode in PLAN_REQUIRED_MODES:
         P.require(cfg.plan_sha256 is not None, "PLAN_REQUIRED")
-    if cfg.mode == "sample":
+    if cfg.mode in ("sample", "catalog"):
         P.require(cfg.plan_sha256 is None, "PLAN_MISMATCH")
     return cfg
 
@@ -728,6 +728,12 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
             tasks = by_id[row["cohort"], row["appid"]]
             P.require(set(tasks) == _expected_tasks(tasks, force_full=False),
                       "MISSING_OR_EXTRA_JOB")
+        return
+    if mode == "catalog":
+        # Plan-less 0-sample directory snapshot batch: catalog pages and tail only.
+        P.require(not samples, "COHORT")
+        P.require(not by_id and all(job["stage"] == "catalog" for job in jobs),
+                  "MISSING_OR_EXTRA_JOB")
         return
     # shard / incremental / bench / retry_gap plans.
     P.require(mode not in PLAN_REQUIRED_MODES or cfg.plan_sha256 is not None, "PLAN_REQUIRED")

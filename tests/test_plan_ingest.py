@@ -6,6 +6,7 @@ the network, credentials, the real S1-local ledger, ``归档/`` or ``交付/``. 
 subprocesses run ``collect.py --config ... start`` in isolated mode against a patched
 temporary scratch area with an injected fake transport.
 """
+import io
 import json
 import sqlite3
 import subprocess
@@ -14,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1039,6 +1042,300 @@ class Stage5IncrementalShardTests(PlanCase):
             with self.assertRaises(Invalid) as caught:
                 V.series_check(args)
         self.assertEqual(caught.exception.args[0], "ARGS_REQUIRED")
+
+
+class Stage5BCatalogModeConfigTests(PlanCase):
+    """Stage 5B: plan-less 0-sample catalog snapshot mode configuration and start."""
+
+    def catalog_config(self, **overrides):
+        base = dict(batch_id="b5b-cat", fetch_catalog=True, include_anchors=False,
+                    plan_path=None, plan_sha256=None, max_calls=20)
+        base.update(overrides)
+        return BATCH.BatchConfig.from_dict(self.config_dict("catalog", **base))
+
+    def test_catalog_mode_config_constraints_and_error_code(self):
+        cfg = self.catalog_config()
+        self.assertEqual((cfg.mode, cfg.fetch_catalog, cfg.include_anchors,
+                          cfg.plan_path, cfg.plan_sha256),
+                         ("catalog", True, False, None, None))
+        self.assertEqual(BATCH.BatchConfig(**cfg.to_dict()).config_sha256, cfg.config_sha256)
+        bad = [
+            dict(fetch_catalog=False),
+            dict(include_anchors=True),
+            dict(fetch_catalog=False, include_anchors=True),
+            dict(plan_path="plans/catalog.json", plan_sha256="a" * 64),
+        ]
+        for overrides in bad:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(Invalid) as caught:
+                    self.catalog_config(**overrides)
+                self.assertEqual(caught.exception.args[0], "CONFIG_CATALOG")
+        # Direct construction enforces the same constraint as from_dict.
+        with self.assertRaises(Invalid) as caught:
+            BATCH.BatchConfig(**dict(cfg.to_dict(), fetch_catalog=False))
+        self.assertEqual(caught.exception.args[0], "CONFIG_CATALOG")
+        with self.assertRaises(Invalid) as caught:
+            self.catalog_config(batch_id="b5b cat")
+        self.assertEqual(caught.exception.args[0], "CONFIG_BATCH_ID")
+
+    def test_catalog_mode_starts_planless_with_zero_samples(self):
+        cfg = self.catalog_config(batch_id="b5b-cat-start")
+        folder, marker = C.batch_paths(cfg)
+        self.assertEqual(C.load_plan(cfg, folder, required=True), (None, None))
+        folder, marker = C.begin_batch(cfg, require_plan=True)
+        self.assertTrue(marker.is_file() and folder.is_dir())
+        self.assertFalse((folder / "plan.json").exists())
+        self.assertEqual(self.sample_rows(folder), [])
+        self.assertEqual(self.job_rows(folder),
+                         [("catalog", 0, "catalog", "page", "queued")])
+        summary = self.status(folder)
+        self.assertEqual((summary["run"], summary["mode"], summary["state"], summary["pending"]),
+                         ("b5b-cat-start", "catalog", "NEW", 1))
+        self.assertEqual(summary["queue"], {"queued": 1})
+        self.assertEqual(summary["attempts"], [])
+        # Existing plan-bearing modes still require their plan at start.
+        for mode in ("shard", "incremental", "retry_gap", "bench"):
+            with self.subTest(mode=mode):
+                self.assertInvalid("PLAN_REQUIRED", C.begin_batch, self.make_config(
+                    mode, batch_id=f"b5b-noplan-{mode}", max_calls=20), require_plan=True)
+        self.assertInvalid("PLAN_MISMATCH", C.begin_batch, self.make_config(
+            "sample", batch_id="b5b-sample-plan", plan_path="x.json",
+            plan_sha256="b" * 64), require_plan=True)
+
+
+class Stage5BLadderPlanTests(PlanCase):
+    """Stage 5B: static ladder slicing plans and the optional plan --ladder CLI."""
+
+    LADDER = [(0.1, 3), (0.25, 5), (0.6, 4), (1.0, 6)]
+    TEXT = "0.1:3,0.25:5,0.6:4,1.0:6"
+
+    def test_ladder_shards_disjoint_complete_and_canonical(self):
+        ids = list(range(1, 38))
+        plans = PLAN.plan_ladder_shards(list(reversed(ids)), self.LADDER, batch_prefix="lad")
+        expected = [
+            ([1, 2, 3], 1, 0.1, 3), ([4], 1, 0.1, 3),
+            ([5, 6, 7, 8, 9], 2, 0.25, 5), ([10], 2, 0.25, 5),
+            ([11, 12, 13, 14], 3, 0.6, 4), ([15, 16, 17, 18], 3, 0.6, 4),
+            ([19, 20, 21, 22], 3, 0.6, 4), ([23], 3, 0.6, 4),
+            ([24, 25, 26, 27, 28, 29], 4, 1.0, 6),
+            ([30, 31, 32, 33, 34, 35], 4, 1.0, 6), ([36, 37], 4, 1.0, 6),
+        ]
+        self.assertEqual(len(plans), len(expected))
+        self.assertEqual([p.batch_id for p in plans],
+                         [f"lad-{index:03d}" for index in range(1, len(expected) + 1)])
+        self.assertEqual(len({p.batch_id for p in plans}), len(plans))
+        seen = []
+        for index, (plan, (chunk, band, upper, size)) in enumerate(zip(plans, expected), 1):
+            doc = plan.document
+            self.assertEqual((doc["schema"], doc["kind"], doc["mode"], doc["cohort"]),
+                             (PLAN.PLAN_SCHEMA, "shard", "shard", "shard"))
+            self.assertEqual((doc["shard_index"], doc["shard_total"]), (index, len(expected)))
+            self.assertEqual((doc["shard_size"], doc["catalog_total"], doc["count"]),
+                             (size, 37, len(chunk)))
+            self.assertEqual((doc["first_appid"], doc["last_appid"]), (chunk[0], chunk[-1]))
+            self.assertEqual((doc["ladder_index"], doc["ladder_band_total"],
+                              doc["ladder_upper_fraction"]), (band, 4, upper))
+            self.assertEqual(plan.appids, chunk)
+            self.assertEqual([item["ordinal"] for item in plan.items],
+                             list(range(1, len(chunk) + 1)))
+            for item in plan.items:
+                self.assertEqual(set(item), set(C.PLAN_ITEM_FIELDS))
+                self.assertEqual((item["cohort"], item["force_full"], item["target_stages"]),
+                                 ("shard", 0, None))
+            self.assertEqual(plan.sha256, P.digest(plan.data))
+            self.assertEqual(P.packed(P.parse_json(plan.data)), plan.data)
+            self.assertTrue(BATCH.BATCH_ID_RE.fullmatch(plan.batch_id))
+            seen.extend(plan.appids)
+        self.assertEqual(seen, ids)
+        self.assertEqual(len(seen), len(set(seen)))
+        # Pairwise disjoint and union complete even when input order was reversed.
+        again = PLAN.plan_ladder_shards(ids, self.LADDER, batch_prefix="lad")
+        self.assertEqual([p.data for p in again], [p.data for p in plans])
+        other = PLAN.plan_ladder_shards(ids, self.LADDER, batch_prefix="other")
+        self.assertEqual([p.appids for p in other], [p.appids for p in plans])
+        self.assertNotEqual([p.sha256 for p in other], [p.sha256 for p in plans])
+        # Boundaries use exact decimal arithmetic: 0.07*100 is exactly 7 (not ceil(7.000...1)).
+        exact = PLAN.plan_ladder_shards(list(range(1, 101)),
+                                        [(0.07, 100), (0.29, 100), (1.0, 100)],
+                                        batch_prefix="exact")
+        self.assertEqual([(p.document["count"], p.items[0]["appid"], p.items[-1]["appid"])
+                          for p in exact], [(7, 1, 7), (22, 8, 29), (71, 30, 100)])
+        # Fractions parsed from CLI text (exact rationals) give identical plans.
+        parsed = PLAN.parse_ladder("0.1:3, 0.25:5 ,0.6:4, 1.0:6")
+        self.assertEqual(parsed, ((Fraction(1, 10), 3), (Fraction(1, 4), 5),
+                                  (Fraction(3, 5), 4), (Fraction(1, 1), 6)))
+        self.assertEqual([p.data for p in PLAN.plan_ladder_shards(ids, parsed, batch_prefix="lad")],
+                         [p.data for p in plans])
+        # A band that rounds to an empty range contributes no shard; union stays complete.
+        tiny = PLAN.plan_ladder_shards([1, 2, 3], [(0.05, 10), (0.25, 10), (1.0, 10)],
+                                       batch_prefix="tiny")
+        self.assertEqual([(p.document["ladder_index"], p.appids) for p in tiny],
+                         [(1, [1]), (3, [2, 3])])
+
+    def test_ladder_validation_error_codes(self):
+        ids = list(range(1, 38))
+        for bad in ([], (), {}, "", "0.05:1200", None, [(0.05,)], [(0.05, 1200, 1)],
+                    ["0.05:1200"], [(0.05, 1200), (1.0,)]):
+            with self.subTest(kind="format", ladder=bad):
+                self.assertInvalid("LADDER_FORMAT", PLAN.plan_ladder_shards, ids, bad)
+        for bad in ([(-0.05, 10), (1.0, 10)], [(0, 10), (1.0, 10)], [(0.0, 10), (1.0, 10)],
+                    [(1.5, 10)], [(1.0, 10), (1.0, 10)],
+                    [(float("nan"), 10), (1.0, 10)], [(float("inf"), 10), (1.0, 10)],
+                    [(True, 10), (1.0, 10)], [("0.05", 10), (1.0, 10)],
+                    [(0.25, 10), (0.25, 10), (1.0, 10)], [(0.25, 10), (0.2, 10), (1.0, 10)],
+                    [(0.25, 10), (0.9, 10)], [(0.5, 10), (1.0, 10), (1.0, 10)]):
+            with self.subTest(kind="fraction", ladder=bad):
+                self.assertInvalid("LADDER_FRACTION", PLAN.plan_ladder_shards, ids, bad)
+        for bad in ([(0.5, 0), (1.0, 10)], [(0.5, -3), (1.0, 10)], [(0.5, 1.5), (1.0, 10)],
+                    [(0.5, True), (1.0, 10)], [(0.5, "10"), (1.0, 10)],
+                    [(0.5, None), (1.0, 10)]):
+            with self.subTest(kind="size", ladder=bad):
+                self.assertInvalid("LADDER_SIZE", PLAN.plan_ladder_shards, ids, bad)
+        # Empty/duplicate/invalid catalog keep the existing catalog error codes.
+        self.assertInvalid("CATALOG_EMPTY", PLAN.plan_ladder_shards, [], [(1.0, 10)])
+        self.assertInvalid("CATALOG_IDS", PLAN.plan_ladder_shards, [1, 0], [(1.0, 10)])
+        self.assertInvalid("CATALOG_IDS", PLAN.plan_ladder_shards, [True], [(1.0, 10)])
+        self.assertInvalid("CATALOG_DUPLICATE", PLAN.plan_ladder_shards, [1, 1], [(1.0, 10)])
+        # Empty catalog is rejected before the ladder is inspected.
+        self.assertInvalid("CATALOG_EMPTY", PLAN.plan_ladder_shards, [], [])
+        for prefix in ("", None, 5, "bad prefix", "..", "x" * 64):
+            with self.subTest(kind="prefix", prefix=prefix):
+                self.assertInvalid("BATCH_ID", PLAN.plan_ladder_shards, [1, 2], [(1.0, 1)],
+                                   batch_prefix=prefix)
+        # CLI text parser: malformed text vs numerically non-integer size.
+        for text in ("", "   ", "abc", "0.05:", ":1200", "0.05:12:3", "0.05:1200,",
+                     "0.05:1200,,1.0:10", "1e-1:10", "0.05:abc", "0.05:1e3", "-:10",
+                     "0.05:+1.2.3"):
+            with self.subTest(kind="text-format", text=text):
+                self.assertInvalid("LADDER_FORMAT", PLAN.parse_ladder, text)
+        for text in ("0.05:1200.5", "0.05:.5", "1.0:+6.0", "-0.5:12.75"):
+            with self.subTest(kind="text-size", text=text):
+                self.assertInvalid("LADDER_SIZE", PLAN.parse_ladder, text)
+
+    def test_ladder_cli_writes_standard_plans_that_load_run_and_seal(self):
+        ids = list(range(1, 38))
+        catalog = self.root / "ladder-catalog.json"
+        catalog.write_text(json.dumps(list(reversed(ids))), encoding="utf-8")
+        out_dir = self.root / "ladder-plans"
+        args = SimpleNamespace(
+            command="plan", plan=None, catalog=str(catalog), db=None, gap_filter=None,
+            batch_id=None, retry_batch_id=None, cohorts=None, out_dir=str(out_dir),
+            seeds=None, size=None, exclude_s1=False, prefix="cli-lad", shard_size=None,
+            cohort=None, ladder=self.TEXT, archive_sha=None, s1_baseline=False,
+            archives=None, archive_list=None, ledger=None, target=None, manifest_sha=None,
+            shard_id=None, shard_index=None, shard_total=None, index=None, shard_limit=None)
+        expected = PLAN.plan_ladder_shards(ids, PLAN.parse_ladder(self.TEXT),
+                                           batch_prefix="cli-lad")
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            payload = V.series_check(args)
+        self.assertEqual((payload["kind"], payload["shard_total"], payload["catalog_total"],
+                          payload["script_commit"]), ("ladder-shards", 11, 37, COMMIT))
+        self.assertEqual(len(payload["plans"]), 11)
+        for row, plan in zip(payload["plans"], expected):
+            doc = plan.document
+            self.assertEqual(row["batch_id"], plan.batch_id)
+            self.assertEqual((row["kind"], row["mode"]), ("shard", "shard"))
+            self.assertEqual((row["plan_sha256"], row["count"]), (plan.sha256, doc["count"]))
+            self.assertEqual((row["first_appid"], row["last_appid"]),
+                             (doc["first_appid"], doc["last_appid"]))
+            self.assertEqual((row["shard_index"], row["shard_total"], row["shard_size"]),
+                             (doc["shard_index"], doc["shard_total"], doc["shard_size"]))
+            self.assertEqual((row["ladder_index"], row["ladder_upper_fraction"]),
+                             (doc["ladder_index"], doc["ladder_upper_fraction"]))
+            path = Path(row["path"])
+            self.assertEqual(path.name, f"{plan.batch_id}.json")
+            self.assertEqual(path.read_bytes(), plan.data)
+            cfg = self.plan_config(plan, path, max_calls=20, review_min_gap_s=0.02,
+                                   store_min_gap_s=0.02)
+            items, data = C.load_plan(cfg, self.root / "steam-synthetic-base" / plan.batch_id,
+                                      required=True)
+            self.assertEqual(items, plan.items)
+            self.assertEqual(data, plan.data)
+        # Every ladder shard can be ingested, run to DONE and sealed/verified unchanged.
+        for row, plan in zip(payload["plans"], expected):
+            with self.subTest(batch=plan.batch_id):
+                path = Path(row["path"])
+                cfg = self.plan_config(plan, path, max_calls=20, review_min_gap_s=0.02,
+                                       store_min_gap_s=0.02)
+                folder, marker = C.begin_batch(cfg, require_plan=True)
+                self.assertTrue(marker.is_file())
+                self.assertEqual((folder / "plan.json").read_bytes(), plan.data)
+                transport = FakeTransport(responder(review_total=50))
+                self.assertEqual(C.run_batch(folder, cfg, transport=transport,
+                                             hard_timer=False, verbose=False), 0)
+                self.assertEqual(len(transport.calls), len(plan.items))
+                summary = self.status(folder)
+                self.assertEqual((summary["state"], summary["used"], summary["pending"]),
+                                 ("DONE", len(plan.items), 0))
+                target = self.root / "sealed-ladder" / f"{plan.batch_id}.zip"
+                reader = PACK.seal_shard(folder, target, script_commit=COMMIT)
+                self.addCleanup(reader.close)
+                self.assertEqual((reader.mode, reader.batch_id, reader.plan_sha256),
+                                 ("shard", plan.batch_id, plan.sha256))
+                self.assertEqual([s["appid"] for s in reader.samples], plan.appids)
+                self.assertEqual(reader.read_member("plan.json"), plan.data)
+                verified = PACK.verify_bundle(target, reader.sha256)
+                self.addCleanup(verified.close)
+                self.assertEqual(verified.sha256, reader.sha256)
+                self.assertEqual([s["appid"] for s in verified.samples], plan.appids)
+
+    def test_ladder_cli_main_rejects_bad_input_and_keeps_old_path(self):
+        catalog = self.root / "main-catalog.json"
+        catalog.write_text(json.dumps(list(range(1, 38))), encoding="utf-8")
+        out_dir = self.root / "main-ladder-plans"
+
+        def run_main(*extra):
+            stream = io.StringIO()
+            argv = [str(ROOT / "steam" / "verify.py"), "plan", *extra]
+            with patch.object(sys, "argv", argv), \
+                 patch.object(V, "worktree_head", return_value=COMMIT), \
+                 redirect_stdout(stream):
+                code = V.main()
+            return code, stream.getvalue().strip()
+
+        code, output = run_main("--catalog", str(catalog), "--ladder", self.TEXT,
+                                "--prefix", "main-lad", "--out-dir", str(out_dir))
+        self.assertEqual(code, 0, output)
+        payload = json.loads(output)
+        self.assertEqual((payload["kind"], payload["shard_total"], len(payload["plans"])),
+                         ("ladder-shards", 11, 11))
+        self.assertTrue(all(Path(row["path"]).is_file() for row in payload["plans"]))
+        cases = [
+            ("", "LADDER_FORMAT"), ("0.1:3,,1.0:6", "LADDER_FORMAT"),
+            ("0.1:3,0.25:5,0.6:4,0.9:6", "LADDER_FRACTION"),
+            ("0.1:3,0.1:5,1.0:6", "LADDER_FRACTION"),
+            ("-0.1:3,1.0:6", "LADDER_FRACTION"),
+            ("0.1:0,1.0:6", "LADDER_SIZE"), ("0.1:3.5,1.0:6", "LADDER_SIZE"),
+            ("0.1:abc,1.0:6", "LADDER_FORMAT"),
+        ]
+        for text, reason in cases:
+            with self.subTest(ladder=text):
+                # argparse needs --ladder=<value> when a negative value starts with "-".
+                flag = [f"--ladder={text}"] if text.startswith("-") else ["--ladder", text]
+                code, output = run_main("--catalog", str(catalog), *flag,
+                                        "--out-dir", str(self.root / "bad-ladder-out"))
+                self.assertEqual((code, output), (2, f"STOP {reason}"))
+        code, output = run_main("--catalog", str(catalog), "--ladder", self.TEXT,
+                                "--shard-size", "2")
+        self.assertEqual((code, output), (2, "STOP LADDER_CONFLICT"))
+        empty = self.root / "empty-catalog.json"
+        empty.write_text("[]", encoding="utf-8")
+        code, output = run_main("--catalog", str(empty), "--ladder", "1.0:6")
+        self.assertEqual((code, output), (2, "STOP CATALOG_JSON"))
+        # Default --shard-size path keeps its old output shape and batch ids byte-for-byte.
+        old_dir = self.root / "main-old-plans"
+        code, output = run_main("--catalog", str(catalog), "--shard-size", "10",
+                                "--prefix", "main-old", "--out-dir", str(old_dir))
+        self.assertEqual(code, 0, output)
+        old = json.loads(output)
+        self.assertEqual(old["kind"], "full-shards")
+        self.assertNotIn("ladder", old)
+        self.assertEqual([(p["batch_id"], p["count"]) for p in old["plans"]],
+                         [("main-old-001", 10), ("main-old-002", 10),
+                          ("main-old-003", 10), ("main-old-004", 7)])
+        self.assertEqual(sorted(path.name for path in old_dir.iterdir()),
+                         ["main-old-001.json", "main-old-002.json",
+                          "main-old-003.json", "main-old-004.json"])
 
 
 if __name__ == "__main__":

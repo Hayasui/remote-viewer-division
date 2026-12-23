@@ -186,7 +186,30 @@ def type_gate(detail, today):
 
 
 class StorePage(HTMLParser):
-    """Read only visible tag anchors inside popular_tags and identity markers."""
+    """Collect raw tag-anchor text and identity markers; visibility is not filtered.
+
+    Tag anchors: every ``<a>`` whose ``class`` token list contains ``app_tag`` while
+    inside a ``<div>`` region. The region opens on a ``<div>`` carrying the
+    ``popular_tags`` class and closes when that ``<div>`` and every nested ``<div>``
+    have ended; nested non-div markup does not change the depth. The anchor text is
+    everything received between that ``<a>`` start tag and its ``</a>`` (nested inline
+    markup included), whitespace-collapsed and trimmed. Empty anchors are skipped and
+    at most the first 20 non-empty anchors are kept, in document order. No visibility
+    rule is applied: elements hidden by ``style="display:none"``, the ``hidden``
+    attribute or similar are captured like any other, so ``tags`` can contain entries a
+    browser would not show. No character is specially excluded or stripped; a ``+`` is
+    kept literally when it is text inside a captured ``app_tag`` anchor and never
+    reaches ``tags`` when it sits outside such an anchor (for example in an add-tag
+    control with another class). :func:`store_tags` then requires the captured list to
+    be non-empty and free of duplicate text.
+
+    Identity markers: ``lang`` keeps the value of the last ``html`` start tag seen;
+    ``canonical`` accumulates every ``<link>`` whose ``rel`` token list contains
+    ``canonical``; ``title`` accumulates the text inside ``<title>``; ``challenge`` is
+    set when any element id, compared case-insensitively, is ``captcha``,
+    ``captcha_entry`` or ``challenge-form``. The parser only extracts these raw values;
+    acceptance and rejection rules live in :func:`store_tags`.
+    """
 
     def __init__(self):
         super().__init__(convert_charrefs=True)

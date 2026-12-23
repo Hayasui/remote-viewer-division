@@ -390,10 +390,11 @@ def load_plan(cfg, folder, *, required):
     """Read and validate the authorized plan for a non-sample batch.
 
     Returns ``(items, bytes)`` or ``(None, None)`` for the unchanged ``mode=sample``
-    path and for a direct plan-less ``begin_batch`` call that does not require a plan.
+    path, for the plan-less 0-sample ``mode=catalog`` directory snapshot batch and for a
+    direct plan-less ``begin_batch`` call that does not require a plan.
     The digest is checked before parsing, then canonical JSON and structure.
     """
-    if cfg.mode == "sample":
+    if cfg.mode in ("sample", "catalog"):
         require(cfg.plan_sha256 is None, "PLAN_MISMATCH")
         return None, None
     if cfg.plan_sha256 is None:
@@ -421,7 +422,8 @@ def begin_batch(cfg, *, now=None, mono=None, require_plan=False, check_credentia
     plan is located like ``package.seal_shard`` does, digest-checked and validated
     before anything is written; its items become the ``sample`` rows and initial
     ``jobs`` and its exact bytes are kept write-once as ``plan.json`` in the batch
-    folder. ``require_plan`` is set by the ``collect.py --config ... start`` path so a
+    folder. ``sample`` and the plan-less ``catalog`` snapshot mode write no plan and
+    no sample rows; ``catalog`` only queues the catalog page task. ``require_plan`` is set by the ``collect.py --config ... start`` path so a
     plan-less non-sample authorization stops with ``PLAN_REQUIRED``; direct callers that
     omit it keep the legacy plan-less v2 ledger used by the B1 scheduler tests.
     """

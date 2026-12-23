@@ -25,10 +25,13 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 
 from . import batch as BATCH
@@ -171,6 +174,123 @@ def plan_full_shards(catalog_ids, shard_size, *, batch_prefix="full"):
             cohort="shard", shard_index=index, shard_total=shard_total,
             shard_size=shard_size, catalog_total=total, count=len(chunk),
             first_appid=chunk[0], last_appid=chunk[-1],
+            items=[_item(n, appid, "shard") for n, appid in enumerate(chunk, 1)],
+        )
+        plans.append(_plan(document))
+    return plans
+
+
+# Static ladder parsing (D1): decimal fraction and size tokens for the --ladder CLI.
+_LADDER_FRACTION_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)")
+_LADDER_INT_RE = re.compile(r"[+-]?[0-9]+")
+_LADDER_DECIMAL_RE = re.compile(r"[+-]?(?:[0-9]+\.[0-9]+|\.[0-9]+)")
+
+
+def parse_ladder(text):
+    """Parse ``--ladder`` text such as ``"0.05:1200,0.25:2000,1.0:4500"``.
+
+    Returns a tuple of exact ``(Fraction, int)`` pairs. Malformed text (empty,
+    missing/extra colon, non-decimal token) raises ``LADDER_FORMAT``; a well-formed
+    non-integer size such as ``1200.5`` raises ``LADDER_SIZE``. Range, order and
+    positive-size rules are enforced by :func:`plan_ladder_shards`.
+    """
+    P.require(isinstance(text, str) and bool(text.strip()), "LADDER_FORMAT")
+    entries = []
+    for raw in text.split(","):
+        part = raw.strip()
+        P.require(part.count(":") == 1, "LADDER_FORMAT")
+        left, right = (piece.strip() for piece in part.split(":"))
+        P.require(bool(_LADDER_FRACTION_RE.fullmatch(left)), "LADDER_FORMAT")
+        if _LADDER_INT_RE.fullmatch(right):
+            size = int(right)
+        elif _LADDER_DECIMAL_RE.fullmatch(right):
+            raise P.Invalid("LADDER_SIZE")
+        else:
+            raise P.Invalid("LADDER_FORMAT")
+        try:
+            fraction = Fraction(Decimal(left))
+        except InvalidOperation:
+            raise P.Invalid("LADDER_FORMAT") from None
+        entries.append((fraction, size))
+    return tuple(entries)
+
+
+def _ladder_fraction(value):
+    """Exact rational for a ladder fraction; decimals are read from their short text."""
+    if type(value) is int:
+        return Fraction(value)
+    if type(value) is float:
+        P.require(math.isfinite(value), "LADDER_FRACTION")
+        return Fraction(str(value))
+    if isinstance(value, Fraction):
+        return value
+    raise P.Invalid("LADDER_FRACTION")
+
+
+def _ladder_pairs(ladder):
+    """Validate the ordered ``(upper_fraction, appids_per_shard)`` table."""
+    P.require(isinstance(ladder, (list, tuple)) and bool(ladder), "LADDER_FORMAT")
+    pairs, previous = [], Fraction(0)
+    for entry in ladder:
+        P.require(isinstance(entry, (list, tuple)) and len(entry) == 2, "LADDER_FORMAT")
+        fraction = _ladder_fraction(entry[0])
+        # Strictly increasing, in (0, 1]; the final upper fraction must be exactly 1.
+        P.require(previous < fraction <= 1, "LADDER_FRACTION")
+        size = entry[1]
+        P.require(type(size) is int and size >= 1, "LADDER_SIZE")
+        pairs.append((fraction, size))
+        previous = fraction
+    P.require(previous == 1, "LADDER_FRACTION")
+    return pairs
+
+
+def plan_ladder_shards(catalog_ids, ladder, *, batch_prefix="ladder"):
+    """Slice the sorted catalog into standard shard plans along a static ladder.
+
+    ``ladder`` is an ordered non-empty sequence of ``(upper_fraction, appids_per_shard)``
+    pairs. Fractions are exact decimals (``int``, ``float``, ``Fraction``), strictly
+    increasing, in ``(0, 1]``, with the last one equal to 1. For ``N`` catalog IDs the
+    cumulative upper position of a band is ``ceil(N * upper_fraction)`` in exact
+    rational arithmetic, so float drift never moves a boundary; band ``k`` covers the
+    sorted half-open positions ``[upper(k-1), upper(k))`` with ``upper(0) = 0``. Each
+    band is cut internally into consecutive chunks of at most its own
+    ``appids_per_shard`` (the final chunk may be shorter). Bands that round to an empty
+    range contribute no shard.
+
+    Every returned plan is a canonical ``rv-steam-plan-1`` document with
+    ``kind='shard'``, ``mode='shard'``, ``cohort='shard'``, a unique batch id
+    ``<prefix>-<NNN>`` (global running index over the ladder), the full shard summary
+    fields ``shard_index``/``shard_total``/``shard_size``/``catalog_total``/``count``/
+    ``first_appid``/``last_appid`` and the ladder provenance fields ``ladder_index``
+    (1-based band), ``ladder_band_total`` and ``ladder_upper_fraction`` (numeric echo).
+    Chunks are disjoint, ascending inside each chunk and their union is exactly the
+    sorted unique catalog. Error codes: non-empty ordered pair table ``LADDER_FORMAT``;
+    fraction range/order/final value ``LADDER_FRACTION``; shard size
+    ``LADDER_SIZE``; catalog ``CATALOG_IDS``/``CATALOG_DUPLICATE``/``CATALOG_EMPTY``;
+    prefix ``BATCH_ID``.
+    """
+    ids = _catalog(catalog_ids)
+    P.require(isinstance(batch_prefix, str) and bool(batch_prefix), "BATCH_ID")
+    pairs = _ladder_pairs(ladder)
+    total = len(ids)
+    chunks, lower = [], 0
+    for band_index, (upper_fraction, band_size) in enumerate(pairs, 1):
+        upper = math.ceil(Fraction(total) * upper_fraction)
+        band = ids[lower:upper]
+        lower = upper
+        for start in range(0, len(band), band_size):
+            chunks.append((band_index, upper_fraction, band_size, band[start:start + band_size]))
+    shard_total = len(chunks)
+    plans = []
+    for index, (band_index, upper_fraction, band_size, chunk) in enumerate(chunks, 1):
+        batch_id = _batch_id(f"{batch_prefix}-{index:03d}")
+        document = dict(
+            schema=PLAN_SCHEMA, kind="shard", batch_id=batch_id, mode="shard",
+            cohort="shard", shard_index=index, shard_total=shard_total,
+            shard_size=band_size, catalog_total=total, count=len(chunk),
+            first_appid=chunk[0], last_appid=chunk[-1],
+            ladder_index=band_index, ladder_band_total=len(pairs),
+            ladder_upper_fraction=float(upper_fraction),
             items=[_item(n, appid, "shard") for n, appid in enumerate(chunk, 1)],
         )
         plans.append(_plan(document))

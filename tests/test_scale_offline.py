@@ -1556,5 +1556,314 @@ class F10LineageCases(unittest.TestCase):
         E.audit_series(target, [reader], checksum)
 
 
+class Stage5BCatalogSnapshotBatchTests(unittest.TestCase):
+    """Stage 5B: plan-less 0-sample pure catalog snapshot batch (mode="catalog").
+
+    Covers the real scheduler reaching a natural DONE, seal/verify/metrics-shard, and a
+    chronological series with normal v2 shards where the snapshot batch supplies the
+    directory projection without contributing admissions, texts or observations.
+    """
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.area_patch = patch.object(L, "AREA", self.root / "steam-synthetic-base")
+        self.area_patch.start()
+        self.addCleanup(self.area_patch.stop)
+
+    def catalog_config(self, batch_id, **overrides):
+        base = dict(mode="catalog", fetch_catalog=True, include_anchors=False,
+                    plan_path=None, plan_sha256=None, max_calls=20, window_seconds=3600,
+                    reserve_seconds=45, concurrency=1, review_min_gap_s=0.05,
+                    store_min_gap_s=0.05)
+        base.update(overrides)
+        return BATCH.BatchConfig.from_dict(config_dict(batch_id, **base))
+
+    @staticmethod
+    def catalog_entries(ids):
+        return [dict(appid=appid, name=f"Game {appid}", last_modified=1000 + appid,
+                     price_change_number=7) for appid in ids]
+
+    def catalog_responder(self, ids, page_size):
+        entries = self.catalog_entries(ids)
+
+        def respond(job):
+            self.assertEqual(job["stage"], "catalog")
+            if job["arg"] == "tail":
+                return dict(latency=0.0, wire=b'{"response":{}}')
+            remaining = [entry for entry in entries if entry["appid"] > job["appid"]]
+            chunk = remaining[:page_size]
+            self.assertTrue(chunk)
+            payload = dict(apps=chunk)
+            if len(remaining) > page_size:
+                payload.update(have_more_results=True, last_appid=chunk[-1]["appid"])
+            return dict(latency=0.0, wire=P.packed({"response": payload}))
+        return respond
+
+    def test_catalog_snapshot_batch_done_seal_verify_and_metrics(self):
+        cfg = self.catalog_config("b5b-cat")
+        folder, marker = C.begin_batch(cfg, require_plan=True)
+        self.assertTrue(marker.is_file() and folder.is_dir())
+        ids = [101, 102, 103, 104, 105]
+        self.assertEqual(simulate(folder, cfg, self.catalog_responder(ids, 2)), "DONE")
+        db = L.connect(folder, readonly=True)
+        try:
+            summary = L.status(db)
+            self.assertEqual(db.execute("SELECT count(*) FROM sample").fetchone()[0], 0)
+            jobs = [tuple(row) for row in db.execute(
+                "SELECT cohort,appid,stage,arg,state FROM jobs ORDER BY id")]
+            attempts = [tuple(row) for row in db.execute(
+                "SELECT seq,cohort,appid,stage,arg,http,error FROM trace ORDER BY seq")]
+        finally:
+            db.close()
+        self.assertEqual((summary["mode"], summary["state"], summary["used"],
+                          summary["pending"], summary["queue"]),
+                         ("catalog", "DONE", 4, 0, {"ok": 4}))
+        self.assertEqual(jobs, [("catalog", 0, "catalog", "page", "ok"),
+                                ("catalog", 102, "catalog", "page", "ok"),
+                                ("catalog", 104, "catalog", "page", "ok"),
+                                ("catalog", 105, "catalog", "tail", "ok")])
+        self.assertEqual(attempts, [(seq, "catalog", cursor, "catalog", arg, 200, None)
+                                    for seq, cursor, arg in ((1, 0, "page"), (2, 102, "page"),
+                                                             (3, 104, "page"), (4, 105, "tail"))])
+        target = self.root / "b5b-cat.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        m = reader.manifest
+        self.assertEqual((m["format"], m["task"], m["mode"], m["batch_id"], m["shard_id"]),
+                         (B.FORMAT_V2, B.V2_TASK, "catalog", "b5b-cat", "b5b-cat"))
+        self.assertEqual((m["shard_index"], m["shard_total"], m["plan_sha256"]),
+                         (1, 1, None))
+        self.assertEqual((reader.control["status"], reader.control["fetch_catalog"]),
+                         ("DONE", 1))
+        self.assertEqual(reader.samples, [])
+        self.assertEqual(len(reader.jobs), 4)
+        self.assertTrue(all(job["stage"] == "catalog" and job["cohort"] == "catalog" and
+                            job["state"] == "ok" for job in reader.jobs))
+        self.assertEqual(set(reader.catalog), set(ids))
+        expected_positions = {101: (1, 1), 102: (1, 2), 103: (2, 1), 104: (2, 2),
+                              105: (3, 1)}
+        for appid, item in reader.catalog.items():
+            self.assertEqual((item["appid"], item["name"], item["last_modified"],
+                              item["price_change_number"], item["seq"], item["position"]),
+                             (appid, f"Game {appid}", 1000 + appid, 7,
+                              *expected_positions[appid]))
+        self.assertNotIn("plan.json", reader.records)
+        self.assertEqual([(reader.records[f"raw/{seq:06d}.body"]["kind"],
+                           reader.records[f"raw/{seq:06d}.body"]["rows"])
+                          for seq in (1, 2, 3, 4)],
+                         [("catalog", 2), ("catalog", 2), ("catalog", 1), ("catalog", 0)])
+        verified = B.verify_bundle(target, reader.sha256)
+        self.addCleanup(verified.close)
+        self.assertEqual((verified.sha256, verified.mode, verified.batch_id, verified.samples),
+                         (reader.sha256, "catalog", "b5b-cat", []))
+        self.assertEqual(verified.catalog, reader.catalog)
+        metrics = R.concurrency_metrics(verified)
+        self.assertEqual((metrics["configured_concurrency"], metrics["attempts"],
+                          metrics["valid"], metrics["failed"], metrics["rate_limited"],
+                          metrics["error_counts"]), (1, 4, 4, 0, 0, {}))
+        self.assertEqual((metrics["lanes"]["catalog"]["attempts"],
+                          metrics["lanes"]["review"]["attempts"],
+                          metrics["lanes"]["store"]["attempts"]), (4, 0, 0))
+        full = R.metrics(verified)
+        self.assertEqual((full["status"], full["used"], full["directory_unique"],
+                          full["directory_repeats"], full["sample"]["planned"],
+                          full["job_states"], full["completeness"]["admitted_unique"]),
+                         ("DONE", 4, 5, 0, 0, {"ok": 4}, 0))
+        self.assertFalse(full["projection"]["available"])
+        args = SimpleNamespace(command="metrics-shard", archives=[str(target)], archive_sha=None,
+                               s1_baseline=False)
+        with patch.object(V, "worktree_head", return_value=COMMIT):
+            payload = V.series_check(args)
+        self.assertEqual((payload["mode"], payload["batch_id"], payload["plan_sha256"],
+                          payload["archive_sha256"], payload["concurrency"]["attempts"]),
+                         ("catalog", "b5b-cat", None, reader.sha256, 4))
+
+    def test_catalog_snapshot_seal_rejects_business_sample_rows(self):
+        cfg = self.catalog_config("b5b-cat-bad")
+        folder, _ = C.begin_batch(cfg, require_plan=True)
+        self.assertEqual(simulate(folder, cfg, self.catalog_responder([101, 102], 2)), "DONE")
+        db = L.connect(folder)
+        try:
+            with db:
+                db.execute("INSERT INTO sample(cohort,ordinal,appid,force_full,target_stages) "
+                           "VALUES('shard',1,101,0,NULL)")
+        finally:
+            db.close()
+        target = self.root / "b5b-cat-bad.zip"
+        with self.assertRaises(P.Invalid) as caught:
+            B.seal_shard(folder, target, script_commit=COMMIT)
+        self.assertEqual(caught.exception.args[0], "COHORT")
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".zip.part").exists())
+
+    def test_catalog_snapshot_real_scheduler_reaches_natural_done(self):
+        cfg = self.catalog_config("b5b-cat-real", max_calls=10)
+        folder, marker = C.begin_batch(cfg, require_plan=True)
+        calls = []
+
+        def transport(job, tls, control):
+            calls.append((job["cohort"], job["appid"], job["stage"], job["arg"]))
+            self.assertEqual(job["stage"], "catalog")
+            wire = (b'{"response":{}}' if job["arg"] == "tail" else
+                    P.packed({"response": {"apps": self.catalog_entries([201, 202])}}))
+            return 200, None, wire
+
+        code = C.run_batch(folder, cfg, transport=transport, hard_timer=False, verbose=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [("catalog", 0, "catalog", "page"),
+                                 ("catalog", 202, "catalog", "tail")])
+        db = L.connect(folder, readonly=True)
+        try:
+            summary = L.status(db)
+            samples = db.execute("SELECT count(*) FROM sample").fetchone()[0]
+        finally:
+            db.close()
+        self.assertEqual((summary["mode"], summary["state"], summary["used"],
+                          summary["pending"], summary["queue"], samples),
+                         ("catalog", "DONE", 2, 0, {"ok": 2}, 0))
+
+    def test_catalog_snapshot_series_with_normal_v2_shards(self):
+        start0 = epoch("2026-12-01T00:00:00Z")
+        ids = [101, 102, 103, 104, 105, 106]
+        cat_cfg = self.catalog_config("b5b-cat")
+        cat_folder, _ = C.begin_batch(cat_cfg, now=start0, mono=0.0, require_plan=True)
+        self.assertEqual(simulate(cat_folder, cat_cfg, self.catalog_responder(ids, 2)), "DONE")
+        cat_reader = B.seal_shard(cat_folder, self.root / "b5b-cat.zip", script_commit=COMMIT)
+        self.addCleanup(cat_reader.close)
+        self.assertEqual(cat_reader.samples, [])
+        self.assertEqual(len(cat_reader.attempts), 4)
+
+        def make_shard(prefix, appids, start, respond):
+            plan = PLAN.plan_full_shards(appids, len(appids), batch_prefix=prefix)[0]
+            path = self.root / "plans" / f"{plan.batch_id}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            plan.write(path)
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                plan.batch_id, mode="shard", plan_path=str(path), plan_sha256=plan.sha256,
+                fetch_catalog=False, include_anchors=False, max_calls=100,
+                window_seconds=3600, reserve_seconds=45, concurrency=1,
+                review_min_gap_s=0.05, store_min_gap_s=0.05))
+            folder, _ = C.begin_batch(cfg, now=start, mono=0.0, require_plan=True)
+            self.assertEqual(simulate(folder, cfg, respond), "DONE")
+            reader = B.seal_shard(folder, self.root / f"{plan.batch_id}.zip",
+                                  script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            return plan, reader
+
+        def respond1(job):
+            appid, stage = job["appid"], job["stage"]
+            if stage == "review":
+                total = 250 if appid == 101 and job["arg"] == "all" else (
+                    120 if appid == 101 else 50)
+                return dict(latency=0.0, wire=review_wire(total))
+            if stage == "detail":
+                self.assertEqual(appid, 101)
+                return dict(latency=0.0, wire=detail_wire(101, name="Alpha Detail"))
+            self.assertEqual((stage, appid), ("html", 101))
+            return dict(latency=0.0, wire=html_wire(101, ("Cozy", "Town")))
+
+        def respond2(job):
+            appid, stage = job["appid"], job["stage"]
+            if stage == "review":
+                total = 220 if appid == 106 and job["arg"] == "all" else (
+                    110 if appid == 106 else 30)
+                return dict(latency=0.0, wire=review_wire(total))
+            if stage == "detail":
+                self.assertEqual(appid, 106)
+                return dict(latency=0.0, wire=detail_wire(106, name="Zeta Detail",
+                                                         released="03 Mar 2021"))
+            self.assertEqual((stage, appid), ("html", 106))
+            return dict(latency=0.0, wire=html_wire(106, ("Indie",)))
+
+        plan1, reader1 = make_shard("b5b-data", [101, 104], start0 + 3600, respond1)
+        plan2, reader2 = make_shard("b5b-data2", [105, 106], start0 + 7200, respond2)
+        self.assertEqual((plan1.batch_id, plan2.batch_id),
+                         ("b5b-data-001", "b5b-data2-001"))
+        series = [cat_reader, reader1, reader2]
+        target = self.root / "b5b-series"
+        checksum = E.build_series(series, target, COMMIT)
+        manifest = E.audit_series(target, series, checksum)
+        self.assertEqual(manifest["schema"], M.SCHEMA_V3)
+        self.assertEqual([b["batch_id"] for b in manifest["included_batches"]],
+                         ["b5b-cat", "b5b-data-001", "b5b-data2-001"])
+        self.assertEqual([b["mode"] for b in manifest["included_batches"]],
+                         ["catalog", "shard", "shard"])
+        self.assertEqual([b["plan_sha256"] for b in manifest["included_batches"]],
+                         [None, plan1.sha256, plan2.sha256])
+        self.assertEqual({key: manifest["records"][key] for key in
+                          ("registry", "admissions", "games", "texts", "observations",
+                           "aliases", "tags", "reviews", "requests")},
+                         {"registry": 4, "admissions": 2, "games": 2, "texts": 6,
+                          "observations": 4, "aliases": 6, "tags": 3, "reviews": 8,
+                          "requests": 16})
+        db = E.open_ro(target / E.DB)
+        try:
+            rows = {r["appid"]: dict(r) for r in db.execute(
+                """SELECT appid,directory_name,last_modified,price_change_number,catalog_seq,
+                          catalog_row,catalog_present,catalog_absent_since,catalog_batch_id,
+                          batch_id FROM registry ORDER BY appid""")}
+            self.assertEqual(set(rows), {101, 104, 105, 106})
+            expected = {
+                101: ("Game 101", 1101, 7, 1, 1, "b5b-data-001"),
+                104: ("Game 104", 1104, 7, 2, 2, "b5b-data-001"),
+                105: ("Game 105", 1105, 7, 3, 1, "b5b-data2-001"),
+                106: ("Game 106", 1106, 7, 3, 2, "b5b-data2-001"),
+            }
+            for appid, values in expected.items():
+                row = rows[appid]
+                self.assertEqual((row["directory_name"], row["last_modified"],
+                                  row["price_change_number"], row["catalog_seq"],
+                                  row["catalog_row"], row["batch_id"]), values, appid)
+                self.assertEqual((row["catalog_present"], row["catalog_absent_since"],
+                                  row["catalog_batch_id"]), (1, None, "b5b-cat"), appid)
+            self.assertEqual({r["appid"]: (r["first_batch"], r["first_cohort"], r["first_route"])
+                              for r in db.execute("SELECT * FROM admissions ORDER BY appid")},
+                             {101: ("b5b-data-001", "shard", "all"),
+                              106: ("b5b-data2-001", "shard", "all")})
+            self.assertEqual({r["appid"]: (r["batch_id"], r["seq"]) for r in db.execute(
+                "SELECT appid,batch_id,seq FROM details ORDER BY appid")},
+                {101: ("b5b-data-001", 2), 106: ("b5b-data2-001", 3)})
+            self.assertEqual(dict(db.execute(
+                "SELECT appid,count(*) FROM texts GROUP BY appid ORDER BY appid").fetchall()),
+                {101: 3, 106: 3})
+            self.assertEqual({r[0] for r in db.execute("SELECT DISTINCT batch_id FROM texts")},
+                             {"b5b-data-001", "b5b-data2-001"})
+            self.assertEqual({r[0] for r in db.execute(
+                "SELECT DISTINCT batch_id FROM observations")},
+                {"b5b-data-001", "b5b-data2-001"})
+            directory_aliases = {(r["appid"], r["name"]): (r["batch_id"], r["seq"])
+                                 for r in db.execute(
+                "SELECT appid,name,batch_id,seq FROM aliases WHERE origin='directory'")}
+            self.assertEqual(directory_aliases, {
+                (101, "Game 101"): ("b5b-cat", 1), (104, "Game 104"): ("b5b-cat", 2),
+                (105, "Game 105"): ("b5b-cat", 3), (106, "Game 106"): ("b5b-cat", 3)})
+            self.assertEqual({(r["appid"], r["name"]): r["batch_id"] for r in db.execute(
+                "SELECT appid,name,batch_id FROM aliases WHERE origin='appdetails'")},
+                {(101, "Alpha Detail"): "b5b-data-001", (106, "Zeta Detail"): "b5b-data2-001"})
+        finally:
+            db.close()
+        header = (target / "csv" / "registry.csv").read_text(encoding="utf-8-sig").splitlines()[0]
+        self.assertIn("catalog_batch_id", header)
+        rebuilt = E.rebuild_series(target, series, manifest)
+        self.assertEqual(rebuilt["logical_tables"], len(E.TABLES))
+        self.assertTrue(rebuilt["byte_identical"])
+        # A catalog snapshot batch alone also forms a valid (empty registry) v3 series.
+        solo = self.root / "b5b-cat-only-series"
+        solo_checksum = E.build_series([cat_reader], solo, COMMIT)
+        solo_manifest = E.audit_series(solo, [cat_reader], solo_checksum)
+        self.assertEqual({key: solo_manifest["records"][key] for key in
+                          ("registry", "games", "admissions", "observations", "requests",
+                           "batches")},
+                         {"registry": 0, "games": 0, "admissions": 0, "observations": 0,
+                          "requests": 4, "batches": 1})
+        solo_rebuilt = E.rebuild_series(solo, [cat_reader], solo_manifest)
+        self.assertEqual(solo_rebuilt["logical_tables"], len(E.TABLES))
+        self.assertTrue(solo_rebuilt["byte_identical"])
+
+
 if __name__ == "__main__":
     unittest.main()

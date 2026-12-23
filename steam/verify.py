@@ -219,6 +219,26 @@ def _plan_command(args, commit):
     if cohort is not None:
         P.require(bool(args.db), "ARGS_REQUIRED")
     ids = _parse_catalog(args.catalog)
+    ladder = getattr(args, "ladder", None)
+    if ladder is not None:
+        P.require(not getattr(args, "db", None) and not getattr(args, "seeds", None) and
+                  getattr(args, "shard_size", None) is None, "LADDER_CONFLICT")
+        specs = PLAN.parse_ladder(ladder)
+        plans = PLAN.plan_ladder_shards(ids, specs,
+                                        batch_prefix=getattr(args, "prefix", None) or "ladder")
+        entries = []
+        for plan in plans:
+            item = _plan_meta(plan)
+            doc = plan.document
+            item.update(first_appid=doc["first_appid"], last_appid=doc["last_appid"],
+                        shard_index=doc["shard_index"], shard_total=doc["shard_total"],
+                        shard_size=doc["shard_size"], ladder_index=doc["ladder_index"],
+                        ladder_upper_fraction=doc["ladder_upper_fraction"])
+            if args.out_dir:
+                item["path"] = _write_plan(plan, args.out_dir)
+            entries.append(item)
+        return dict(kind="ladder-shards", shard_total=len(plans), catalog_total=len(ids),
+                    plans=entries, script_commit=commit)
     if args.db:
         gap_filter = None
         if args.gap_filter:
@@ -459,8 +479,12 @@ def main():
     ap.add_argument("--shard-size", type=int,
                     help="AppIDs per shard for full-shard plans, or items per sub-plan for "
                          "incremental plans (--db)")
+    ap.add_argument("--ladder",
+                    help="Static ladder for plan: comma-separated upper_fraction:appids_per_shard "
+                         "pairs ending at 1.0, e.g. 0.05:1200,0.25:2000,0.65:3000,1.0:4500")
     ap.add_argument("--cohort", help="Incremental plan cohort filter: update, rescan or new")
-    ap.add_argument("--prefix", help="Batch id prefix for full-shard or bench plans")
+    ap.add_argument("--prefix",
+                    help="Batch id prefix for full-shard, ladder or bench plans")
     ap.add_argument("--db", help="Previous SQLite file for incremental planning (read-only)")
     ap.add_argument("--batch-id", help="Batch id for the incremental plan")
     ap.add_argument("--retry-batch-id", help="Batch id for the gap-retry plan")
