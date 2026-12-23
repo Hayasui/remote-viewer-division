@@ -63,3 +63,8 @@ __pycache__/
 !/tests/test_incremental_series.py
 !/tests/test_scale_offline.py
 !/tests/test_plan_ingest.py
+
+!/过程记录/Steam_阶段4复盘裁决_20261223.md
+!/过程记录/极小验证授权单_20261223.md
+!/过程记录/参考_Neon工程咨询回执_20261223.md
+!/过程记录/参考_浏览器抽样_20261223.md
