@@ -1119,35 +1119,48 @@ def analyze_auth_200(plain, appid):
         "has_canonical_app": bool(canonical_normal),
         "has_site_error_marker": bool(site_error),
         "has_challenge_marker": bool(challenge),
-        # page_kind mirrors stage-0 probe analyze_200 (memory-only return field,
+        # page_kind is the effective classification (memory-only return field,
         # never part of AUTH_DIAG_FIELDS and never persisted).
-        "page_kind": ("challenge" if challenge else
-                      "site_error" if site_error else
-                      "login" if login_page else
-                      "agecheck" if agecheck_page else
-                      "normal_app" if canonical_normal else "other"),
+        "page_kind": None,
     }
-    if site_error:
-        return "SITE_ERROR", None, markers
+    # Tier-1 CHALLENGE takes precedence over SITE_ERROR; normal pages (normal
+    # canonical + extractable store_tags) are protected from login/agecheck markers.
     if challenge:
+        markers["page_kind"] = "challenge"
         return "CHALLENGE", None, markers
-    if login_page:
-        return "LOGIN_REDIRECT", None, markers
-    if agecheck_page:
-        return "AGECHECK_302", None, markers
+    if site_error:
+        markers["page_kind"] = "site_error"
+        return "SITE_ERROR", None, markers
+    tags = None
+    tags_error = None
     try:
         tags = P.store_tags(plain, appid)
     except Invalid as exc:
-        code = exc.args[0] if exc.args else "BAD_HTML"
+        tags_error = exc.args[0] if exc.args else "BAD_HTML"
+    except Exception:
+        tags_error = "BAD_HTML"
+    normal_page_ok = bool(canonical_normal and tags_error is None and tags)
+    if login_page and not normal_page_ok:
+        markers["page_kind"] = "login"
+        return "LOGIN_REDIRECT", None, markers
+    if agecheck_page and not normal_page_ok:
+        markers["page_kind"] = "agecheck"
+        return "AGECHECK_302", None, markers
+    if tags_error is not None:
+        code = tags_error
         if code == "CHALLENGE":
             markers["has_challenge_marker"] = True
+            markers["page_kind"] = "challenge"
             return "CHALLENGE", None, markers
         if code not in L.AUTH_RETRY_ERRORS:
             code = "BAD_HTML"
+        markers["page_kind"] = "normal_app" if canonical_normal else "other"
         return code, None, markers
     if not scan.lang or not isinstance(scan.lang, str) or \
             scan.lang.lower().split("-")[0] != "en":
+        markers["page_kind"] = "normal_app" if canonical_normal else "other"
         return "HTML_LANGUAGE", None, markers
+    markers["page_kind"] = "normal_app" if canonical_normal else "other"
     return None, tags, markers
 
 

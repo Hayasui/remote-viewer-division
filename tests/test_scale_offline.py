@@ -2382,6 +2382,134 @@ class AuthMixedSeriesTests(unittest.TestCase):
         pair_b = [stub("b1", "rv-s1-b0.1"), stub("b2", "rv-s1-b0.1")]
         self.assertNotEqual(E.series_id(pair_a), E.series_id(pair_b))
 
+    def _run_small_b02_shard(self, label, appids, respond, start):
+        items = [dict(ordinal=n, appid=a, cohort="retry_gap", force_full=0,
+                      target_stages=["html"])
+                 for n, a in enumerate(appids, 1)]
+        plan = PLAN._plan(dict(
+            schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
+            batch_id=f"auth-cm-{label}", protocol="rv-s1-b0.2", cohort="retry_gap",
+            counts={"retry_gap": len(items)}, items=items))
+        plan_path = self.root / f"{plan.batch_id}.json"
+        plan.write(plan_path)
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
+            plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
+            review_min_gap_s=2.6, max_calls=30, window_seconds=3600, reserve_seconds=45))
+        folder = self.root / f"ledger_{label}"
+        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
+                 plan_bytes=plan.data)
+        outcome = simulate_auth_v2(folder, cfg, respond, creds=self.creds)
+        reader = B.seal_shard(folder, self.root / f"{label}.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        return outcome, reader
+
+    def test_concurrency_metrics_protocol_dispatch_for_b02_and_b01_parity(self):
+        # M1: b0.2 SITE_ERROR / REDIRECT_OTHER count as item_failed with
+        # residual_system_jobs == 0; LOGIN_REDIRECT stop sets first_block_seq.
+        a1, a2, a3 = 931101, 931102, 931103
+
+        def respond_items(job):
+            a = job["appid"]
+            if a == a1:
+                return dict(status=200, headers={}, body=html_wire(a, ("RecoveredOne", "RPG")),
+                            latency=0.2)
+            if a == a2:
+                return dict(status=200, headers={},
+                            body=b"<html><title>Site Error</title></html>", latency=0.2)
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/"},
+                        latency=0.2)
+
+        outcome, reader_a = self._run_small_b02_shard(
+            "items", [a1, a2, a3], respond_items, E1 + 7200.0)
+        self.assertEqual(outcome, "DONE")
+        cm_a = R.concurrency_metrics(reader_a)
+        self.assertEqual(cm_a["item_failed"], 2)
+        self.assertEqual(cm_a["item_error_counts"], {"SITE_ERROR": 1, "REDIRECT_OTHER": 1})
+        self.assertEqual(cm_a["system_failed"], 0)
+        self.assertEqual(cm_a["residual_system_jobs"], 0)
+        self.assertEqual(cm_a["residual_system_ratio"], 0.0)
+        self.assertIsNone(cm_a["first_block_seq"])
+        m_a = R.metrics(reader_a)
+        self.assertEqual(m_a["concurrency"], cm_a)
+        self.assertEqual(m_a["auth_retry"]["site_error"], 1)
+        self.assertEqual(m_a["auth_retry"]["redirect_other"], 1)
+
+        # LOGIN_REDIRECT stop shard: item 1 blocked, item 2 succeeds, item 3 not sent.
+        b1, b2, b3 = 931201, 931202, 931203
+        b_calls = []
+
+        def respond_block(job):
+            a = job["appid"]
+            b_calls.append(a)
+            if a == b2:
+                return dict(status=302, headers={
+                    "Location": f"https://store.steampowered.com/login/?redir=/app/{b2}"},
+                    latency=0.2)
+            return dict(status=200, headers={}, body=html_wire(a, ("BeforeBlock",)),
+                        latency=0.2)
+
+        outcome_b, reader_b = self._run_small_b02_shard(
+            "block", [b1, b2, b3], respond_block, E1 + 10800.0)
+        self.assertEqual(outcome_b, "BLOCKED")
+        self.assertEqual(b_calls, [b1, b2])
+        cm_b = R.concurrency_metrics(reader_b)
+        self.assertIsNotNone(cm_b["first_block_seq"])
+        self.assertEqual(cm_b["first_block_seq"], 2)
+        self.assertIsNotNone(cm_b["first_block_at"])
+        self.assertEqual(cm_b["starts_after_block"], 0)
+        self.assertEqual(cm_b["item_failed"], 0)
+        m_b = R.metrics(reader_b)
+        self.assertEqual(m_b["auth_retry"]["first_stop_error"], "LOGIN_REDIRECT")
+        self.assertEqual(m_b["concurrency"]["first_block_seq"], 2)
+
+        # metrics-shard CLI exposes the same corrected concurrency block.
+        for r, want_item_failed, want_block_seq in (
+                (reader_a, 2, None), (reader_b, 0, 2)):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["verify.py", "metrics-shard",
+                                           "--archive", str(r.path)]), \
+                    patch.object(V, "worktree_head", return_value=COMMIT), \
+                    redirect_stdout(buf):
+                code = V.main()
+            self.assertEqual(code, 0)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["concurrency"]["item_failed"], want_item_failed)
+            self.assertEqual(out["concurrency"]["first_block_seq"], want_block_seq)
+            if want_block_seq is None:
+                self.assertEqual(out["concurrency"]["residual_system_jobs"], 0)
+
+        # Pure b0.1 parity: fields match legacy L.ITEM_ERRORS / L.BLOCK_ERRORS formula.
+        b01_ids = [931301, 931302, 931303]
+
+        def respond_b01(job):
+            if job["stage"] == "review":
+                return dict(latency=0.0, wire=review_wire(210))
+            if job["stage"] == "detail":
+                return dict(latency=0.0, wire=detail_wire(job["appid"], name=f"Game {job['appid']}"))
+            if job["appid"] in (931301, 931302):
+                return dict(status=302, latency=0.0)
+            return dict(latency=0.0, wire=html_wire(job["appid"], ("AlreadyOk",)))
+
+        b01_reader = make_package(
+            self.root / "b01_cm_ledger", self.root / "b01_cm.zip", "b01-cm-legacy-parity",
+            E1, [("bench_c1", b01_ids, {})], respond_b01)
+        self.addCleanup(b01_reader.close)
+        rows_b01 = b01_reader.attempts
+        cm_b01 = R.concurrency_metrics(b01_reader)
+        legacy_item_failed = sum(1 for r in rows_b01 if r["stage"] != "catalog"
+                                 and r["error"] in L.ITEM_ERRORS)
+        legacy_bad = sum(1 for r in rows_b01 if r["error"])
+        legacy_blocked = [r for r in rows_b01 if r["http"] in (401, 403, 429)
+                          or r["error"] in L.BLOCK_ERRORS]
+        self.assertEqual(legacy_item_failed, 2)
+        self.assertEqual(cm_b01["item_failed"], legacy_item_failed)
+        self.assertEqual(cm_b01["system_failed"], legacy_bad - legacy_item_failed)
+        self.assertEqual(cm_b01["first_block_seq"],
+                         legacy_blocked[0]["seq"] if legacy_blocked else None)
+        self.assertIsNone(cm_b01["first_block_seq"])
+        self.assertEqual(cm_b01["residual_system_jobs"], 0)
+
 
 class SpecV2SampleTests(unittest.TestCase):
     """Spec v2 section 8.2 frozen acceptance samples S1-S6 (100% offline, synthetic secrets).
@@ -3127,6 +3255,192 @@ class SpecV2SampleTests(unittest.TestCase):
                 self.assertIsNone(reader_b.auth_diag[0]["error"])
                 self.assertEqual(reader_b.auth_diag[0]["http"], 200)
                 self.assertTrue(L.validate_auth_diag(reader_b.auth_diag[0]))
+
+
+class AuthClassify200GuardTests(unittest.TestCase):
+    """M2: 200-page CHALLENGE > SITE_ERROR priority and login/agecheck normal-page guard."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()  # system temp, outside repo
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.creds = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_M2_0123456789abcd",
+                      "sessionid": "SYNTHETIC_SESSIONID_M2_9876543210"}
+
+    def page(self, appid, title, tags=(), canonical=None, extra="", lang="en"):
+        if canonical is None:
+            canonical = f"https://store.steampowered.com/app/{appid}/M2-Slug/"
+        links = "".join(
+            f'<link rel="canonical" href="{canonical}">' if canonical else "")
+        anchors = "".join(
+            f'<a href="https://store.steampowered.com/tags/en/{t}" class="app_tag">{t}</a>'
+            for t in tags)
+        popular = f'<div class="popular_tags">{anchors}</div>' if tags else ""
+        return (
+            f'<html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>'
+            f'{links}</head><body>{extra}{popular}</body></html>'
+        ).encode("utf-8")
+
+    def run_shard(self, name, appids, respond, start):
+        items = [dict(ordinal=n, appid=a, cohort="retry_gap", force_full=0,
+                      target_stages=["html"])
+                 for n, a in enumerate(appids, 1)]
+        plan = PLAN._plan(dict(
+            schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
+            batch_id=f"auth-m2-{name}", protocol="rv-s1-b0.2", cohort="retry_gap",
+            counts={"retry_gap": len(items)}, items=items))
+        plan_path = self.root / f"{plan.batch_id}.json"
+        plan.write(plan_path)
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
+            plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
+            review_min_gap_s=2.6, max_calls=20, window_seconds=3600, reserve_seconds=45))
+        folder = self.root / f"ledger_{name}"
+        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
+                 plan_bytes=plan.data)
+        outcome = simulate_auth_v2(folder, cfg, respond, creds=self.creds)
+        reader = B.seal_shard(folder, self.root / f"{name}.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        return outcome, folder, reader
+
+    def test_challenge_takes_precedence_over_site_error(self):
+        appid = 940101
+        both_htmls = [
+            b'<html><head><title>Site Error</title></head><body>'
+            b'<div id="captcha"></div>unavailable in your region</body></html>',
+            # Normal canonical present: captcha id AND "Site Error" title both true.
+            self.page(appid, "Site Error", tags=(),
+                      extra='<div id="captcha"></div><p>unavailable in your region</p>'),
+            # Challenge title words + region text, no canonical.
+            b'<html><head><title>Access Denied</title></head>'
+            b'<body>not available in your region</body></html>',
+        ]
+        for idx, body in enumerate(both_htmls):
+            with self.subTest(idx=idx):
+                r = C.classify_auth_response(appid, 200, {}, body, creds=self.creds)
+                self.assertEqual(r["error"], "CHALLENGE")
+                self.assertEqual(r["page_kind"], "challenge")
+                self.assertIs(r["has_challenge_marker"], True)
+                self.assertIs(r["has_site_error_marker"], True)
+                self.assertIsNone(r["body_out"])
+                self.assertIsNone(r["tag_count"])
+                self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+                err, tags, _ = C.analyze_auth_200(body, appid)
+                self.assertEqual((err, tags), ("CHALLENGE", None))
+
+        # End-to-end: first item CHALLENGE + SITE_ERROR page stops shard BLOCKED,
+        # zero retry and item 2 transport never called.
+        appids = [940111, 940112]
+        calls = []
+
+        def respond(job):
+            calls.append(job["appid"])
+            if job["appid"] == appids[0]:
+                return dict(status=200, headers={}, body=both_htmls[1], latency=0.2)
+            return dict(status=200, headers={}, body=self.page(job["appid"], "Normal", ["TagA"]),
+                        latency=0.2)
+
+        outcome, folder, reader = self.run_shard(
+            "chal_prio", appids, respond, E1 + 20000.0)
+        self.assertEqual(outcome, "BLOCKED")
+        self.assertEqual(calls, [appids[0]])
+        self.assertEqual(len(reader.attempts), 1)
+        self.assertEqual(reader.attempts[0]["error"], "CHALLENGE")
+        self.assertEqual(reader.attempts[0]["try_no"], 1)
+        self.assertEqual(reader.auth_diag[0]["error"], "CHALLENGE")
+        self.assertIsNone(reader.auth_diag[0]["tag_count"])
+        self.assertEqual(list((folder / "raw").iterdir()), [])
+
+    def test_normal_page_protected_from_login_and_agecheck_markers(self):
+        appid = 940201
+        tags = ["Adventure", "Indie", "RPG"]
+        # (b) Required fixture: title contains "Sign In" but canonical + tags normal.
+        sign_in_html = self.page(appid, "Sign In to Adventure", tags=tags)
+        r = C.classify_auth_response(appid, 200, {}, sign_in_html, creds=self.creds)
+        self.assertIsNone(r["error"])
+        self.assertEqual(r["page_kind"], "normal_app")
+        self.assertEqual(P.parse_html_tags_only(r["body_out"], appid=appid), tags)
+
+        # End-to-end recovery on an admitted HTTP_302 gap: html_status OK, tags
+        # written in page order, html gap cleared (same seed pattern as S1).
+        def respond_b01(job):
+            st, a = job["stage"], job["appid"]
+            if st == "review":
+                return dict(latency=0.0, wire=review_wire(220))
+            if st == "detail":
+                return dict(latency=0.0, wire=detail_wire(a, name="Sign In to Adventure"))
+            return dict(status=302, latency=0.0)
+
+        b0_reader = make_package(
+            self.root / "m2_seed_ledger", self.root / "m2_seed.zip", "m2-seed-b01",
+            E1, [("bench_c1", [appid], {})], respond_b01)
+        self.addCleanup(b0_reader.close)
+        outcome, folder, reader = self.run_shard(
+            "normal_signin", [appid], lambda job: dict(
+                status=200, headers={}, body=self.page(job["appid"], "Sign In to Adventure",
+                                                       tags=tags), latency=0.2),
+            E1 + 21000.0)
+        self.assertEqual(outcome, "DONE")
+        self.assertIsNone(reader.attempts[0]["error"])
+        self.assertEqual(reader.auth_diag[0]["tag_count"], len(tags))
+        self.assertIs(reader.auth_diag[0]["has_canonical_app"], True)
+        self.assertEqual(reader.auth_diag[0]["html_lang"], "en")
+        merged = self.root / "m2_normal.sqlite"
+        E.make_series_db(merged, [b0_reader, reader])
+        db = E.open_ro(merged)
+        try:
+            self.assertEqual(db.execute(
+                "SELECT html_status FROM games WHERE appid=?", (appid,)).fetchone()[0], "OK")
+            self.assertEqual([x[0] for x in db.execute(
+                "SELECT tag FROM tags WHERE appid=? AND active=1 ORDER BY tag_rank",
+                (appid,))], tags)
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM gaps WHERE appid=? AND stage='html'",
+                (appid,)).fetchone()[0], 0)
+        finally:
+            db.close()
+        self.assertEqual(C.scan_secret_leaks([folder, reader.path], self.creds), [])
+
+        # Other normal-page protections: agecheck words, login form id / action, age inputs.
+        protected_cases = [
+            ("age gate title", self.page(appid, "Age Gate Chronicles", tags=tags)),
+            ("age check title", self.page(appid, "Age Check: Odyssey", tags=tags)),
+            ("login_form div", self.page(appid, "Adventure", tags=tags,
+                                         extra='<div id="login_form"></div>')),
+            ("login form action", self.page(appid, "Adventure", tags=tags,
+                                            extra='<form action="https://store.steampowered.com/login"></form>')),
+            ("agecheck form", self.page(appid, "Adventure", tags=tags,
+                                        extra='<form id="agecheck_form"><input name="ageyear"></form>')),
+        ]
+        for label, html_b in protected_cases:
+            with self.subTest(protected=label):
+                pr = C.classify_auth_response(appid, 200, {}, html_b, creds=self.creds)
+                self.assertIsNone(pr["error"])
+                self.assertEqual(pr["page_kind"], "normal_app")
+                self.assertEqual(P.parse_html_tags_only(pr["body_out"], appid=appid), tags)
+
+        # Unprotected pages still stop reliably as LOGIN_REDIRECT / AGECHECK_302.
+        real_login = self.page(
+            appid, "Sign In", tags=(), canonical="https://store.steampowered.com/login/",
+            extra='<form id="login_form" action="/login"></form>')
+        rl = C.classify_auth_response(appid, 200, {}, real_login, creds=self.creds)
+        self.assertEqual((rl["error"], rl["page_kind"]), ("LOGIN_REDIRECT", "login"))
+        self.assertTrue(L.is_block("rv-s1-b0.2", rl["http"], rl["error"]))
+
+        real_age = self.page(
+            appid, "Age Gate", tags=(),
+            canonical=f"https://store.steampowered.com/agecheck/app/{appid}/",
+            extra='<form id="agecheck_form"><select name="ageday"></select>'
+                  '<input name="ageyear"></form>')
+        ra = C.classify_auth_response(appid, 200, {}, real_age, creds=self.creds)
+        self.assertEqual((ra["error"], ra["page_kind"]), ("AGECHECK_302", "agecheck"))
+        self.assertTrue(L.is_block("rv-s1-b0.2", ra["http"], ra["error"]))
+
+        # Rule branch: canonical_normal True + login title but store_tags fails -> LOGIN_REDIRECT.
+        no_tags_login_title = self.page(appid, "Sign In to Adventure", tags=())
+        rn = C.classify_auth_response(appid, 200, {}, no_tags_login_title, creds=self.creds)
+        self.assertEqual(rn["error"], "LOGIN_REDIRECT")
+        self.assertTrue(L.is_block("rv-s1-b0.2", rn["http"], rn["error"]))
 
 
 if __name__ == "__main__":

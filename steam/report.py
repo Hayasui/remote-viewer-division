@@ -255,6 +255,8 @@ def concurrency_metrics(bundle):
     c = bundle.control
     rows = bundle.attempts
     keys = c.keys()
+    proto = c["protocol"] if "protocol" in keys else PROTOCOL
+    item_errs = L.item_errors_for(proto)
     configured = (c["concurrency"] if "concurrency" in keys and c["concurrency"] is not None
                   else 1)
     duration = c["stopped"] - c["started"]
@@ -275,7 +277,7 @@ def concurrency_metrics(bundle):
     errors = Counter(r["error"] for r in bad)
     # F6: single-item anomalies are counted apart from transfer/service failures.
     item_errors = Counter(r["error"] for r in bad
-                          if r["stage"] != "catalog" and r["error"] in L.ITEM_ERRORS)
+                          if r["stage"] != "catalog" and r["error"] in item_errs)
     item_failed = sum(item_errors.values())
     lanes = {}
     for lane in ("catalog", "review", "store"):
@@ -296,8 +298,7 @@ def concurrency_metrics(bundle):
     rate_limited = [r for r in rows if r["http"] == 429]
     first_429 = min(rate_limited, key=lambda r: (r["finished"], r["seq"])) \
         if rate_limited else None
-    blocked = [r for r in rows if r["http"] in (401, 403, 429) or
-               r["error"] in L.BLOCK_ERRORS]
+    blocked = [r for r in rows if L.is_block(proto, r["http"], r["error"])]
     first_block = min(blocked, key=lambda r: (r["finished"], r["seq"])) \
         if blocked else None
     service = sum(max(r["gap"], r["finished"] - r["started"]) for r in rows)
@@ -322,7 +323,7 @@ def concurrency_metrics(bundle):
         final_error = None if final is None else final["error"]
         # D4 micro-fix: catalog-stage failures are system failures even when the error
         # code belongs to ITEM_ERRORS (e.g. a catalog HTTP_302).
-        if final is None or final["stage"] == "catalog" or final_error not in L.ITEM_ERRORS:
+        if final is None or final["stage"] == "catalog" or final_error not in item_errs:
             residual_system_jobs += 1
     html_attempts = sum(1 for r in rows if r["stage"] == "html")
     html_302 = sum(1 for r in rows if r["stage"] == "html" and r["error"] == "HTTP_302")
