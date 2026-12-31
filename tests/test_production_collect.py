@@ -2311,6 +2311,31 @@ class AuthProtocolTests(BatchCase):
         self.assertIsNotNone(body3)
 
 
+    def test_attempt_auth_invalid_credential_exception_never_downgraded_to_transport(self):
+        import threading
+        creds = {"steamLoginSecure": SYNTH_STEAM_COOKIE}
+        # Direct pre-response classification preserves closed enum codes.
+        r = C.classify_auth_response(900041, None, transport_error="CREDENTIAL")
+        self.assertEqual(r["error"], "CREDENTIAL")
+        self.assertTrue(L.is_block("rv-s1-b0.2", None, "CREDENTIAL"))
+        # Exception raised by transport or guard.
+        for raised, expected in ((P.Invalid("CREDENTIAL"), "CREDENTIAL"),
+                                 (P.Invalid("SECRET_GUARD"), "SECRET_GUARD"),
+                                 (P.Invalid("SOME_UNKNOWN_CODE"), "INTERNAL")):
+            stop = threading.Event()
+
+            def boom(*args, _e=raised):
+                raise _e
+
+            ev, body, diag = C.attempt_auth(
+                dict(stage="html", appid=900041, arg="english"), 1, None,
+                {"protocol": "rv-s1-b0.2"}, boom, creds=creds, stop=stop)
+            self.assertEqual(ev["error"], expected)
+            self.assertIsNone(body)
+            self.assertTrue(stop.is_set())
+            self.assertIsNone(diag["tag_count"])
+
+
 class AuthCredentialStoreTests(unittest.TestCase):
     """Offline DPAPI CurrentUser + ACL tests using SYNTHETIC cookies in system temp.
 

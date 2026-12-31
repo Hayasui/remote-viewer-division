@@ -1174,7 +1174,10 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
         code = str(transport_error or "TRANSPORT").upper()
         if code in ("TLS_ERROR", "SSL", "SSL_ERROR"):
             code = "TLS"
-        if code not in ("TLS", "TIMEOUT", "TRANSPORT", "INTERNAL"):
+        # Preserve explicit closed-enum codes raised by our own transport/guards
+        # (e.g. CREDENTIAL, SECRET_GUARD, CHALLENGE must stay tier-1 BLOCKED, never
+        # be downgraded to retryable TRANSPORT). Unknown strings become TRANSPORT.
+        if code not in AUTH_ENUM_ERRORS:
             code = "TRANSPORT"
         base.update(http=None, error=code)
         base["page_kind"] = "transport_error"
