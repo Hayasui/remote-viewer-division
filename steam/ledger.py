@@ -338,6 +338,11 @@ def _populate(folder, now, mono, config, window_s, plan_items, plan_bytes):
                     enqueue(db, "catalog", 0, "catalog", "page")
                 if plan_items is not None:
                     require(plan_bytes is not None, "PLAN_MISMATCH")
+                    if config.protocol == PROTOCOL_AUTH:
+                        for item in plan_items:
+                            require(isinstance(item, dict) and
+                                    item.get("target_stages") == ["html"],
+                                    "TARGET_STAGES")
                     ingest_plan(db, plan_items)
     finally:
         db.close()
@@ -874,6 +879,10 @@ def reserve(db, job, worker, now, mono, gap, pending):
         if c["mode"] == "catalog":
             require(valid_catalog_job(current["cohort"], current["appid"], stage,
                                       current["arg"]), "MISSING_OR_EXTRA_JOB")
+        if c["protocol"] == PROTOCOL_AUTH:
+            # Hard lock: an rv-s1-b0.2 ledger may only ever dispatch html/english.
+            require(stage == "html" and current["arg"] == "english" and
+                    current["cohort"] == "retry_gap", "TARGET_STAGES")
         worker_row = db.execute("SELECT started FROM workers WHERE id=?",
                                 (worker,)).fetchone()
         require(worker_row is not None, "WORKER_ID")

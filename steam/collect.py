@@ -1119,6 +1119,13 @@ def analyze_auth_200(plain, appid):
         "has_canonical_app": bool(canonical_normal),
         "has_site_error_marker": bool(site_error),
         "has_challenge_marker": bool(challenge),
+        # page_kind mirrors stage-0 probe analyze_200 (memory-only return field,
+        # never part of AUTH_DIAG_FIELDS and never persisted).
+        "page_kind": ("challenge" if challenge else
+                      "site_error" if site_error else
+                      "login" if login_page else
+                      "agecheck" if agecheck_page else
+                      "normal_app" if canonical_normal else "other"),
     }
     if site_error:
         return "SITE_ERROR", None, markers
@@ -1162,7 +1169,7 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
     base = dict(http=status, error=None, result=None, body_out=None,
                 wire_bytes=None, wire_sha=None, redirect_class=None,
                 html_lang=None, has_canonical_app=False, has_site_error_marker=False,
-                has_challenge_marker=False, tag_count=None)
+                has_challenge_marker=False, tag_count=None, page_kind=None)
     if status is None:
         code = str(transport_error or "TRANSPORT").upper()
         if code in ("TLS_ERROR", "SSL", "SSL_ERROR"):
@@ -1170,6 +1177,7 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
         if code not in ("TLS", "TIMEOUT", "TRANSPORT", "INTERNAL"):
             code = "TRANSPORT"
         base.update(http=None, error=code)
+        base["page_kind"] = "transport_error"
         return base
     status = int(status)
     base["http"] = status
@@ -1189,6 +1197,7 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
             base["error"] = "AGECHECK_302"
         else:
             base["error"] = "REDIRECT_OTHER"
+        base["page_kind"] = f"redirect_{rclass}"
         return base
     if status == 404:
         base["error"] = "HTTP_404"

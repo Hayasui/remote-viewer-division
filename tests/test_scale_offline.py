@@ -2383,5 +2383,678 @@ class AuthMixedSeriesTests(unittest.TestCase):
         self.assertNotEqual(E.series_id(pair_a), E.series_id(pair_b))
 
 
+class SpecV2SampleTests(unittest.TestCase):
+    """Spec v2 section 8.2 frozen acceptance samples S1-S6 (100% offline, synthetic secrets).
+
+    Run all six samples together with:
+      python -I -B -X utf8 -m unittest discover -s tests -k "SpecV2SampleTests"
+    """
+
+    S1_TAGS = ["Action", "Indie", "Adventure", "RPG", "Strategy", "Simulation",
+               "Early Access", "Singleplayer", "Atmospheric", "Story Rich",
+               "Exploration", "Survival", "Open World", "Fantasy", "PvE", "Co-op"]
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.creds = {
+            "steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_S6_0123456789abcdef",
+            "sessionid": "SYNTHETIC_SESSIONID_S6_0123456789abcdef",
+        }
+        self.g_session = "SYNTHETIC_G_SESSIONID_S6_ABCDEF987654321"
+
+    def assertInvalid(self, code, func, *args, **kwargs):
+        with self.assertRaises(P.Invalid) as caught:
+            func(*args, **kwargs)
+        self.assertEqual(caught.exception.args[0], code)
+
+    def s1_page(self, appid, tags=None, extra=None):
+        """Stage-0 normal_app DOM form: en html, title, canonical, popular_tags anchors."""
+        tags = list(tags if tags is not None else self.S1_TAGS)
+        if extra is None:
+            extra = f'<script>var g_sessionID = "{self.g_session}";</script>'
+        anchors = "".join(
+            f'<a href="https://store.steampowered.com/tags/en/{t}" '
+            f'class="app_tag" style="display:inline-block">{t}</a>' for t in tags)
+        return (
+            f'<html lang="en"><head><meta charset="utf-8">'
+            f'<title>Normal Sample Game</title>'
+            f'<link rel="canonical" href="https://store.steampowered.com/app/{appid}/Normal-Sample-Game/">'
+            f'</head><body>{extra}<div id="appHubAppName">Normal Sample Game</div>'
+            f'<div class="popular_tags">{anchors}</div></body></html>'
+        ).encode("utf-8")
+
+    def seed_b01(self, label, appids, start=E1, html_fail=True):
+        def respond(job):
+            st, appid = job["stage"], job["appid"]
+            if st == "review":
+                return dict(latency=0.0, wire=review_wire(220))
+            if st == "detail":
+                return dict(latency=0.0, wire=detail_wire(appid, name=f"Seed Game {appid}"))
+            if html_fail:
+                return dict(status=302, latency=0.0)
+            return dict(latency=0.0, wire=html_wire(appid, ("PreExistingTag",)))
+
+        reader = make_package(
+            self.root / f"seed_ledger_{label}", self.root / f"seed_{label}.zip",
+            f"seed-b01-{label}", start, [("bench_c1", list(appids), {})], respond)
+        self.addCleanup(reader.close)
+        return reader
+
+    def merge_db(self, bundles, name):
+        path = self.root / name
+        counts = E.make_series_db(path, list(bundles))
+        self.assertEqual(counts["games"], counts["admissions"])
+        return path
+
+    def run_b02(self, plan, start, respond, creds=None, label=None):
+        label = label or plan.batch_id
+        plan_path = self.root / f"{plan.batch_id}.plan.json"
+        plan.write(plan_path)
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
+            plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
+            review_min_gap_s=2.6, max_calls=max(50, len(plan.items) * 3),
+            window_seconds=3600, reserve_seconds=45))
+        folder = self.root / f"auth_ledger_{label}"
+        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
+                 plan_bytes=plan.data)
+        outcome = simulate_auth_v2(folder, cfg, respond,
+                                   creds=creds if creds is not None else self.creds)
+        reader = B.seal_shard(folder, self.root / f"{label}.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        return outcome, cfg, folder, reader
+
+    def make_plan_doc(self, batch_id, appids, wave="smp", date_str="20270201"):
+        from steam import plan as PLAN
+        items = [dict(ordinal=n, appid=a, cohort="retry_gap", force_full=0,
+                      target_stages=["html"])
+                 for n, a in enumerate(appids, 1)]
+        doc = dict(schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
+                   batch_id=batch_id, protocol="rv-s1-b0.2", cohort="retry_gap",
+                   counts={"retry_gap": len(items)}, items=items)
+        return PLAN._plan(doc)
+
+    # ------------------------------------------------------------------ S1 -- #
+    def test_S1_normal_recovery_real_form(self):
+        from steam import plan as PLAN
+        a_gap, a_ok = 960101, 960102
+        seed_reader = self.seed_b01("s1", [a_gap, a_ok], html_fail=True)
+        # a_ok was not 302 before? Keep both RETRY then only run a_gap so a_gap recovers.
+        seed_db = self.merge_db([seed_reader], "s1_before.sqlite")
+        plan = PLAN.plan_retry_gap(seed_db, failures=["HTTP_302"], appids=[a_gap],
+                                   wave="s1w", date_str="20270201")[0]
+        self.assertEqual(plan.appids, [a_gap])
+
+        raw_html = self.s1_page(a_gap, self.S1_TAGS)
+        # Pure function assertions first: HTTP 200, normal_app, lang=en, ordered tags.
+        pure = C.classify_auth_response(a_gap, 200, {"Set-Cookie": "ignored=1"},
+                                        raw_html, creds=self.creds)
+        self.assertEqual(pure["http"], 200)
+        self.assertEqual(pure["page_kind"], "normal_app")
+        self.assertEqual(pure["html_lang"], "en")
+        self.assertIsNone(pure["error"])
+        parsed_tags = P.parse_html_tags_only(pure["body_out"], appid=a_gap)
+        self.assertEqual(parsed_tags, self.S1_TAGS)
+        self.assertTrue(12 <= len(parsed_tags) <= 20)
+        self.assertEqual(pure["body_out"], P.packed({
+            "appid": a_gap, "format": "html_tags_only", "lang": "en", "tags": self.S1_TAGS}))
+        self.assertNotIn(b"<html", pure["body_out"])
+
+        outcome, cfg, folder, reader = self.run_b02(
+            plan, E1 + 3600.0, lambda job: dict(status=200, headers={}, body=raw_html),
+            label="s1_ok")
+        self.assertEqual(outcome, "DONE")
+        self.assertEqual(len(reader.attempts), 1)
+        att = reader.attempts[0]
+        self.assertIsNone(att["error"])
+        self.assertEqual(reader.records[att["artifact"]]["kind"], "html_tags_only")
+        self.assertEqual(att["wire_sha"], P.digest(raw_html))
+        self.assertEqual(att["wire_bytes"], len(raw_html))
+        stored = reader.body(att)
+        self.assertEqual(stored, pure["body_out"])
+        self.assertNotIn(b"<html", stored)
+        self.assertEqual(reader.auth_diag[0]["tag_count"], len(self.S1_TAGS))
+        self.assertEqual(reader.auth_diag[0]["html_lang"], "en")
+
+        merged_db = self.merge_db([seed_reader, reader], "s1_after.sqlite")
+        db = E.open_ro(merged_db)
+        try:
+            self.assertEqual(db.execute(
+                "SELECT html_status FROM games WHERE appid=?", (a_gap,)).fetchone()[0], "OK")
+            stored_tags = [r[0] for r in db.execute(
+                "SELECT tag FROM tags WHERE appid=? AND active=1 ORDER BY tag_rank",
+                (a_gap,))]
+            self.assertEqual(stored_tags, self.S1_TAGS)
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM gaps WHERE appid=? AND stage='html'",
+                (a_gap,)).fetchone()[0], 0)
+        finally:
+            db.close()
+        # No raw HTML anywhere in ledger raw/ or archive raw members.
+        self.assertEqual([p.name for p in (folder / "raw").iterdir()],
+                         [Path(att["artifact"]).name])
+        for name in [n for n in reader.records if n.startswith("raw/")]:
+            self.assertNotIn(b"<html", reader.read_member(name))
+        self.assertEqual(C.scan_secret_leaks([folder, reader.path], self.creds), [])
+
+    # ------------------------------------------------------------------ S2 -- #
+    def test_S2_site_error_terminal_once_no_retry_no_stop_excluded_later(self):
+        from steam import plan as PLAN
+        appids = [960201, 960202, 960203, 960204, 960205]  # 5 consecutive SITE_ERROR
+        seed_reader = self.seed_b01("s2", appids)
+        seed_db = self.merge_db([seed_reader], "s2_before.sqlite")
+        plans = PLAN.plan_retry_gap(seed_db, failures=["HTTP_302"], wave="s2w",
+                                    date_str="20270201")
+        self.assertEqual(len(plans), 1)
+        plan = plans[0]
+        self.assertEqual(plan.appids, appids)
+
+        bodies = {
+            "title": b'<html><head><title>Site Error</title></head><body>Steam error page</body></html>',
+            "region1": b'<html lang="en"><head><title>Steam</title></head><body>Not available to purchase: unavailable in your region</body></html>',
+            "region2": b'<html lang="en"><body>This game is not available in your region.</body></html>',
+        }
+        order = ["title", "region1", "region2", "title", "region1"]
+
+        def respond(job):
+            kind = order[job["appid"] - appids[0]]
+            return dict(status=200, headers={}, body=bodies[kind], latency=0.3)
+
+        outcome, cfg, folder, reader = self.run_b02(plan, E1 + 3600.0, respond,
+                                                    label="s2_site")
+        # 5 consecutive SITE_ERROR: zero retries, NO 3-error CHECK stop, DONE.
+        self.assertEqual(outcome, "DONE")
+        self.assertEqual(reader.control["status"], "DONE")
+        self.assertEqual(len(reader.attempts), len(appids))  # 1 attempt per app, 0 retries
+        self.assertTrue(all(r["try_no"] == 1 and r["error"] == "SITE_ERROR" and
+                            r["http"] == 200 and r["artifact"] is None
+                            for r in reader.attempts))
+        self.assertTrue(all(d["error"] == "SITE_ERROR" and d["tag_count"] is None
+                            and d["has_site_error_marker"] is True
+                            for d in reader.auth_diag))
+        self.assertTrue(all(j["state"] == "failed" for j in reader.jobs))
+        self.assertEqual(list((folder / "raw").iterdir()), [])
+        # Pure classifier page_kind is site_error for both forms.
+        for k, body in bodies.items():
+            r = C.classify_auth_response(appids[0], 200, {}, body, creds=self.creds)
+            self.assertEqual((r["page_kind"], r["error"]), ("site_error", "SITE_ERROR"))
+
+        merged_db = self.merge_db([seed_reader, reader], "s2_after.sqlite")
+        db = E.open_ro(merged_db)
+        try:
+            for a in appids:
+                self.assertEqual(db.execute(
+                    "SELECT html_status FROM games WHERE appid=?", (a,)).fetchone()[0], "RETRY")
+                self.assertEqual(db.execute(
+                    "SELECT count(*) FROM tags WHERE appid=?", (a,)).fetchone()[0], 0)
+            gap_rows = [tuple(r) for r in db.execute(
+                "SELECT appid,failure FROM gaps WHERE stage='html' ORDER BY appid")]
+            self.assertEqual(gap_rows, [(a, "SITE_ERROR") for a in appids])
+        finally:
+            db.close()
+        # Later batches never select them by default (and exclude_failures still wins
+        # even if caller explicitly lists SITE_ERROR in failures).
+        for flist in (None, ["HTTP_302", "SITE_ERROR"]):
+            kw = {} if flist is None else {"failures": flist}
+            later = PLAN.plan_retry_gap(merged_db, wave="s2later", date_str="20270202", **kw)
+            picked = {a for p in later for a in p.appids}
+            self.assertEqual(picked & set(appids), set())
+
+    # ------------------------------------------------------------------ S3 -- #
+    def test_S3_batch_stop_and_redirect_split(self):
+        from steam import plan as PLAN
+        base_appid = 960300
+
+        stop_cases = [
+            ("login_302", dict(status=302, headers={
+                "Location": "https://store.steampowered.com/login/?redir=RAWLOC_MARKER_30303"},
+                body=None), "LOGIN_REDIRECT", "login"),
+            ("agecheck_302", dict(status=302, headers={
+                "Location": "https://store.steampowered.com/agecheck/app/960301/?RAWLOC_MARKER_30303=1"},
+                body=None), "AGECHECK_302", "agecheck"),
+            ("http401", dict(status=401, body=None), "HTTP_401", None),
+            ("http403", dict(status=403, body=None), "HTTP_403", None),
+            ("http429", dict(status=429, headers={"Retry-After": "60"}, body=None), "HTTP_429", None),
+            ("challenge_id", dict(status=200, body=b'<html><body><div id="captcha"></div></body></html>'),
+             "CHALLENGE", None),
+            ("challenge_title", dict(status=200, body=b'<html><title>Access Denied</title></html>'),
+             "CHALLENGE", None),
+        ]
+        for idx, (name, trig_resp, expected_err, expected_rclass) in enumerate(stop_cases):
+            with self.subTest(case=name):
+                appids = [base_appid + 10 * (idx + 1) + k for k in range(3)]
+                plan = self.make_plan_doc(f"auth-s3-{name}", appids)
+                calls = []
+
+                def respond(job):
+                    calls.append(job["appid"])
+                    if job["appid"] == appids[1]:
+                        return dict(trig_resp, latency=0.2)
+                    return dict(status=200, body=html_wire(job["appid"], ("TagA", "TagB")),
+                                latency=0.2)
+
+                start = E1 + 86400.0 * (idx + 2)
+                outcome, cfg, folder, reader = self.run_b02(plan, start, respond,
+                                                            label=f"s3_{name}")
+                # (a)(b) immediate BLOCKED, zero retry on trigger, items after NOT_STARTED.
+                self.assertEqual(outcome, "BLOCKED")
+                self.assertEqual(len(reader.attempts), 2)
+                self.assertEqual([r["try_no"] for r in reader.attempts], [1, 1])
+                self.assertEqual(reader.attempts[1]["error"], expected_err)
+                self.assertEqual(calls, appids[:2])  # third item's transport never called
+                self.assertEqual(reader.auth_diag[1]["error"], expected_err)
+                self.assertEqual(reader.auth_diag[1]["redirect_class"], expected_rclass)
+                self.assertIsNone(reader.auth_diag[1]["tag_count"])
+                states = {j["appid"]: j["state"] for j in reader.jobs}
+                self.assertEqual(states[appids[2]], "queued")
+
+                # Fresh standalone series DB: unexecuted item is NOT_STARTED in gaps.
+                fresh_db = self.merge_db([reader], f"s3_fresh_{name}.sqlite")
+                db = E.open_ro(fresh_db)
+                try:
+                    ns = db.execute(
+                        "SELECT status,failure,seq FROM stage_status "
+                        "WHERE appid=? AND stage='html'", (appids[2],)).fetchone()
+                    self.assertEqual(tuple(ns), ("NOT_STARTED", "NOT_STARTED", None))
+                    self.assertIsNotNone(db.execute(
+                        "SELECT 1 FROM gaps WHERE appid=? AND failure='NOT_STARTED'",
+                        (appids[2],)).fetchone())
+                finally:
+                    db.close()
+
+                # Raw Location never persisted in any ledger file or zip member.
+                marker = b"RAWLOC_MARKER_30303"
+                for f in folder.rglob("*"):
+                    if f.is_file():
+                        self.assertNotIn(marker, f.read_bytes(), str(f))
+                import zipfile
+                with zipfile.ZipFile(reader.path, "r") as z:
+                    for member in z.namelist():
+                        self.assertNotIn(marker, z.read(member), member)
+                self.assertEqual(C.scan_secret_leaks([folder, reader.path], self.creds), [])
+
+        # (c) Non-login/non-agecheck redirects -> per-item REDIRECT_OTHER and CONTINUE.
+        appids_c = [960901, 960902, 960903, 960904]
+        plan_c = self.make_plan_doc("auth-s3-redirect-other", appids_c)
+        locs = {
+            960901: ("https://store.steampowered.com/?from=HOME_RAWLOC_XYZ", "store_home"),
+            960902: (f"https://store.steampowered.com/app/960902/Slug-Here/?k=SLUG_RAWLOC_XYZ",
+                     "same_app_slug"),
+            960903: ("/sale/something/?z=OTHER_RAWLOC_XYZ", "other"),
+        }
+
+        def respond_c(job):
+            appid = job["appid"]
+            if appid in locs:
+                return dict(status=302, headers={"Location": locs[appid][0]}, latency=0.2)
+            return dict(status=200, body=html_wire(appid, ("KeptGoing",)), latency=0.3)
+
+        outcome_c, cfg_c, folder_c, reader_c = self.run_b02(
+            plan_c, E1 + 900000.0, respond_c, label="s3_other")
+        self.assertEqual(outcome_c, "DONE")
+        self.assertEqual(len(reader_c.attempts), 4)
+        self.assertEqual([r["error"] for r in reader_c.attempts],
+                         ["REDIRECT_OTHER", "REDIRECT_OTHER", "REDIRECT_OTHER", None])
+        self.assertTrue(all(r["try_no"] == 1 for r in reader_c.attempts))
+        self.assertEqual([d["redirect_class"] for d in reader_c.auth_diag[:3]],
+                         ["store_home", "same_app_slug", "other"])
+        allowed_classes = {"login", "agecheck", "store_home", "same_app_slug", "other"}
+        self.assertTrue(all(d["redirect_class"] in allowed_classes
+                            for d in reader_c.auth_diag[:3]))
+        import zipfile
+        for token in (b"HOME_RAWLOC_XYZ", b"SLUG_RAWLOC_XYZ", b"OTHER_RAWLOC_XYZ"):
+            for f in folder_c.rglob("*"):
+                if f.is_file():
+                    self.assertNotIn(token, f.read_bytes())
+            with zipfile.ZipFile(reader_c.path, "r") as z:
+                for member in z.namelist():
+                    self.assertNotIn(token, z.read(member))
+
+    # ------------------------------------------------------------------ S4 -- #
+    def test_S4_mixed_series_build_audit_rebuild_17csv_and_fts(self):
+        from steam import plan as PLAN
+        a_ok, a_site, a_redir = 961001, 961002, 961003
+        b0_reader = self.seed_b01("s4", [a_ok, a_site, a_redir])
+        seed_db = self.merge_db([b0_reader], "s4_before.sqlite")
+        plan = PLAN.plan_retry_gap(seed_db, failures=["HTTP_302"], wave="s4w",
+                                   date_str="20270203")[0]
+        self.assertEqual(plan.appids, [a_ok, a_site, a_redir])
+
+        def respond_auth(job):
+            appid = job["appid"]
+            if appid == a_ok:
+                return dict(status=200, body=self.s1_page(appid, ["S4RecoverTagAlpha", "Indie", "RPG"]))
+            if appid == a_site:
+                return dict(status=200, body=b"<html><title>Site Error</title></html>")
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/"})
+
+        outcome, cfg, folder, auth_reader = self.run_b02(plan, E1 + 3600.0, respond_auth,
+                                                         label="s4_b02")
+        self.assertEqual(outcome, "DONE")
+        readers = [b0_reader, auth_reader]
+
+        # Library build/audit/rebuild + V.main() CLI exit 0 for all three.
+        target = self.root / "s4_series"
+        sha = E.build_series(readers, target, COMMIT)
+        m = E.audit_series(target, readers, sha)
+        rb = E.rebuild_series(target, readers, m)
+        self.assertTrue(rb["byte_identical"])
+
+        def run_cli(*argv):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["verify.py", *argv]), \
+                    patch.object(V, "worktree_head", return_value=COMMIT), \
+                    redirect_stdout(buf):
+                code = V.main()
+            return code, json.loads(buf.getvalue()) if code == 0 else buf.getvalue()
+
+        arch_args = []
+        for r in readers:
+            arch_args.extend(["--archive", str(r.path)])
+        code_b, out_b = run_cli("build-series", *arch_args, "--target",
+                                str(self.root / "s4_series_cli"))
+        self.assertEqual(code_b, 0, out_b)
+        code_a, out_a = run_cli("audit-series", *arch_args, "--target", str(target))
+        self.assertEqual(code_a, 0, out_a)
+        code_r, out_r = run_cli("rebuild-series", *arch_args, "--target", str(target))
+        self.assertEqual(code_r, 0, out_r)
+        self.assertTrue(out_r["rebuilt"]["byte_identical"])
+        self.assertEqual(out_a["series_id"], m["series_id"])
+        self.assertEqual(m["protocol"], "mixed")
+        self.assertEqual([b["protocol"] for b in m["included_batches"]],
+                         ["rv-s1-b0.1", "rv-s1-b0.2"])
+
+        # Pure b0.1 series for 17-CSV column comparison and zero-drift shape.
+        pure_target = self.root / "s4_pure_b01_series"
+        pure_sha = E.build_series([b0_reader], pure_target, COMMIT)
+        pm = E.audit_series(pure_target, [b0_reader], pure_sha)
+        self.assertEqual(pm["protocol"], "rv-s1-b0.1")
+        self.assertEqual(pm["series_id"], E.SERIES_ID_PREFIX + P.digest(P.packed(
+            [[b0_reader.batch_id, b0_reader.sha256]]))[:16])
+        self.assertEqual(set(pm["included_batches"][0]), E.BATCH_RECORD_KEYS)
+        self.assertTrue(E.rebuild_series(pure_target, [b0_reader], pm)["byte_identical"])
+
+        csv_files = sorted((target / "csv").glob("*.csv"))
+        self.assertEqual(len(csv_files), 17)
+        self.assertEqual(len(E.TABLES), 17)
+        for p in csv_files:
+            pure_header = (pure_target / "csv" / p.name).read_bytes().split(b"\r\n")[0]
+            mixed_header = p.read_bytes().split(b"\r\n")[0]
+            self.assertEqual(mixed_header, pure_header, p.name)
+
+        db = E.open_ro(target / E.DB)
+        try:
+            self.assertEqual(M._schema(db), "rv-steam-local-3")
+            self.assertEqual(db.execute(
+                "SELECT html_status FROM games WHERE appid=?", (a_ok,)).fetchone()[0], "OK")
+            self.assertEqual([r[0] for r in db.execute(
+                "SELECT tag FROM tags WHERE appid=? AND active=1 ORDER BY tag_rank",
+                (a_ok,))], ["S4RecoverTagAlpha", "Indie", "RPG"])
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM gaps WHERE appid=? AND stage='html'",
+                (a_ok,)).fetchone()[0], 0)
+            gap_fail = {r["appid"]: r["failure"] for r in db.execute(
+                "SELECT appid,failure FROM gaps WHERE stage='html'")}
+            self.assertEqual(gap_fail, {a_site: "SITE_ERROR", a_redir: "REDIRECT_OTHER"})
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM tags WHERE appid IN (?,?)", (a_site, a_redir)).fetchone()[0], 0)
+            self.assertIn(a_ok, [r[0] for r in db.execute(
+                "SELECT rowid FROM game_fts WHERE game_fts MATCH ?", ("S4RecoverTagAlpha",))])
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------------ S5 -- #
+    def test_S5_reuse_idempotence_and_resume_after_stop(self):
+        from steam import plan as PLAN
+        appids = list(range(962001, 962009))  # 8 admitted HTTP_302 items
+        b0_reader = self.seed_b01("s5", appids)
+        v0_db = self.merge_db([b0_reader], "s5_v0.sqlite")
+
+        # 1) Second planning on the same DB is byte-identical and names never collide.
+        first_pass = PLAN.plan_retry_gap(v0_db, failures=["HTTP_302"], shard_size=3,
+                                         wave="reuse", date_str="20270210")
+        second_pass = PLAN.plan_retry_gap(v0_db, failures=["HTTP_302"], shard_size=3,
+                                          wave="reuse", date_str="20270210")
+        self.assertEqual([p.data for p in first_pass], [p.data for p in second_pass])
+        self.assertEqual([p.sha256 for p in first_pass], [p.sha256 for p in second_pass])
+        self.assertEqual([len(p.appids) for p in first_pass], [3, 3, 2])
+        batch_ids_seen = [p.batch_id for p in first_pass]
+        self.assertEqual(len(batch_ids_seen), len(set(batch_ids_seen)))
+
+        # 2) Run shard 1: 1 recovered, 1 SITE_ERROR, 1 REDIRECT_OTHER; merge into v1.
+        p1 = first_pass[0]
+
+        def respond_s1(job):
+            a = job["appid"]
+            if a == appids[0]:
+                return dict(status=200, body=self.s1_page(a, ["ReuseAlphaTag", "Indie"]))
+            if a == appids[1]:
+                return dict(status=200, body=b"<html><title>Site Error</title></html>")
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/"})
+
+        outcome1, _, _, r_s1 = self.run_b02(p1, E1 + 3600.0, respond_s1, label="s5_pass1")
+        self.assertEqual(outcome1, "DONE")
+        v1_db = self.merge_db([b0_reader, r_s1], "s5_v1.sqlite")
+
+        # After merge: recovered and permanent failures are not re-queued.
+        next_plans = PLAN.plan_retry_gap(v1_db, failures=["HTTP_302"], wave="reuse",
+                                         date_str="20270211", shard_size=10)
+        self.assertEqual(next_plans[0].appids, appids[3:])
+        self.assertNotIn(next_plans[0].batch_id, batch_ids_seen)
+        batch_ids_seen.extend(p.batch_id for p in next_plans)
+
+        # Sealed-but-unmerged shard skipped via exclude_appids.
+        skip_plans = PLAN.plan_retry_gap(v1_db, failures=["HTTP_302"],
+                                         exclude_appids=appids[3:6],
+                                         wave="reuse", date_str="20270211")
+        self.assertEqual(skip_plans[0].appids, appids[6:])
+
+        # 3) Mid-way stop batch on a 4-item slice: partial success, then LOGIN_REDIRECT,
+        # leaving 2 NOT_STARTED items behind.
+        resume_slice = PLAN.plan_retry_gap(v1_db, failures=["HTTP_302"],
+                                           appids=appids[3:7], wave="reuse",
+                                           date_str="20270211")
+        p_mid = resume_slice[0]
+        self.assertEqual(p_mid.appids, appids[3:7])
+        mid_calls = []
+
+        def respond_mid(job):
+            a = job["appid"]
+            mid_calls.append(a)
+            if a == appids[3]:
+                return dict(status=200, body=self.s1_page(a, ["PartialRecoverTag"]))
+            return dict(status=302, headers={
+                "Location": "https://store.steampowered.com/login/?redir=/app/"})
+
+        outcome_mid, _, folder_mid, r_mid = self.run_b02(
+            p_mid, E1 + 7200.0, respond_mid, label="s5_midstop")
+        self.assertEqual(outcome_mid, "BLOCKED")
+        self.assertEqual(mid_calls, appids[3:5])  # items 6,7 never sent
+        self.assertEqual(len(r_mid.attempts), 2)
+        states_mid = {j["appid"]: j["state"] for j in r_mid.jobs}
+        self.assertEqual(states_mid[appids[5]], "queued")
+        self.assertEqual(states_mid[appids[6]], "queued")
+
+        v2_db = self.merge_db([b0_reader, r_s1, r_mid], "s5_v2.sqlite")
+        db = E.open_ro(v2_db)
+        try:
+            hs = {r["appid"]: r["html_status"] for r in db.execute(
+                "SELECT appid,html_status FROM games")}
+            self.assertEqual(hs[appids[0]], "OK")      # recovered earlier
+            self.assertEqual(hs[appids[3]], "OK")      # recovered in stopped batch
+            self.assertEqual(hs[appids[1]], "RETRY")   # SITE_ERROR
+            self.assertEqual(hs[appids[2]], "RETRY")   # REDIRECT_OTHER
+            for a in (appids[5], appids[6]):
+                self.assertIsNotNone(db.execute(
+                    "SELECT 1 FROM gaps WHERE appid=? AND stage='html'", (a,)).fetchone())
+        finally:
+            db.close()
+
+        # 4) Next slice after stop: NOT_STARTED (and F2-preserved) items auto-enter,
+        # recovered/SITE_ERROR/REDIRECT_OTHER never re-enter; deterministic shards.
+        auto_plans = PLAN.plan_retry_gap(v2_db, failures=["HTTP_302"], shard_size=2,
+                                         wave="reuse", date_str="20270212")
+        auto_plans2 = PLAN.plan_retry_gap(v2_db, failures=["HTTP_302"], shard_size=2,
+                                          wave="reuse", date_str="20270212")
+        self.assertEqual([p.data for p in auto_plans], [p.data for p in auto_plans2])
+        auto_ids = sorted(a for p in auto_plans for a in p.appids)
+        self.assertEqual(auto_ids, [appids[5], appids[6], appids[7]])
+        # Re-login SOP failure allowlist also picks up the item stopped at LOGIN_REDIRECT.
+        relogin_plans = PLAN.plan_retry_gap(
+            v2_db, failures=["HTTP_302", "LOGIN_REDIRECT"], wave="reuse",
+            date_str="20270212")
+        self.assertEqual(relogin_plans[0].appids,
+                         [appids[4], appids[5], appids[6], appids[7]])
+        new_batch_ids = [p.batch_id for p in auto_plans]
+        self.assertFalse(set(new_batch_ids) & set(batch_ids_seen))
+        self.assertEqual(len(new_batch_ids), len(set(new_batch_ids)))
+
+    # ------------------------------------------------------------------ S6 -- #
+    def test_S6_credential_offense_defense(self):
+        from steam import plan as PLAN
+        import urllib.parse
+        import zipfile
+
+        # Fixture A: normal HTML containing g_sessionID-style markup + sessionid text.
+        appids_a = [963001, 963002]
+        plan_a = self.make_plan_doc("auth-s6-a", appids_a)
+        extra_a = (f'<script type="text/javascript">var g_sessionID = "{self.g_session}"; '
+                   f'var sessionid = "{self.creds["sessionid"]}";</script>')
+        outcome_a, _, folder_a, reader_a = self.run_b02(
+            plan_a, E1 + 3600.0,
+            lambda job: dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS,
+                                                           extra=extra_a)),
+            label="s6_a")
+        self.assertEqual(outcome_a, "DONE")  # runtime guard does NOT false-positive
+        self.assertTrue(all(r["error"] is None for r in reader_a.attempts))
+        merged_a = self.merge_db([reader_a], "s6_a.sqlite")
+        csv_dir = self.root / "s6_a_csv"
+        csv_dir.mkdir()
+        db = E.open_ro(merged_a)
+        try:
+            for table in E.TABLES:
+                E.write_table(db, table, csv_dir / f"{table}.csv")
+        finally:
+            db.close()
+
+        secret_cookies = {
+            "steamLoginSecure": self.creds["steamLoginSecure"],
+            "sessionid": self.creds["sessionid"],
+            "g_sessionID": self.g_session,
+        }
+        for target in (folder_a, reader_a.path, merged_a, csv_dir):
+            self.assertEqual(C.scan_secret_leaks([target], secret_cookies), [],
+                             f"session leakage in {target}")
+        with zipfile.ZipFile(reader_a.path, "r") as z:
+            for name in z.namelist():
+                data = z.read(name)
+                if name.startswith("raw/"):
+                    self.assertNotIn(b"g_sessionID", data)
+                    self.assertNotIn(b"<html", data)
+
+        # Fixture B: response body echoes steamLoginSecure test value (raw and URL-encoded).
+        encoded_steam = urllib.parse.quote(self.creds["steamLoginSecure"], safe="")
+        for mode, echoed in (("raw", self.creds["steamLoginSecure"]),):
+            appids_b = [963101, 963102, 963103]
+            plan_b = self.make_plan_doc(f"auth-s6-b-{mode}", appids_b)
+            b_calls = []
+
+            def respond_b(job):
+                b_calls.append(job["appid"])
+                if job["appid"] == appids_b[1]:
+                    return dict(status=200, headers={"Set-Cookie": f"steamLoginSecure={echoed}"},
+                                body=self.s1_page(job["appid"], extra=f"<!-- {echoed} -->"))
+                return dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS))
+
+            outcome_b, _, folder_b, reader_b = self.run_b02(
+                plan_b, E1 + 7200.0 if mode == "raw" else E1 + 10800.0,
+                respond_b, label=f"s6_b_{mode}")
+            self.assertEqual(outcome_b, "BLOCKED")  # immediate SECRET_GUARD stop
+            self.assertEqual(b_calls, appids_b[:2])  # third item never requested
+            self.assertEqual(len(reader_b.attempts), 2)
+            bad_row = reader_b.attempts[1]
+            self.assertEqual(bad_row["error"], "SECRET_GUARD")
+            self.assertEqual(bad_row["try_no"], 1)
+            self.assertIsNone(bad_row["artifact"])
+            self.assertIsNone(bad_row["bytes"])
+            self.assertIsNone(bad_row["sha256"])
+            # Zero raw payload on disk: only item 1's projection exists under raw/.
+            self.assertEqual(sorted(p.name for p in (folder_b / "raw").iterdir()),
+                             ["000001.body"])
+            self.assertEqual(sorted(p for p in reader_b.records if p.startswith("raw/")),
+                             ["raw/000001.body"])
+            # Zero secret value or cookie key fragment in any file/member/log/summary.
+            for target in (folder_b, reader_b.path):
+                self.assertEqual(C.scan_secret_leaks([target], secret_cookies), [],
+                                 f"secret leaked to {target}")
+            self.assertNotIn(echoed.encode(), (folder_b / "ledger.sqlite").read_bytes())
+            self.assertNotIn(self.creds["steamLoginSecure"].encode(),
+                             (folder_b / "ledger.sqlite").read_bytes())
+            db = L.connect(folder_b, readonly=True)
+            try:
+                status_txt = P.packed(L.status(db)).decode("utf-8")
+            finally:
+                db.close()
+            self.assertNotIn(self.creds["steamLoginSecure"], status_txt)
+            self.assertNotIn("steamLoginSecure", P.packed(reader_b.auth_diag).decode())
+            self.assertNotIn(self.creds["steamLoginSecure"],
+                             P.packed(reader_b.attempts).decode())
+
+        # Decoded / encoded variant of steamLoginSecure also trips SECRET_GUARD.
+        creds_pct = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_100%2F99ZZ"}
+        decoded_echo = urllib.parse.unquote(creds_pct["steamLoginSecure"])
+        self.assertNotEqual(decoded_echo, creds_pct["steamLoginSecure"])
+        r_enc = C.classify_auth_response(
+            963201, 200, {}, f"value={decoded_echo}".encode(), creds=creds_pct)
+        self.assertEqual(r_enc["error"], "SECRET_GUARD")
+
+    def test_b0_2_crash_restore_reparse_projection_body(self):
+        # Simulate crash after L.save(projection) but before L.finish(): attempts row
+        # has finished IS NULL while events/*.json and raw/*.body exist on disk.
+        appid = 964001
+        plan = self.make_plan_doc("auth-restore-proj", [appid])
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            plan.batch_id, mode="retry_gap", plan_path=None, plan_sha256=None,
+            protocol="rv-s1-b0.2", store_min_gap_s=2.6, review_min_gap_s=2.6,
+            max_calls=10, window_seconds=3600, reserve_seconds=45))
+        folder = self.root / "restore_ledger"
+        start = E1 + 50000.0
+        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items, plan_bytes=plan.data)
+        raw_html = self.s1_page(appid, ["RestoreTagA", "RestoreTagB"])
+        db = L.connect(folder)
+        try:
+            worker = L.worker_start(db, start + 0.5)
+            row = db.execute("SELECT * FROM jobs LIMIT 1").fetchone()
+            seq = L.reserve(db, row, worker, start + 2.6, 2.6, 2.6, 0)
+            out = C.classify_auth_response(appid, 200, {}, raw_html, creds=self.creds)
+            ev = L.event(seq, start + 3.0, 200, result=out["result"])
+            ev["wire_bytes"] = out["wire_bytes"]
+            ev["wire_sha"] = out["wire_sha"]
+            L.save(folder, ev, out["body_out"], width=6)
+            L.save_auth_diag(folder, seq, dict(
+                seq=seq, appid=appid, http=200, error=None, wire_bytes=ev["wire_bytes"],
+                wire_sha=ev["wire_sha"], redirect_class=None, html_lang="en",
+                has_canonical_app=True, has_site_error_marker=False,
+                has_challenge_marker=False, tag_count=2), width=6)
+            # Crash before L.finish: attempts.finished is still NULL.
+            self.assertIsNone(db.execute("SELECT finished FROM attempts WHERE seq=?",
+                                         (seq,)).fetchone()[0])
+            L.restore(db, folder, start + 10.0)
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",
+                                        (row["id"],)).fetchone()[0], "ok")
+            L.worker_stop(db, worker, "DONE", start + 11.0)
+        finally:
+            db.close()
+        reader = B.seal_shard(folder, self.root / "restore.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "DONE")
+        self.assertEqual(P.parse_html_tags_only(reader.body(reader.attempts[0]), appid=appid),
+                         ["RestoreTagA", "RestoreTagB"])
+
+
 if __name__ == "__main__":
     unittest.main()
