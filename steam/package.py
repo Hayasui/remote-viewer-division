@@ -768,6 +768,8 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
             P.require(isinstance(tokens, list) and bool(tokens) and
                       all(type(t) is str and t in L.TARGET_TOKENS for t in tokens) and
                       len(set(tokens)) == len(tokens), "TARGET_STAGES")
+            if cfg.protocol == PROTOCOL_AUTH:
+                P.require(tokens == ["html"], "TARGET_STAGES")
             tokens_by_row[row["cohort"], row["appid"]] = tokens
         elif cohort == "update":
             P.require(row["force_full"] == 1 and row["target_stages"] is None, "COHORT")
@@ -853,6 +855,8 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
         job = jobs[row["job"]]
         P.require(all(job[k] == row[k] for k in ("cohort", "appid", "stage", "arg")),
                   "JOB_REFERENCE")
+        if cfg.protocol == PROTOCOL_AUTH:
+            P.require(stage == "html" and arg == "english", "TARGET_STAGES")
         P.require(row["request"] == source_spec(job), "PARAMETERS")
         group = groups[row["job"]]
         P.require(row["try_no"] == len(group) + 1 <= 2, "RETRY_COUNT")
@@ -974,8 +978,8 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
         infos = z.infolist()
         names = [info.filename for info in infos]
         P.require(len(names) == len(set(names)), "DUPLICATE_MEMBER")
-        P.require(len(names) <= BATCH.HARD_MAX_CALLS + len(INDEX) + 2,
-                  "DUPLICATE_MEMBER")
+        P.require(len(names) <= BATCH.HARD_MAX_CALLS + len(INDEX) +
+                  (3 if AUTH_DIAG_MEMBER in names else 2), "DUPLICATE_MEMBER")
         P.require("manifest.json" in names, "ARCHIVE_LIST")
         P.require(all(info.file_size <= MAX_MEMBER_BYTES for info in infos), "SIZE_BOUND")
         try:

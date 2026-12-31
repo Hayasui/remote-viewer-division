@@ -3072,6 +3072,62 @@ class SpecV2SampleTests(unittest.TestCase):
         self.assertEqual(P.parse_html_tags_only(reader.body(reader.attempts[0]), appid=appid),
                          ["RestoreTagA", "RestoreTagB"])
 
+        # B2 subcases: crash window after L.save(body/event) with NO diag/*.json written.
+        # Both before L.finish (attempts.finished IS NULL) and after L.finish must
+        # restore and seal cleanly, rebuilding diag with tag_count == jobs.result.tags.
+        for idx, (case_label, already_finished) in enumerate((
+                ("before_finish_no_diag", False), ("after_finish_no_diag", True))):
+            with self.subTest(case=case_label):
+                appid_b = 964101 + idx
+                plan_b = self.make_plan_doc(f"auth-restore-nodiag-{idx}", [appid_b])
+                cfg_b = BATCH.BatchConfig.from_dict(config_dict(
+                    plan_b.batch_id, mode="retry_gap", plan_path=None, plan_sha256=None,
+                    protocol="rv-s1-b0.2", store_min_gap_s=2.6, review_min_gap_s=2.6,
+                    max_calls=10, window_seconds=3600, reserve_seconds=45))
+                folder_b = self.root / f"restore_nodiag_ledger_{idx}"
+                start_b = E1 + 60000.0 + idx * 1000.0
+                L.create(folder_b, start_b, 0.0, config=cfg_b,
+                         plan_items=plan_b.items, plan_bytes=plan_b.data)
+                raw_html_b = self.s1_page(appid_b, ["RestoreTagA", "RestoreTagB"])
+                db = L.connect(folder_b)
+                try:
+                    worker = L.worker_start(db, start_b + 0.5)
+                    row = db.execute("SELECT * FROM jobs LIMIT 1").fetchone()
+                    seq = L.reserve(db, row, worker, start_b + 2.6, 2.6, 2.6, 0)
+                    out = C.classify_auth_response(appid_b, 200, {}, raw_html_b,
+                                                   creds=self.creds)
+                    ev = L.event(seq, start_b + 3.0, 200, result=out["result"])
+                    ev["wire_bytes"] = out["wire_bytes"]
+                    ev["wire_sha"] = out["wire_sha"]
+                    # Only L.save; deliberately never call L.save_auth_diag.
+                    L.save(folder_b, ev, out["body_out"], width=6)
+                    self.assertFalse((folder_b / "diag" / "000001.json").exists())
+                    if already_finished:
+                        L.finish(db, folder_b, ev)
+                        self.assertIsNotNone(db.execute(
+                            "SELECT finished FROM attempts WHERE seq=?", (seq,)).fetchone()[0])
+                    else:
+                        self.assertIsNone(db.execute(
+                            "SELECT finished FROM attempts WHERE seq=?", (seq,)).fetchone()[0])
+                    L.restore(db, folder_b, start_b + 10.0)
+                    self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",
+                                                (row["id"],)).fetchone()[0], "ok")
+                    self.assertTrue((folder_b / "diag" / "000001.json").is_file())
+                    L.worker_stop(db, worker, "DONE", start_b + 11.0)
+                finally:
+                    db.close()
+                reader_b = B.seal_shard(folder_b, self.root / f"restore_nodiag_{idx}.zip",
+                                        script_commit=COMMIT)
+                self.addCleanup(reader_b.close)
+                self.assertEqual(reader_b.control["status"], "DONE")
+                self.assertEqual(len(reader_b.auth_diag), 1)
+                self.assertEqual(reader_b.auth_diag[0]["tag_count"], 2)
+                self.assertEqual(reader_b.auth_diag[0]["html_lang"], "en")
+                self.assertIs(reader_b.auth_diag[0]["has_canonical_app"], True)
+                self.assertIsNone(reader_b.auth_diag[0]["error"])
+                self.assertEqual(reader_b.auth_diag[0]["http"], 200)
+                self.assertTrue(L.validate_auth_diag(reader_b.auth_diag[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

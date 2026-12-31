@@ -2063,6 +2063,167 @@ class AuthShardProtocolTests(unittest.TestCase):
             self.assertGreaterEqual(t1 - t0 + 0.001, 2.6)
             self.assertEqual(C.scan_secret_leaks([self.root / "real-wb.zip"], self.creds), [])
 
+    # ------------------------------------------------------------------ M4 -- #
+
+    def _make_planless_b02_ledger(self, name, sample_tokens, job_stage, job_arg, appid):
+        """Plan-less b0.2 ledger (no plan.json) with one failed SITE_ERROR attempt.
+
+        Rows are inserted directly to model a forged/off-spec ledger on disk;
+        verify_bundle must refuse any non-html target stage or arg.
+        """
+        cfg = BATCH.BatchConfig.from_dict(config_dict(
+            batch_id=f"auth-planless-{name}", mode="retry_gap", plan_path=None,
+            plan_sha256=None, protocol="rv-s1-b0.2", max_calls=10,
+            window_seconds=3600, reserve_seconds=45,
+            review_min_gap_s=2.6, store_min_gap_s=2.6))
+        folder = self.root / f"ledger_planless_{name}"
+        start = epoch_t("2026-12-31T03:00:00Z")
+        L.create(folder, start, 0.0, config=cfg)
+        db = L.connect(folder)
+        try:
+            with db:
+                db.execute(
+                    "INSERT INTO sample(cohort,ordinal,appid,force_full,target_stages) "
+                    "VALUES(?,?,?,?,?)",
+                    ("retry_gap", 1, appid, 0, P.packed(list(sample_tokens)).decode("utf-8")))
+                cur = db.execute(
+                    "INSERT INTO jobs(cohort,appid,stage,arg) VALUES(?,?,?,?)",
+                    ("retry_gap", appid, job_stage, job_arg))
+                job_id = cur.lastrowid
+            worker = L.worker_start(db, start + 0.5)
+            t0 = start + 2.6
+            with db:
+                db.execute(
+                    "INSERT INTO attempts(seq,job,worker,try_no,started,gap,pending) "
+                    "VALUES(?,?,?,?,?,?,?)", (1, job_id, worker, 1, t0, 2.6, 0))
+                db.execute("UPDATE jobs SET state='flying' WHERE id=?", (job_id,))
+            ev = L.event(1, t0 + 0.4, 200, "SITE_ERROR")
+            L.save(folder, ev, None, width=6)
+            diag = L.default_auth_diag(dict(
+                seq=1, appid=appid, http=200, error="SITE_ERROR",
+                wire_bytes=None, wire_sha=None))
+            L.save_auth_diag(folder, 1, diag, width=6)
+            L.finish(db, folder, ev)
+            L.worker_stop(db, worker, "DONE", t0 + 5.0)
+        finally:
+            db.close()
+        self.assertFalse((folder / "plan.json").exists())
+        return folder, cfg
+
+    def test_m4_planless_b02_non_html_jobs_rejected_positive_html_accepted(self):
+        # Positive: plan-less b0.2 with html/english jobs seals and verifies cleanly.
+        good_folder, _ = self._make_planless_b02_ledger("okhtml", ["html"], "html", "english", 924001)
+        good_zip = self.root / "planless_ok_html.zip"
+        reader = B.seal_shard(good_folder, good_zip, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.protocol, "rv-s1-b0.2")
+        self.assertIsNone(reader.plan_sha256)
+        self.assertNotIn("plan.json", reader.records)
+        self.assertIn(B.AUTH_DIAG_MEMBER, reader.records)
+        verified = B.verify_bundle(good_zip, B.file_sha(good_zip))
+        try:
+            self.assertEqual(verified.batch_id, reader.batch_id)
+        finally:
+            verified.close()
+
+        # Negative: plan-less b0.2 with non-html target tokens matching jobs/attempts
+        # (before M4 this passed both tokens validation and per-job stage set check).
+        bad_specs = [
+            ("bad-detail", ["detail"], "detail", "english", 924011),
+            ("bad-review", ["review:english"], "review", "english", 924012),
+            ("bad-multi", ["html", "detail"], "detail", "english", 924013),
+            ("bad-mix-nonhtml", ["detail"], "html", "english", 924014),
+        ]
+        for name, tokens, st, arg, appid in bad_specs:
+            with self.subTest(name=name):
+                folder, _ = self._make_planless_b02_ledger(name, tokens, st, arg, appid)
+                target = self.root / f"{name}.zip"
+                self.assertInvalid("TARGET_STAGES", B.seal_shard, folder, target,
+                                   script_commit=COMMIT)
+                self.assertFalse(target.exists())
+                self.assertFalse(target.with_suffix(".zip.part").exists())
+
+    def test_m4_validate_v2_attempts_checks_stage_and_arg_on_failed_attempts(self):
+        # Surgical check: even with _validate_v2_jobs bypassed, a failed non-html
+        # or non-english attempt must be rejected by validate_v2_attempts itself.
+        good_folder, _ = self._make_planless_b02_ledger("srcforatt", ["html"], "html", "english", 924021)
+        good_zip = self.root / "m4_src_for_attempts.zip"
+        r0 = B.seal_shard(good_folder, good_zip, script_commit=COMMIT)
+        self.addCleanup(r0.close)
+
+        for label, st, arg in (("failed_detail", "detail", "english"),
+                               ("failed_review", "review", "all"),
+                               ("failed_html_wrong_arg", "html", "schinese")):
+            with self.subTest(case=label):
+                tables = {
+                    "control": [dict(r0.control)],
+                    "workers": json.loads(json.dumps(r0.workers)),
+                    "sample": json.loads(json.dumps(r0.samples)),
+                    "jobs": json.loads(json.dumps(r0.jobs)),
+                    "attempts": json.loads(json.dumps(r0.attempts)),
+                }
+                tables["control"][0]["status"] = "CHECK"
+                tables["control"][0]["pending"] = 1
+                row = tables["attempts"][0]
+                row["stage"], row["arg"] = st, arg
+                row["http"], row["error"] = None, "TIMEOUT"
+                row["artifact"] = row["bytes"] = row["sha256"] = None
+                row["wire_bytes"] = row["wire_sha"] = None
+                row["gap"] = float(tables["control"][0]["review_min_gap_s"])
+                job = tables["jobs"][0]
+                job["stage"], job["arg"] = st, arg
+                job["state"], job["result"] = "wait", None
+                diag = dict(r0.auth_diag[0])
+                diag.update(http=None, error="TIMEOUT", wire_bytes=None, wire_sha=None,
+                            redirect_class=None, html_lang=None, has_canonical_app=False,
+                            has_site_error_marker=False, has_challenge_marker=False,
+                            tag_count=None)
+                with patch.object(B, "_validate_v2_jobs", return_value=None):
+                    self.assertInvalid(
+                        "TARGET_STAGES", B.validate_v2_attempts,
+                        tables, lambda name: r0.read_member(name), r0.records,
+                        r0.manifest, B._v2_config(dict(r0.control)),
+                        plan_bytes=None, raw_names=set(), auth_diag=[diag])
+
+    def test_m4_verify_bundle_member_ceiling_counts_auth_diag_member(self):
+        # Full-budget member boundary: HARD_MAX_CALLS + len(INDEX) + 3 members when
+        # index/auth_diag.jsonl is present must NOT trip DUPLICATE_MEMBER.
+        base = BATCH.HARD_MAX_CALLS + len(B.INDEX)
+
+        def write_zip(path, total_members, include_diag):
+            names = ["manifest.json"]
+            if include_diag:
+                names.append(B.AUTH_DIAG_MEMBER)
+            i = 0
+            while len(names) < total_members:
+                names.append(f"filler/{i:05d}.bin")
+                i += 1
+            self.assertEqual(len(names), total_members)
+            with zipfile.ZipFile(path, "x", zipfile.ZIP_STORED) as z:
+                for n in names:
+                    z.writestr(n, b"{}" if n == "manifest.json" else b"")
+            return path
+
+        def expect_code(zip_path, expected_code):
+            with self.assertRaises(P.Invalid) as caught:
+                B.verify_bundle(zip_path, B.file_sha(zip_path))
+            self.assertEqual(caught.exception.args[0], expected_code)
+
+        # At exact b0.2 limit (auth_diag present): passes member-count gate and
+        # reaches manifest schema validation ("VERSION" on dummy {} manifest).
+        at_cap_diag = write_zip(self.root / "cap_b02_at.zip", base + 3, True)
+        expect_code(at_cap_diag, "VERSION")
+        # One above b0.2 limit: rejected as DUPLICATE_MEMBER before manifest read.
+        over_cap_diag = write_zip(self.root / "cap_b02_over.zip", base + 4, True)
+        expect_code(over_cap_diag, "DUPLICATE_MEMBER")
+
+        # Legacy b0.1 limit unchanged: base + 2 accepted by member-count gate,
+        # base + 3 without auth_diag rejected.
+        at_cap_b01 = write_zip(self.root / "cap_b01_at.zip", base + 2, False)
+        expect_code(at_cap_b01, "VERSION")
+        over_cap_b01 = write_zip(self.root / "cap_b01_over.zip", base + 3, False)
+        expect_code(over_cap_b01, "DUPLICATE_MEMBER")
+
 
 def epoch_t(text):
     from datetime import datetime

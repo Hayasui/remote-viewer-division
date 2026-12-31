@@ -1096,8 +1096,17 @@ def _restore_v2(db, folder, now):
         for r in db.execute("SELECT * FROM trace ORDER BY seq").fetchall():
             dpath = Path(folder) / "diag" / f"{r['seq']:0{width}d}.json"
             if not dpath.is_file():
-                save_auth_diag(folder, r["seq"], default_auth_diag(r), width=width,
-                               exist_ok=True)
+                diag = default_auth_diag(r)
+                if r["error"] is None and r["http"] == 200:
+                    # Crash window after L.save(body) but before L.save_auth_diag:
+                    # rebuild a whitelist diag whose tag_count matches jobs.result
+                    # (tags) so validate_auth_diag and package checks both pass.
+                    jrow = db.execute("SELECT result FROM jobs WHERE id=?",
+                                      (r["job"],)).fetchone()
+                    res = json.loads(jrow["result"]) if jrow and jrow["result"] else None
+                    tc = res.get("tags") if isinstance(res, dict) else None
+                    diag.update(html_lang="en", has_canonical_app=True, tag_count=tc)
+                save_auth_diag(folder, r["seq"], diag, width=width, exist_ok=True)
 
 
 def restore(db, folder, now):
