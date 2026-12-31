@@ -1978,3 +1978,395 @@ def generate_stage_tasks(
     if not smoke_tasks:
         raise ValueError("SMOKE stage requires seeds and/or candidates to build smoke tasks")
     return smoke_tasks[:5]
+
+
+# ---------------------------------------------------------------------------
+# B3 自举导出衔接（仅用于 export-bootstrap / bootstrap_<run_id>.md / cloud_runner zip）
+# 不改动上方任何 B2 规划、预算、回退或 dry-plan 业务逻辑。
+# ---------------------------------------------------------------------------
+
+B3_BOOTSTRAP_PERSISTENT_ROOT = "/data-cfs-extra/project_data"
+CLOUD_RUNNER_TOP_DIR = "cloud_runner"
+
+
+def resolve_cloud_runner_dir(cloud_runner_dir: str | Path | None = None) -> Path:
+    """定位 `st_pipeline/cloud_runner` 源码目录（默认按本模块所在 `st_pipeline` 根解析）。"""
+    p = Path(cloud_runner_dir) if cloud_runner_dir is not None else (Path(__file__).resolve().parents[2] / "cloud_runner")
+    for req in ("st_cloud_helper.py", "schemas_minimal.py", "SKILL.md", "RUNBOOK_PROMPT.md", "VERSION.json"):
+        if not (p / req).is_file():
+            raise FileNotFoundError(f"cloud_runner required file missing: {p / req}")
+    return p
+
+
+def load_cloud_runner_version(cloud_runner_dir: str | Path | None = None) -> dict[str, Any]:
+    """读取并核对 `cloud_runner/VERSION.json`。"""
+    cdir = resolve_cloud_runner_dir(cloud_runner_dir)
+    vinfo = json.loads((cdir / "VERSION.json").read_text(encoding="utf-8"))
+    if not isinstance(vinfo, dict) or not vinfo.get("version") or not vinfo.get("pipeline_version"):
+        raise ValueError("cloud_runner VERSION.json must contain version and pipeline_version")
+    return vinfo
+
+
+def build_cloud_runner_zip(
+    out_path: str | Path | None = None,
+    *,
+    cloud_runner_dir: str | Path | None = None,
+    top_dir: str = CLOUD_RUNNER_TOP_DIR,
+) -> dict[str, Any]:
+    """打出单首层目录 `cloud_runner/` 的可上传 skill zip（`cloud_runner_v<version>.zip`）。
+
+    仅收 `.py`/`.md`/`.json` 纯文本源码与说明文件，排除 `__pycache__`、`.pyc` 与隐藏临时文件；固定时间戳保证可复现。
+    """
+    import hashlib
+    import zipfile
+
+    cdir = resolve_cloud_runner_dir(cloud_runner_dir)
+    vinfo = load_cloud_runner_version(cdir)
+    zname = f"cloud_runner_v{vinfo['version']}.zip"
+    dest = Path(out_path) if out_path is not None else (Path.cwd() / zname)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    allowed_suffixes = {".py", ".md", ".json"}
+    files: list[Path] = []
+    for fp in sorted(cdir.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel_parts = fp.relative_to(cdir).parts
+        if any(part == "__pycache__" or part.startswith(".") for part in rel_parts):
+            continue
+        if fp.suffix.lower() not in allowed_suffixes:
+            continue
+        files.append(fp)
+
+    members: list[str] = []
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fp in files:
+            rel = fp.relative_to(cdir).as_posix()
+            arcname = f"{top_dir}/{rel}"
+            data = fp.read_bytes()
+            zi = zipfile.ZipInfo(filename=arcname, date_time=(2026, 12, 29, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.create_system = 3
+            zi.external_attr = (0o100644) << 16
+            zf.writestr(zi, data)
+            members.append(arcname)
+
+    zb = dest.read_bytes()
+    return {
+        "zip_path": str(dest.resolve()),
+        "zip_name": dest.name,
+        "bytes": len(zb),
+        "sha256": hashlib.sha256(zb).hexdigest(),
+        "members": members,
+        "top_dir": top_dir,
+        "version": vinfo["version"],
+    }
+
+
+def _b64_wrapped(data: bytes, width: int = 76) -> str:
+    import base64
+
+    s = base64.b64encode(data).decode("ascii")
+    return "\n".join(s[i : i + width] for i in range(0, len(s), width))
+
+
+def render_bootstrap_markdown(
+    work_order: dict[str, Any],
+    *,
+    version_info: dict[str, Any] | None = None,
+    project_id: str | None = None,
+    persistent_root: str = B3_BOOTSTRAP_PERSISTENT_ROOT,
+    cloud_runner_dir: str | Path | None = None,
+) -> str:
+    """生成单文本自举 `bootstrap_<run_id>.md`：内嵌助手、schema 校验器与工单，经纯标准库脚本一步落盘并自检。"""
+    import hashlib
+
+    cdir = resolve_cloud_runner_dir(cloud_runner_dir)
+    vinfo = dict(version_info or load_cloud_runner_version(cdir))
+    batch_id = str(work_order["batch_id"])
+    run_id = str(work_order["run_id"])
+    stage = str(work_order["stage"])
+    pid = str(project_id) if project_id else "<project_id>"
+    default_run_dir = f"{persistent_root.rstrip('/')}/{pid}/st_runs/{run_id}"
+    wo_filename = f"work_order_{run_id}.json"
+
+    wo_text = json.dumps(work_order, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    embedded: list[tuple[str, bytes]] = [
+        ("st_cloud_helper.py", (cdir / "st_cloud_helper.py").read_bytes()),
+        ("schemas_minimal.py", (cdir / "schemas_minimal.py").read_bytes()),
+        (wo_filename, wo_text.encode("utf-8")),
+        ("VERSION.json", json.dumps(vinfo, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8") + b"\n"),
+        ("RUNBOOK_PROMPT.md", (cdir / "RUNBOOK_PROMPT.md").read_bytes()),
+    ]
+
+    entries_py: list[str] = []
+    sha_lines: list[str] = []
+    for name, data in embedded:
+        sha = hashlib.sha256(data).hexdigest()
+        entries_py.append(f'    "{name}": (\n        "{sha}",\n        """\\\n{_b64_wrapped(data)}\n""",\n    ),')
+        sha_lines.append(f"| `{name}` | {len(data)} | `{sha}` |")
+    files_literal = "{\n" + "\n".join(entries_py) + "\n}"
+
+    py_block = (
+        "#!/usr/bin/env python3\n"
+        "# Auto-generated by st_rvd.planner export-bootstrap (ST-OFFLINE-v1.0-20261229). Pure stdlib, offline.\n"
+        "import argparse\n"
+        "import base64\n"
+        "import hashlib\n"
+        "import json\n"
+        "import os\n"
+        "from pathlib import Path\n"
+        "import subprocess\n"
+        "import sys\n\n"
+        f"RUN_ID = {run_id!r}\n"
+        f"BATCH_ID = {batch_id!r}\n"
+        f"WO_FILENAME = {wo_filename!r}\n"
+        f"DEFAULT_PERSISTENT_RUN_DIR = {default_run_dir!r}\n"
+        f"_FILES = {files_literal}\n\n"
+        "def main() -> int:\n"
+        "    ap = argparse.ArgumentParser(description='ST cloud bootstrap writer (offline, stdlib only)')\n"
+        "    ap.add_argument('--dir', default=None, help='target run directory override')\n"
+        "    ap.add_argument('--work-order-name', default=WO_FILENAME)\n"
+        "    args = ap.parse_args()\n"
+        "    if args.dir:\n"
+        "        target_dir = Path(args.dir).expanduser().resolve()\n"
+        "    elif os.environ.get('ST_RUN_DIR'):\n"
+        "        target_dir = Path(os.environ['ST_RUN_DIR']).expanduser().resolve()\n"
+        "    elif os.name == 'posix':\n"
+        "        _cand = DEFAULT_PERSISTENT_RUN_DIR.replace('<project_id>', os.environ.get('ST_PROJECT_ID', ''))\n"
+        "        target_dir = Path(_cand) if ('<project_id>' not in _cand and '//' not in _cand.split(':', 1)[-1][1:]) else (Path.cwd() / 'st_runs' / RUN_ID).resolve()\n"
+        "        try:\n"
+        "            target_dir.mkdir(parents=True, exist_ok=True)\n"
+        "        except OSError:\n"
+        "            target_dir = (Path.cwd() / 'st_runs' / RUN_ID).resolve()\n"
+        "    else:\n"
+        "        target_dir = (Path.cwd() / 'st_runs' / RUN_ID).resolve()\n"
+        "    target_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    written = []\n"
+        "    for name, (expected_sha, b64s) in _FILES.items():\n"
+        "        data = base64.b64decode(b64s)\n"
+        "        actual_sha = hashlib.sha256(data).hexdigest()\n"
+        "        if actual_sha != expected_sha:\n"
+        "            raise SystemExit(f'self-check sha256 mismatch for {name}: {actual_sha} != {expected_sha}')\n"
+        "        dest = (target_dir / name).resolve()\n"
+        "        if not dest.is_relative_to(target_dir):\n"
+        "            raise SystemExit(f'unsafe target path: {dest}')\n"
+        "        dest.write_bytes(data)\n"
+        "        written.append(str(dest))\n"
+        "    custom_wo = args.work_order_name\n"
+        "    if custom_wo and custom_wo != WO_FILENAME:\n"
+        "        wo_src = target_dir / WO_FILENAME\n"
+        "        wo_dst = (target_dir / custom_wo).resolve()\n"
+        "        if not wo_dst.is_relative_to(target_dir):\n"
+        "            raise SystemExit('unsafe work-order-name')\n"
+        "        wo_dst.write_bytes(wo_src.read_bytes())\n"
+        "        wo_used = wo_dst\n"
+        "        written.append(str(wo_dst))\n"
+        "    else:\n"
+        "        wo_used = target_dir / WO_FILENAME\n"
+        "    helper_path = target_dir / 'st_cloud_helper.py'\n"
+        "    proc = subprocess.run(\n"
+        "        [sys.executable, str(helper_path), 'status', '--run-dir', str(target_dir), '--work-order', str(wo_used)],\n"
+        "        capture_output=True, text=True, encoding='utf-8', timeout=60,\n"
+        "    )\n"
+        "    if proc.returncode != 0:\n"
+        "        sys.stderr.write(proc.stderr or proc.stdout)\n"
+        "        return proc.returncode or 2\n"
+        "    try:\n"
+        "        status_obj = json.loads(proc.stdout)\n"
+        "    except Exception:\n"
+        "        status_obj = {'raw_stdout': proc.stdout[:2000]}\n"
+        "    result = {\n"
+        "        'ok': True,\n"
+        "        'batch_id': BATCH_ID,\n"
+        "        'run_id': RUN_ID,\n"
+        "        'run_dir': str(target_dir),\n"
+        "        'work_order_path': str(wo_used.resolve()),\n"
+        "        'written_files': written,\n"
+        "        'startup_status': status_obj,\n"
+        "        'first_next_task_command': [sys.executable, str(helper_path), 'next-task', '--run-dir', str(target_dir), '--work-order', str(wo_used.resolve())],\n"
+        "    }\n"
+        "    print(json.dumps(result, ensure_ascii=False, indent=2))\n"
+        "    return 0\n\n"
+        "if __name__ == '__main__':\n"
+        "    sys.exit(main())\n"
+    )
+
+    allowed_tools = list((work_order.get("policy") or {}).get("allowed_tools") or [])
+    task_lines = []
+    for t in work_order.get("tasks") or []:
+        task_lines.append(f"| `{t.get('task_key')}` | `{t.get('tool')}` | `{t.get('mode')}` | `{json.dumps(t.get('params') or {}, ensure_ascii=False, sort_keys=True)}` |")
+
+    md_lines = [
+        f"# ST 云端单文本自举包｜`{run_id}`",
+        "",
+        f"- 基线：`ST-OFFLINE-v1.0-20261229`（`ST-OFFLINE-v1.0` 签认生效版与文末补记 1–4）。",
+        f"- `batch_id`: `{batch_id}`｜`run_id`: `{run_id}`｜`stage`: `{stage}`",
+        f"- `pipeline_version`: `{work_order.get('pipeline_version')}`｜云端 `runner_version`: `{vinfo.get('runner_version')}`（`VERSION.json` `version={vinfo.get('version')}`）",
+        f"- 预算硬顶 `budget_cap_calls`: **{work_order.get('budget_cap_calls')}**（≤30；含失败与重试，每次调用前扣减）｜累计授权上限 `authorized_call_cap`: `{work_order.get('authorized_call_cap')}`",
+        f"- `authorization_ref`: `{work_order.get('authorization_ref')}`（凭据绝不写入本文件；如需正式授权单请确认已另签 Gate-1 授权）",
+        f"- 允许工具白名单 `allowed_tools`: `{', '.join(allowed_tools)}`（此外一律不调；永久禁用工具与 `custom_fields` 硬禁）",
+        f"- 默认云端持久运行目录：`{default_run_dir}`（Linux 默认路径；可用 `--dir` 或环境变量 `ST_RUN_DIR` 覆盖）",
+        f"- 云端助手版本：`st_cloud_helper.py` 纯标准库、`schemas_minimal.py` 纯标准库；`concurrency=1` 严格串行。",
+        "",
+        "## 一、执行纪律（先读）",
+        "",
+        "1. 严格串行 `concurrency=1`：每次只调 1 个 MCP 工具，调完立即 `record`，再 `next-task`；只调 `next-task` 给出的 `tool` 与 `params`。",
+        "2. 不手改业务数据、不改 `raw/` 与台账；大回包从 `tool-results/` 由助手复制，小回包从 `transcript` 按 `tool_use_id` 提取，保底 `agent_inline_serialized` 经 `schemas_minimal` 强校验，报错存 `error_text` 原文。",
+        "3. 不读凭据、不存凭据、不输出凭据；`transcript` 提取只用助手按 `tool_use_id` 读取 `tool_result`，绝不翻凭据配置。",
+        "4. 401/403 **绝不自动重试**（立即 `circuit_breaker` 停单）；入参校验错 0 重试停单；429/5xx/超时按 15s→45s 退避且累计 2 次 429 或 3 次 5xx/超时熔断；预算触顶停 `budget_cap`。",
+        "5. 离线合成测试不等于实跑：回传必须给 `st_bundle_<run_id>.zip` 下载卡片、SHA-256、`stopped_reason` 与实际走通的 `capture_mode`，由本机 `verify-bundle` 验真。",
+        "",
+        "## 二、一步自举落盘并自检（纯文本粘贴通道）",
+        "",
+        f"把下方围栏内的 Python 脚本完整复制保存到 `/tmp/st_bootstrap_{run_id}.py`（不含任何凭据），然后执行：",
+        "",
+        "```bash",
+        f"# Linux 云端：写入默认持久目录（推荐显式指定 <project_id> 或 --dir 到第 0 节默认目录）",
+        f"python3 /tmp/st_bootstrap_{run_id}.py --dir \"{default_run_dir}\"",
+        f"# 如已用环境变量或临时目录：python3 /tmp/st_bootstrap_{run_id}.py --dir <目标运行目录>",
+        "```",
+        "",
+        "脚本行为（全部纯标准库、零联网）：",
+        f"- 在目标目录写出 `st_cloud_helper.py`、`schemas_minimal.py`、`{wo_filename}`、`VERSION.json`、`RUNBOOK_PROMPT.md` 并逐文件复算 SHA-256；",
+        "- 运行一次 `st_cloud_helper.py status` 自检助手与工单可正常加载（不预占 `next-task` 调用名额、不调 MCP），打印 `first_next_task_command` 作为启动入口。",
+        "",
+        "## 三、内嵌文件 SHA-256 清单",
+        "",
+        "| 文件 | 字节 | SHA-256 |",
+        "|---|---:|---|",
+        *sha_lines,
+        "",
+        "<!-- ST_BOOTSTRAP_PY_BEGIN -->",
+        "```python",
+        py_block.rstrip("\n"),
+        "```",
+        "<!-- ST_BOOTSTRAP_PY_END -->",
+        "",
+        "## 四、自举后的主循环命令（`RUN_DIR` 为第二步脚本输出的 `run_dir`）",
+        "",
+        "```bash",
+        "RUN_DIR=\"<上一步输出的 run_dir>\"",
+        f"WO=\"$RUN_DIR/{wo_filename}\"",
+        "HELPER=\"$RUN_DIR/st_cloud_helper.py\"",
+        "",
+        "# 1) 取下一动作（返回 call_tool 才调 MCP；stop 去打包；capture_pending 先补 record）",
+        "python3 \"$HELPER\" next-task --run-dir \"$RUN_DIR\" --work-order \"$WO\"",
+        "",
+        "# 2) 按 sleep_before_call_seconds 退避（若有）后，严格调用返回的那一个 tool(params) 一次，然后四选一 record：",
+        "# ① 大回包 spillover：",
+        "# python3 \"$HELPER\" record --run-dir \"$RUN_DIR\" --work-order \"$WO\" --spillover-file \"<tool-results 绝对路径>\"",
+        "# ② transcript（不可读时自动降级 --inline-file 保底）：",
+        "# python3 \"$HELPER\" record --run-dir \"$RUN_DIR\" --work-order \"$WO\" --tool-use-id \"<tool_use_id>\" --inline-file \"$RUN_DIR/_last_inline.json\"",
+        "# ③ inline 强校验保底：",
+        "# python3 \"$HELPER\" record --run-dir \"$RUN_DIR\" --work-order \"$WO\" --prefer inline --inline-file \"$RUN_DIR/_last_inline.json\"",
+        "# ④ 工具报错原文：",
+        "# python3 \"$HELPER\" record --run-dir \"$RUN_DIR\" --work-order \"$WO\" --error-text \"<原始报错文本>\" --status-code <HTTP码>",
+        "",
+        "# 3) next-task 返回 action=stop 后封包回传（产出 st_bundle_<run_id>.zip）：",
+        "python3 \"$HELPER\" pack --run-dir \"$RUN_DIR\" --work-order \"$WO\"",
+        "```",
+        "",
+        "## 五、本工单任务清单（仅预览；执行顺序与步进以 `next-task` 为准）",
+        "",
+        "| task_key | tool | mode | params |",
+        "|---|---|---|---|",
+        *task_lines,
+        "",
+    ]
+    return "\n".join(md_lines)
+
+
+def export_bootstrap_package(
+    work_order: dict[str, Any],
+    out_dir: str | Path,
+    *,
+    project_id: str | None = None,
+    cloud_runner_dir: str | Path | None = None,
+    include_runner_zip: bool = True,
+    persistent_root: str = B3_BOOTSTRAP_PERSISTENT_ROOT,
+) -> dict[str, Any]:
+    """导出 `work_order_<run_id>.json`、`bootstrap_<run_id>.md` 与 `cloud_runner_v<ver>.zip`（全程离线、零网络）。
+
+    复用本模块两级预算/白名单守卫校验工单，不改动任何 B2 规划结果。
+    """
+    import hashlib
+
+    if not isinstance(work_order, dict):
+        raise ValueError("work_order must be a dict")
+    for req in ("batch_id", "run_id", "stage", "budget_cap_calls", "policy", "tasks"):
+        if req not in work_order:
+            raise ValueError(f"work_order missing required field: {req}")
+    if work_order["stage"] not in STAGES:
+        raise ValueError(f"invalid work_order stage: {work_order['stage']!r}")
+
+    allowed_tools = list((work_order.get("policy") or {}).get("allowed_tools") or C.CORE_ALLOWED_TOOLS)
+    # 用 B2 白名单守卫复核 allowed_tools 与每个任务工具
+    ceiling = set(C.CORE_ALLOWED_TOOLS) | {C.TOP_APPS_TOOL}
+    for t in allowed_tools:
+        validate_tool_for_plan(t, ceiling)
+    for task in work_order["tasks"]:
+        if "custom_fields" in (task.get("params") or {}):
+            raise ValueError(f"task {task.get('task_key')} contains forbidden custom_fields")
+        validate_tool_for_plan(task.get("tool"), allowed_tools)
+
+    auth_ref = work_order.get("authorization_ref")
+    cap = work_order.get("budget_cap_calls")
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1 or cap > MAX_BUDGET_CAP_CALLS:
+        raise BudgetCapExceededError(f"budget_cap_calls must be within 1..{MAX_BUDGET_CAP_CALLS}, got {cap!r}")
+    if not isinstance(auth_ref, str) or not auth_ref.strip():
+        raise AuthorizationRequiredError("authorization_ref must be non-empty for export-bootstrap")
+    if work_order.get("authorized_call_cap") is not None:
+        validate_order_budget(
+            authorization_ref=auth_ref,
+            authorized_call_cap=work_order.get("authorized_call_cap"),
+            budget_cap_calls=cap,
+            spent_calls=int(work_order.get("spent_calls_at_plan") or 0),
+        )
+
+    vinfo = load_cloud_runner_version(cloud_runner_dir)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    run_id = str(work_order["run_id"])
+
+    wo_filename = f"work_order_{run_id}.json"
+    wo_path = out / wo_filename
+    wo_path.write_text(json.dumps(work_order, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+    md_text = render_bootstrap_markdown(
+        work_order,
+        version_info=vinfo,
+        project_id=project_id,
+        persistent_root=persistent_root,
+        cloud_runner_dir=cloud_runner_dir,
+    )
+    md_path = out / f"bootstrap_{run_id}.md"
+    md_path.write_text(md_text, encoding="utf-8", newline="\n")
+
+    zip_info = None
+    if include_runner_zip:
+        zip_info = build_cloud_runner_zip(
+            out / f"cloud_runner_v{vinfo['version']}.zip",
+            cloud_runner_dir=cloud_runner_dir,
+        )
+
+    wo_bytes = wo_path.read_bytes()
+    md_bytes = md_path.read_bytes()
+    return {
+        "ok": True,
+        "batch_id": str(work_order["batch_id"]),
+        "run_id": run_id,
+        "stage": str(work_order["stage"]),
+        "pipeline_version": work_order.get("pipeline_version"),
+        "runner_version": vinfo.get("runner_version"),
+        "version_file_pipeline_version": vinfo.get("pipeline_version"),
+        "cloud_runner_version": vinfo.get("version"),
+        "bootstrap_path": str(md_path.resolve()),
+        "bootstrap_bytes": len(md_bytes),
+        "bootstrap_sha256": hashlib.sha256(md_bytes).hexdigest(),
+        "work_order_path": str(wo_path.resolve()),
+        "work_order_bytes": len(wo_bytes),
+        "work_order_sha256": hashlib.sha256(wo_bytes).hexdigest(),
+        "runner_zip": zip_info,
+        "default_persistent_dir": f"{persistent_root.rstrip('/')}/{project_id or '<project_id>'}/st_runs/{run_id}",
+    }

@@ -1,0 +1,13 @@
+{
+  "schema_version": "st-cloud-runner-ver-1.0",
+  "name": "st-cloud-runner",
+  "version": "1.0.0",
+  "pipeline_version": "st-rvd-b2-1.0.0",
+  "runner_version": "st-rvd-b2-1.0.0",
+  "baseline_id": "ST-OFFLINE-v1.0-20261229",
+  "baseline_spec_sha256_prefix": "3ae3844e494c8df5",
+  "python_requires": ">=3.10",
+  "dependencies": [],
+  "concurrency": 1,
+  "max_budget_cap_calls": 30
+}

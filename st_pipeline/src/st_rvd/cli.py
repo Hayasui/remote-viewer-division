@@ -1,4 +1,4 @@
-"""ST 首期 B2 统一命令行入口（离线）：plan / dry-plan / verify-bundle / ingest / rebuild-db / validate-candidates / export。
+"""ST 首期统一命令行入口（离线）：plan / dry-plan / verify-bundle / ingest / rebuild-db / validate-candidates / export / export-bootstrap(B3)。
 
 运行方式（仓库根目录）：
     $env:PYTHONPATH = "st_pipeline/src"
@@ -7,7 +7,7 @@
 约定：
 - 成功退出码 0；验包失败、候选核验失败、预算/授权硬闸拒绝、残月 cutoff 拒单、禁用工具硬拦或 strict 哨兵失败退出码 2。
 - 结构化结果 JSON 打印到 stdout（`verify-bundle` / `ingest` 失败时 stdout 给出完整原因）；未预期参数/策略异常在 stderr 输出 JSON 错误并退出 2。
-- `export-bootstrap` 属 B3 范围，本模块不提供。
+- `export-bootstrap`（B3 自举导出衔接）生成 `work_order_<run_id>.json`、`bootstrap_<run_id>.md` 与 `cloud_runner_v<ver>.zip`，全程离线。
 - 全程离线：不访问网络、不调用 ST MCP、不读取凭据；DB 只读导出由 `exporter` 负责。
 """
 
@@ -716,6 +716,51 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# B3 自举导出衔接（不改动上方 B2 子命令实现）
+# ---------------------------------------------------------------------------
+
+
+def cmd_export_bootstrap(args: argparse.Namespace) -> int:
+    """导出单文本自举 `bootstrap_<run_id>.md`、工单 JSON 与 `cloud_runner_v<ver>.zip`（离线，不联网）。"""
+    if args.work_order:
+        wo = _load_json_file(args.work_order)
+        if not isinstance(wo, dict):
+            raise ValueError("--work-order must point to a JSON object work order")
+    else:
+        if not args.stage or not args.batch_id:
+            raise ValueError("plan-mode export-bootstrap requires --stage and --batch-id (or pass --work-order)")
+        tasks, pol = _generate_tasks_from_args(args)
+        if not tasks:
+            raise ValueError("no tasks generated for work order (all skipped or missing required inputs)")
+        run_id_base = args.run_id or f"{args.batch_id}_{args.stage.lower()}_001"
+        wo = planner.build_work_order(
+            batch_id=args.batch_id,
+            run_id=run_id_base,
+            stage=args.stage,
+            tasks=tasks,
+            policy=pol,
+            run_date=args.run_date,
+            cutoff_date=pol["cutoff_date"],
+            authorization_ref=args.authorization_ref,
+            authorized_call_cap=args.authorized_call_cap,
+            spent_calls=args.spent_calls,
+            budget_cap_calls=args.budget_cap_calls,
+            created_at_utc=args.created_at_utc,
+        )
+
+    res = planner.export_bootstrap_package(
+        wo,
+        args.out_dir,
+        project_id=args.project_id,
+        cloud_runner_dir=args.cloud_runner_dir,
+        include_runner_zip=not args.no_runner_zip,
+        persistent_root=args.persistent_root,
+    )
+    _print_json(res)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 参数解析器
 # ---------------------------------------------------------------------------
 
@@ -842,6 +887,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ex.add_argument("--strict-sentinel", action="store_true", default=False, help="离线严格哨兵模式：与基准绝对差非 0.00 或缺失即退出 2")
     p_ex.add_argument("--generated-at-utc", default=None)
     p_ex.set_defaults(func=cmd_export)
+
+    p_eb = sub.add_parser("export-bootstrap", help="B3 自举导出：生成 bootstrap_<run_id>.md、work_order_<run_id>.json 与 cloud_runner_v<ver>.zip")
+    p_eb.add_argument("--work-order", default=None, help="已用 plan 生成的工单 JSON（给出后优先于 plan 参数）")
+    p_eb.add_argument("--out-dir", "--output-dir", dest="out_dir", required=True)
+    p_eb.add_argument("--project-id", default=None, help="云端项目 ID（写入默认持久目录路径说明）")
+    p_eb.add_argument("--cloud-runner-dir", default=None, help="覆盖 cloud_runner 源目录（默认 st_pipeline/cloud_runner）")
+    p_eb.add_argument("--persistent-root", default=planner.B3_BOOTSTRAP_PERSISTENT_ROOT)
+    p_eb.add_argument("--no-runner-zip", action="store_true", default=False)
+    p_eb.add_argument("--created-at-utc", default=None)
+    _add_plan_common_args(p_eb)
+    for _act in p_eb._actions:
+        if _act.dest in ("stage", "batch_id"):
+            _act.required = False
+    p_eb.set_defaults(func=cmd_export_bootstrap)
 
     return parser
 
