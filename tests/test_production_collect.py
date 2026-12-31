@@ -2335,6 +2335,32 @@ class AuthProtocolTests(BatchCase):
             self.assertTrue(stop.is_set())
             self.assertIsNone(diag["tag_count"])
 
+    def test_secret_guard_matches_case_and_percent_encoded_echoes(self):
+        # M5: steamLoginSecure containing %7C%7C must trip SECRET_GUARD on raw,
+        # unquoted '||' and lowercase '%7c%7c' echoes (case-insensitive runtime guard).
+        secret_value = "SYNTHETIC_STEAMLOGINSECURE_PIPE%7C%7CAbCdEf123456"
+        creds = {"steamLoginSecure": secret_value}
+        forms = C.value_forms(secret_value)
+        unquoted = "SYNTHETIC_STEAMLOGINSECURE_PIPE||AbCdEf123456"
+        lower_pct = "SYNTHETIC_STEAMLOGINSECURE_PIPE%7c%7cAbCdEf123456"
+        self.assertIn(unquoted, forms)
+        self.assertIn(secret_value, forms)
+        self.assertNotEqual(unquoted, secret_value)
+        for label, echoed in (("raw", secret_value), ("unquoted", unquoted),
+                              ("lower_pct", lower_pct), ("mixed_case", lower_pct.upper())):
+            with self.subTest(form=label):
+                body = auth_html_wire(900042, extra=f"<!-- {echoed} -->")
+                r = C.classify_auth_response(900042, 200, {}, body, creds=creds)
+                self.assertEqual(r["error"], "SECRET_GUARD")
+                self.assertIsNone(r["body_out"])
+                self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+                self.assertNotIn(echoed, P.packed(r).decode("utf-8"))
+        # Negative control: sessionid / g_sessionID strings do not trip runtime guard.
+        ok_body = auth_html_wire(900042, extra=f"<!-- {SYNTH_SESSION_COOKIE} {SYNTH_G_SESSION} -->")
+        r_ok = C.classify_auth_response(900042, 200, {}, ok_body, creds=creds)
+        self.assertIsNone(r_ok["error"])
+        self.assertIsNotNone(r_ok["body_out"])
+
 
 class AuthCredentialStoreTests(unittest.TestCase):
     """Offline DPAPI CurrentUser + ACL tests using SYNTHETIC cookies in system temp.
@@ -2477,6 +2503,254 @@ class AuthCredentialStoreTests(unittest.TestCase):
         leaks = C.scan_secret_leaks([d], self.cookies)
         self.assertEqual({Path(x).name for x in leaks},
                          {"leak1.json", "leak2.txt", "keyfrag.txt"})
+
+    def test_dpapi_long_payload_stress_gc_and_buffer_zeroization(self):
+        # B1: 4 KiB-class payloads, heap churn on create_string_buffer allocations
+        # and gc.collect() must never corrupt round-trips (no dangling ctypes ptr).
+        import ctypes
+        import gc
+        seed = b"SYNTHETIC_STEAMLOGINSECURE_STRESS_0123456789abcdef%7C%7C"
+        for size in (4096, 4104, 16384):
+            payload = (seed * (size // len(seed) + 1))[:size]
+            for rnd in range(20):
+                churn_before = [ctypes.create_string_buffer(b"\x11" * 4096)
+                                for _ in range(64)]
+                gc.collect()
+                ct = C.dpapi_protect(payload)
+                self.assertIsInstance(ct, bytes)
+                self.assertNotIn(payload[:64], ct)
+                churn_mid = [ctypes.create_string_buffer(b"\x22" * 8192)
+                             for _ in range(64)]
+                del churn_before
+                gc.collect()
+                back = C.dpapi_unprotect(ct)
+                del churn_mid
+                gc.collect()
+                self.assertEqual(back, payload, f"roundtrip drift size={size} rnd={rnd}")
+                self.assertEqual(len(back), size)
+                ct2 = C.dpapi_protect(back)
+                back2 = C.dpapi_unprotect(ct2)
+                self.assertEqual(back2, payload)
+
+        # Verify both input buffer and native output buffer are memset before LocalFree.
+        payload4k = (seed * 200)[:4096]
+        ct_probe = C.dpapi_protect(payload4k)
+        real_memset = ctypes.memset
+        wiped_sizes = []
+
+        def spy_memset(addr, value, count):
+            wiped_sizes.append(count)
+            return real_memset(addr, value, count)
+
+        with patch.object(ctypes, "memset", spy_memset):
+            ct_p = C.dpapi_protect(payload4k)
+        self.assertEqual(wiped_sizes, [len(payload4k) + 1, len(ct_p)])
+
+        wiped_sizes.clear()
+        with patch.object(ctypes, "memset", spy_memset):
+            pt_u = C.dpapi_unprotect(ct_p)
+        self.assertEqual(pt_u, payload4k)
+        self.assertEqual(wiped_sizes, [len(ct_p) + 1, len(payload4k)])
+
+    def test_cred_check_transport_errors_still_write_audit_once_per_import(self):
+        # B3: transport=None (patched HTTPSConnection, zero real sockets) and
+        # injected transport raising errors must still append exactly 1 audit row
+        # and consume the once-per-import quota (second call AUTH_CHECK_ALREADY_USED).
+        import http.client as hc
+        import socket
+
+        def make_conn_cls(exc, where, calls):
+            class FakeConn:
+                def __init__(self, host, port=None, context=None, timeout=None):
+                    calls.append("init")
+
+                def set_debuglevel(self, level):
+                    pass
+
+                def request(self, method, path, headers=None):
+                    calls.append("request")
+                    if where == "request":
+                        raise exc
+
+                def getresponse(self):
+                    calls.append("getresponse")
+                    if where == "getresponse":
+                        raise exc
+
+                def close(self):
+                    calls.append("close")
+            return FakeConn
+
+        cases = [
+            ("timeout_req", TimeoutError("simulated timeout"), "request", "TIMEOUT"),
+            ("timeout_resp", socket.timeout("simulated socket timeout"), "getresponse", "TIMEOUT"),
+            ("tls_err", C.ssl.SSLError("simulated tls failure"), "getresponse", "TLS"),
+            ("tls_cert", C.ssl.SSLCertVerificationError("simulated cert failure"), "request", "TLS"),
+            ("http_exc", hc.RemoteDisconnected("simulated remote disconnect"), "getresponse", "TRANSPORT"),
+            ("os_reset", ConnectionResetError("simulated reset"), "request", "TRANSPORT"),
+            ("invalid_cred", P.Invalid("CREDENTIAL"), "request", "CREDENTIAL"),
+            ("invalid_unknown", P.Invalid("NOT_A_KNOWN_AUTH_CODE"), "request", "INTERNAL"),
+        ]
+        for idx, (name, exc, where, expected_err) in enumerate(cases):
+            with self.subTest(case=name):
+                sub = self.root / f"b3_{name}"
+                c_path = sub / "cred.dpapi"
+                C.cred_import(self.cookies, c_path, now=1700000000.0 + idx)
+                audit_file = sub / C.CRED_AUDIT_FILENAME
+                self.assertFalse(audit_file.exists())
+                conn_calls = []
+                conn_cls = make_conn_cls(exc, where, conn_calls)
+                with patch.object(C.http.client, "HTTPSConnection", conn_cls), \
+                        patch.object(C.time, "sleep", return_value=None):
+                    res = C.cred_check(c_path, check_appid=900101 + idx,
+                                       allow_network=True, auth_ticket="SYNTHETIC_TICKET_B3",
+                                       transport=None)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["error"], expected_err)
+                    self.assertEqual(res["requests_sent"], 1)
+                    self.assertIsNone(res["http"])
+                    lines = audit_file.read_bytes().splitlines()
+                    self.assertEqual(len(lines), 1)  # audit ledger grew by exactly 1
+                    rec = json.loads(lines[0].decode("utf-8"))
+                    self.assertEqual(lines[0], P.packed(rec))
+                    self.assertEqual(rec["import_id"], res["import_id"])
+                    self.assertEqual((rec["ok"], rec["error"], rec["requests_sent"]),
+                                     (False, expected_err, 1))
+                    init_count = conn_calls.count("init")
+                    self.assertEqual(init_count, 1)
+                    # Same import_id second check blocked BEFORE any transport call.
+                    self.assertInvalid(
+                        "AUTH_CHECK_ALREADY_USED", C.cred_check, c_path,
+                        check_appid=900101 + idx, allow_network=True,
+                        auth_ticket="SYNTHETIC_TICKET_B3_RETRY", transport=None)
+                    self.assertEqual(conn_calls.count("init"), init_count)
+                    self.assertEqual(len(audit_file.read_bytes().splitlines()), 1)
+                self.assertEqual(C.scan_secret_leaks([audit_file], self.cookies), [])
+
+        # Injected transport callables raising exceptions also record exactly once.
+        for idx2, (name, exc, expected_err) in enumerate((
+                ("inj_timeout", TimeoutError("injected timeout"), "TIMEOUT"),
+                ("inj_tls", C.ssl.SSLError("injected tls"), "TLS"))):
+            with self.subTest(case=name):
+                sub = self.root / f"b3_{name}"
+                c_path = sub / "cred.dpapi"
+                C.cred_import(self.cookies, c_path, now=1700001000.0 + idx2)
+                t_calls = []
+
+                def raising_transport(job, headers, _e=exc):
+                    t_calls.append(job["appid"])
+                    raise _e
+
+                res = C.cred_check(c_path, check_appid=900201 + idx2,
+                                   allow_network=True, auth_ticket="SYNTHETIC_TICKET_B3T",
+                                   transport=raising_transport)
+                self.assertEqual((res["ok"], res["error"], res["requests_sent"]),
+                                 (False, expected_err, 1))
+                self.assertEqual(t_calls, [900201 + idx2])
+                self.assertEqual(len((sub / C.CRED_AUDIT_FILENAME).read_bytes().splitlines()), 1)
+                self.assertInvalid(
+                    "AUTH_CHECK_ALREADY_USED", C.cred_check, c_path,
+                    check_appid=900201 + idx2, allow_network=True,
+                    auth_ticket="SYNTHETIC_TICKET_B3T", transport=raising_transport)
+                self.assertEqual(t_calls, [900201 + idx2])
+
+    def test_credential_cli_strict_subcommand_flag_allowlists(self):
+        # M3: unknown flags, cross-subcommand flags or typo'd flags must raise
+        # Invalid("COMMAND") / CLI exit 2 without touching target/default files.
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+
+        victim = self.root / "victim_cred.dpapi"
+        victim_bytes = b"SYNTHETIC_SENTINEL_BYTES_NOT_A_REAL_CREDENTIAL"
+        victim.write_bytes(victim_bytes)
+        other = self.root / "other_cred.dpapi"
+        other.write_bytes(b"SYNTHETIC_OTHER_SENTINEL_BYTES")
+
+        bad_argv = [
+            ["clear", "--ptha", str(victim)],
+            ["clear", "--path", str(victim), "--ptha", str(other)],
+            ["clear", "--allow-network", "--path", str(victim)],
+            ["clear", "--overwrite", "--path", str(victim)],
+            ["status", "--replace"],
+            ["status", "--input", str(other)],
+            ["status", "--allow-network"],
+            ["import", "--relpace"],
+            ["import", "--appid", "900301"],
+            ["import", "--allow-network", "--stdin"],
+            ["import", "--input"],
+            ["check", "--ptha", str(victim)],
+            ["check", "--input", str(other)],
+            ["check", "--path", str(victim)],  # missing --appid
+            ["check", "--appid", "not_an_int"],
+            ["check", "--appid", "--allow-network"],
+            ["clear", "extra_positional"],
+            ["clear", "--path"],
+            ["unknown_subcmd", "--path", str(victim)],
+        ]
+        with patch.object(C, "cred_clear") as clear_mock, \
+                patch.object(C, "cred_import") as import_mock, \
+                patch.object(C, "cred_status") as status_mock, \
+                patch.object(C, "cred_check") as check_mock, \
+                patch.object(C, "default_cred_path", return_value=victim):
+            for argv in bad_argv:
+                with self.subTest(argv=argv):
+                    self.assertInvalid("COMMAND", C.credential_cli, argv)
+            clear_mock.assert_not_called()
+            import_mock.assert_not_called()
+            status_mock.assert_not_called()
+            check_mock.assert_not_called()
+
+        # Default path (no --path at all) is never touched when a typo flag is given.
+        self.assertEqual(victim.read_bytes(), victim_bytes)
+        self.assertEqual(other.read_bytes(), b"SYNTHETIC_OTHER_SENTINEL_BYTES")
+
+        # Valid per-subcommand flags still route to their handlers with right kwargs.
+        with patch.object(C, "cred_status", return_value={"present": False}) as status_mock:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = C.credential_cli(["status", "--path", str(victim)])
+            self.assertEqual(rc, 0)
+            status_mock.assert_called_once_with(Path(victim))
+        with patch.object(C, "cred_clear", return_value={"cleared": False}) as clear_mock:
+            with redirect_stdout(io.StringIO()):
+                rc = C.credential_cli(["clear", "--path", str(victim)])
+            self.assertEqual(rc, 0)
+            clear_mock.assert_called_once_with(Path(victim))
+        fake_stdin = SimpleNamespace(buffer=io.BytesIO(b"{}"))
+        with patch.object(C, "cred_import", return_value={"present": True}) as import_mock, \
+                patch.object(sys, "stdin", fake_stdin):
+            with redirect_stdout(io.StringIO()):
+                rc = C.credential_cli(["import", "--stdin", "--path", str(victim),
+                                      "--replace", "--delete-source"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(import_mock.call_args.kwargs,
+                             {"replace": True, "delete_source": True})
+        with patch.object(C, "cred_check", return_value={"ok": True}) as check_mock:
+            with redirect_stdout(io.StringIO()):
+                rc = C.credential_cli(["check", "--path", str(victim), "--appid", "900302",
+                                      "--allow-network", "--auth-ticket", "T1"])
+            self.assertEqual(rc, 0)
+            check_mock.assert_called_once_with(
+                Path(victim), check_appid=900302, allow_network=True, auth_ticket="T1")
+
+        # Real subprocess CLI: exit code 2, STOP COMMAND, target file untouched.
+        collect_py = Path(C.__file__).resolve()
+        sub_cases = [
+            ["clear", "--ptha", str(victim)],
+            ["clear", "--path", str(victim), "--ptha", str(other)],
+            ["import", "--relpace", "--input", str(other)],
+        ]
+        for sub_args in sub_cases:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(collect_py), "cred", *sub_args],
+                capture_output=True, text=True, encoding="utf-8", timeout=30)
+            self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+            self.assertEqual(proc.stdout.strip(), "STOP COMMAND")
+            self.assertNotIn(SYNTH_STEAM_COOKIE, proc.stdout + proc.stderr)
+        self.assertEqual(victim.read_bytes(), victim_bytes)
+        self.assertEqual(other.read_bytes(), b"SYNTHETIC_OTHER_SENTINEL_BYTES")
 
 
 if __name__ == "__main__":

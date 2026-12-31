@@ -1224,8 +1224,9 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
         return base
     # Runtime secret guard: ONLY steamLoginSecure value (zero tolerance). Normal
     # g_sessionID / sessionid strings in page markup are NOT blocked here.
-    s_forms = steam_secret_bytes(creds or {})
-    if s_forms and any(form in wire for form in s_forms):
+    # Case-insensitive on both sides so lowercase %7c%7c echoes also trip the guard.
+    s_forms = [f.lower() for f in steam_secret_bytes(creds or {})]
+    if s_forms and any(form in wire.lower() for form in s_forms):
         base["error"] = "SECRET_GUARD"
         return base
     if wb == 0:
@@ -1500,36 +1501,39 @@ def _dpapi_call(func_name, data):
     crypt32 = ctypes.windll.crypt32
     kernel32 = ctypes.windll.kernel32
     DataBlob = _dpapi_blob_cls()
-    in_blob = DataBlob(len(data), ctypes.cast(ctypes.create_string_buffer(bytes(data)),
-                                              ctypes.c_void_p))
+    in_buf = ctypes.create_string_buffer(bytes(data))
+    in_blob = DataBlob(len(data), ctypes.cast(in_buf, ctypes.c_void_p))
     entropy_buf = ctypes.create_string_buffer(DPAPI_ENTROPY)
     entropy_blob = DataBlob(len(DPAPI_ENTROPY), ctypes.cast(entropy_buf, ctypes.c_void_p))
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     kernel32.LocalFree.restype = ctypes.c_void_p
     desc_ptr = ctypes.c_void_p(None)
     out_blob = DataBlob()
-    if func_name == "CryptUnprotectData":
-        func = crypt32.CryptUnprotectData
-        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_void_p),
-                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
-                         w.DWORD, ctypes.POINTER(DataBlob)]
-        func.restype = w.BOOL
-        ok = func(ctypes.byref(in_blob), ctypes.byref(desc_ptr),
-                  ctypes.byref(entropy_blob), None, None, DPAPI_UI_FORBIDDEN,
-                  ctypes.byref(out_blob))
-    else:
-        func = crypt32.CryptProtectData
-        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p,
-                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
-                         w.DWORD, ctypes.POINTER(DataBlob)]
-        func.restype = w.BOOL
-        ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
-                  None, None, DPAPI_UI_FORBIDDEN, ctypes.byref(out_blob))
     try:
+        if func_name == "CryptUnprotectData":
+            func = crypt32.CryptUnprotectData
+            func.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_void_p),
+                             ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                             w.DWORD, ctypes.POINTER(DataBlob)]
+            func.restype = w.BOOL
+            ok = func(ctypes.byref(in_blob), ctypes.byref(desc_ptr),
+                      ctypes.byref(entropy_blob), None, None, DPAPI_UI_FORBIDDEN,
+                      ctypes.byref(out_blob))
+        else:
+            func = crypt32.CryptProtectData
+            func.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p,
+                             ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                             w.DWORD, ctypes.POINTER(DataBlob)]
+            func.restype = w.BOOL
+            ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
+                      None, None, DPAPI_UI_FORBIDDEN, ctypes.byref(out_blob))
         require(bool(ok) and out_blob.cbData > 0, "CRED_DPAPI")
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
+        ctypes.memset(in_buf, 0, len(in_buf))
         if out_blob.pbData:
+            if out_blob.cbData:
+                ctypes.memset(out_blob.pbData, 0, out_blob.cbData)
             kernel32.LocalFree(out_blob.pbData)
         if desc_ptr.value:
             kernel32.LocalFree(desc_ptr)
@@ -1784,28 +1788,40 @@ def cred_check(path=None, *, check_appid, allow_network=False, auth_ticket=None,
         host, req_path = endpoint("html", check_appid, "english")
         require(host == AUTH_STORE_HOST and req_path == f"/app/{check_appid}/?l=english",
                 "CREDENTIAL")
-        if transport is not None:
-            req_headers = auth_request_headers(cookies)
-            try:
-                resp = transport({"stage": "html", "appid": check_appid, "arg": "english"},
-                                 req_headers)
-            finally:
-                req_headers.clear()
-            status = resp.get("status") if isinstance(resp, dict) else None
-            rheaders = resp.get("headers") if isinstance(resp, dict) else None
-            rbody = resp.get("body") if isinstance(resp, dict) else None
-            t_error = resp.get("error") if isinstance(resp, dict) else "TRANSPORT"
-            out = classify_auth_response(check_appid, status, rheaders, rbody,
-                                         creds=cookies, transport_error=t_error)
-        else:
-            # Real one-shot GET (stage 4 only; never invoked during stage 2 tests).
-            r = get_once_auth({"stage": "html", "appid": check_appid, "arg": "english"},
-                              context(), None, creds=cookies)
-            out = classify_auth_response(check_appid, r["status"], r["headers"],
-                                         r["body"], creds=cookies,
-                                         expected_length=r["expected_length"],
-                                         truncated=r["truncated"],
-                                         transport_error=r["error"])
+        try:
+            if transport is not None:
+                req_headers = auth_request_headers(cookies)
+                try:
+                    resp = transport({"stage": "html", "appid": check_appid, "arg": "english"},
+                                     req_headers)
+                finally:
+                    req_headers.clear()
+                status = resp.get("status") if isinstance(resp, dict) else None
+                rheaders = resp.get("headers") if isinstance(resp, dict) else None
+                rbody = resp.get("body") if isinstance(resp, dict) else None
+                t_error = resp.get("error") if isinstance(resp, dict) else "TRANSPORT"
+                out = classify_auth_response(check_appid, status, rheaders, rbody,
+                                             creds=cookies, transport_error=t_error)
+            else:
+                # Real one-shot GET (stage 4 only; offline tests patch HTTPSConnection).
+                r = get_once_auth({"stage": "html", "appid": check_appid, "arg": "english"},
+                                  context(), None, creds=cookies)
+                out = classify_auth_response(check_appid, r["status"], r["headers"],
+                                             r["body"], creds=cookies,
+                                             expected_length=r["expected_length"],
+                                             truncated=r["truncated"],
+                                             transport_error=r["error"])
+        except Invalid as exc:
+            reason = exc.args[0] if exc.args and exc.args[0] in AUTH_ENUM_ERRORS else "INTERNAL"
+            out = classify_auth_response(check_appid, None, transport_error=reason)
+        except (ssl.SSLCertVerificationError, ssl.SSLError):
+            out = classify_auth_response(check_appid, None, transport_error="TLS")
+        except (socket.timeout, TimeoutError):
+            out = classify_auth_response(check_appid, None, transport_error="TIMEOUT")
+        except (http.client.HTTPException, OSError):
+            out = classify_auth_response(check_appid, None, transport_error="TRANSPORT")
+        except Exception:
+            out = classify_auth_response(check_appid, None, transport_error="INTERNAL")
         ok = out["error"] is None
         result = dict(checked_at=stamp, import_id=import_id, auth_ticket=auth_ticket.strip(),
                       http=out["http"], ok=ok, error=out["error"],
@@ -1881,31 +1897,43 @@ def credential_cli(argv):
     ``import`` takes ``--input <file.json>`` or ``--stdin`` (no plaintext temp
     file), ``--path``, ``--replace``, ``--delete-source``.
     ``check`` requires explicit ``--allow-network`` and ``--auth-ticket``.
+    Unknown flags or flags belonging to another subcommand fail with ``COMMAND``
+    (exit code 2) before touching any credential file.
     """
     args = list(argv)
     require(bool(args) and args[0] in ("import", "status", "clear", "check"), "COMMAND")
     cmd = args[0]
+    allowed_value_flags = {
+        "import": ("--input", "--path"),
+        "status": ("--path",),
+        "clear": ("--path",),
+        "check": ("--appid", "--auth-ticket", "--path"),
+    }[cmd]
+    bool_opt_names = {
+        "--replace": "replace",
+        "--delete-source": "delete_source",
+        "--stdin": "stdin",
+        "--allow-network": "allow_network",
+    }
+    allowed_bool_flags = {
+        "import": ("--replace", "--delete-source", "--stdin"),
+        "status": (),
+        "clear": (),
+        "check": ("--allow-network",),
+    }[cmd]
     opts = {"path": None, "replace": False, "delete_source": False, "check_acl": True}
-    positional = []
     i = 1
     while i < len(args):
         tok = args[i]
-        if tok in ("--replace", "--delete-source", "--stdin", "--allow-network"):
-            if tok == "--replace":
-                opts["replace"] = True
-            elif tok == "--delete-source":
-                opts["delete_source"] = True
-            elif tok == "--allow-network":
-                opts["allow_network"] = True
-            else:
-                opts["stdin"] = True
+        if tok in allowed_bool_flags:
+            opts[bool_opt_names[tok]] = True
             i += 1
             continue
-        require(tok.startswith("--") and i + 1 < len(args), "COMMAND")
+        require(tok in allowed_value_flags and i + 1 < len(args) and
+                not args[i + 1].startswith("--"), "COMMAND")
         key = tok[2:].replace("-", "_")
         opts[key] = args[i + 1]
         i += 2
-    require(not positional, "COMMAND")
     path = Path(opts["path"]) if opts.get("path") else None
     if cmd == "status":
         out = cred_status(path)
@@ -1929,7 +1957,10 @@ def credential_cli(argv):
         return 0
     # check
     require(opts.get("appid"), "COMMAND")
-    check_appid = int(opts["appid"])
+    try:
+        check_appid = int(opts["appid"])
+    except (TypeError, ValueError):
+        raise Invalid("COMMAND") from None
     out = cred_check(path, check_appid=check_appid,
                      allow_network=bool(opts.get("allow_network")),
                      auth_ticket=opts.get("auth_ticket"))

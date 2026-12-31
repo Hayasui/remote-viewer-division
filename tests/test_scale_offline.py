@@ -2956,53 +2956,70 @@ class SpecV2SampleTests(unittest.TestCase):
                     self.assertNotIn(b"g_sessionID", data)
                     self.assertNotIn(b"<html", data)
 
-        # Fixture B: response body echoes steamLoginSecure test value (raw and URL-encoded).
-        encoded_steam = urllib.parse.quote(self.creds["steamLoginSecure"], safe="")
-        for mode, echoed in (("raw", self.creds["steamLoginSecure"]),):
-            appids_b = [963101, 963102, 963103]
-            plan_b = self.make_plan_doc(f"auth-s6-b-{mode}", appids_b)
-            b_calls = []
+        # Fixture B: steamLoginSecure test value containing %7C%7C; three echo forms
+        # (raw, unquoted '||', lowercase '%7c%7c') must all trip SECRET_GUARD with zero leak.
+        steam_value_b = "SYNTHETIC_STEAMLOGINSECURE_S6%7C%7C0123456789abcdef"
+        creds_b = dict(self.creds, steamLoginSecure=steam_value_b)
+        secret_cookies_b = {
+            "steamLoginSecure": steam_value_b,
+            "sessionid": self.creds["sessionid"],
+            "g_sessionID": self.g_session,
+        }
+        unquoted_b = urllib.parse.unquote(steam_value_b)
+        self.assertIn("||", unquoted_b)
+        lower_pct_b = steam_value_b.replace("%7C%7C", "%7c%7c")
+        self.assertIn("%7c%7c", lower_pct_b)
+        b_cases = (("raw", steam_value_b, E1 + 7200.0),
+                   ("unquoted", unquoted_b, E1 + 10800.0),
+                   ("lower_pct", lower_pct_b, E1 + 14400.0))
+        for mode, echoed, start_b in b_cases:
+            with self.subTest(mode=mode):
+                appids_b = [963101, 963102, 963103]
+                plan_b = self.make_plan_doc(f"auth-s6-b-{mode}", appids_b)
+                b_calls = []
 
-            def respond_b(job):
-                b_calls.append(job["appid"])
-                if job["appid"] == appids_b[1]:
-                    return dict(status=200, headers={"Set-Cookie": f"steamLoginSecure={echoed}"},
-                                body=self.s1_page(job["appid"], extra=f"<!-- {echoed} -->"))
-                return dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS))
+                def respond_b(job):
+                    b_calls.append(job["appid"])
+                    if job["appid"] == appids_b[1]:
+                        return dict(status=200, headers={"Set-Cookie": f"steamLoginSecure={echoed}"},
+                                    body=self.s1_page(job["appid"], extra=f"<!-- {echoed} -->"))
+                    return dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS))
 
-            outcome_b, _, folder_b, reader_b = self.run_b02(
-                plan_b, E1 + 7200.0 if mode == "raw" else E1 + 10800.0,
-                respond_b, label=f"s6_b_{mode}")
-            self.assertEqual(outcome_b, "BLOCKED")  # immediate SECRET_GUARD stop
-            self.assertEqual(b_calls, appids_b[:2])  # third item never requested
-            self.assertEqual(len(reader_b.attempts), 2)
-            bad_row = reader_b.attempts[1]
-            self.assertEqual(bad_row["error"], "SECRET_GUARD")
-            self.assertEqual(bad_row["try_no"], 1)
-            self.assertIsNone(bad_row["artifact"])
-            self.assertIsNone(bad_row["bytes"])
-            self.assertIsNone(bad_row["sha256"])
-            # Zero raw payload on disk: only item 1's projection exists under raw/.
-            self.assertEqual(sorted(p.name for p in (folder_b / "raw").iterdir()),
-                             ["000001.body"])
-            self.assertEqual(sorted(p for p in reader_b.records if p.startswith("raw/")),
-                             ["raw/000001.body"])
-            # Zero secret value or cookie key fragment in any file/member/log/summary.
-            for target in (folder_b, reader_b.path):
-                self.assertEqual(C.scan_secret_leaks([target], secret_cookies), [],
-                                 f"secret leaked to {target}")
-            self.assertNotIn(echoed.encode(), (folder_b / "ledger.sqlite").read_bytes())
-            self.assertNotIn(self.creds["steamLoginSecure"].encode(),
-                             (folder_b / "ledger.sqlite").read_bytes())
-            db = L.connect(folder_b, readonly=True)
-            try:
-                status_txt = P.packed(L.status(db)).decode("utf-8")
-            finally:
-                db.close()
-            self.assertNotIn(self.creds["steamLoginSecure"], status_txt)
-            self.assertNotIn("steamLoginSecure", P.packed(reader_b.auth_diag).decode())
-            self.assertNotIn(self.creds["steamLoginSecure"],
-                             P.packed(reader_b.attempts).decode())
+                outcome_b, _, folder_b, reader_b = self.run_b02(
+                    plan_b, start_b, respond_b, creds=creds_b, label=f"s6_b_{mode}")
+                self.assertEqual(outcome_b, "BLOCKED")  # immediate SECRET_GUARD stop
+                self.assertEqual(b_calls, appids_b[:2])  # third item never requested
+                self.assertEqual(len(reader_b.attempts), 2)
+                bad_row = reader_b.attempts[1]
+                self.assertEqual(bad_row["error"], "SECRET_GUARD")
+                self.assertEqual(bad_row["try_no"], 1)
+                self.assertIsNone(bad_row["artifact"])
+                self.assertIsNone(bad_row["bytes"])
+                self.assertIsNone(bad_row["sha256"])
+                # Zero raw payload on disk: only item 1's projection exists under raw/.
+                self.assertEqual(sorted(p.name for p in (folder_b / "raw").iterdir()),
+                                 ["000001.body"])
+                self.assertEqual(sorted(p for p in reader_b.records if p.startswith("raw/")),
+                                 ["raw/000001.body"])
+                # Zero secret value (any case/encoding form) or key fragment in ledger/zip.
+                for target in (folder_b, reader_b.path):
+                    self.assertEqual(C.scan_secret_leaks([target], secret_cookies_b), [],
+                                     f"secret leaked to {target}")
+                echoed_lower_b = echoed.lower().encode("utf-8")
+                for f in folder_b.rglob("*"):
+                    if f.is_file():
+                        self.assertNotIn(echoed_lower_b, f.read_bytes().lower(), str(f))
+                self.assertNotIn(steam_value_b.lower().encode("utf-8"),
+                                 (folder_b / "ledger.sqlite").read_bytes().lower())
+                db = L.connect(folder_b, readonly=True)
+                try:
+                    status_txt = P.packed(L.status(db)).decode("utf-8").lower()
+                finally:
+                    db.close()
+                self.assertNotIn(steam_value_b.lower(), status_txt)
+                self.assertNotIn(unquoted_b.lower(), status_txt)
+                self.assertNotIn("steamLoginSecure", P.packed(reader_b.auth_diag).decode())
+                self.assertNotIn(steam_value_b, P.packed(reader_b.attempts).decode())
 
         # Decoded / encoded variant of steamLoginSecure also trips SECRET_GUARD.
         creds_pct = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_100%2F99ZZ"}
