@@ -2388,7 +2388,7 @@ class AuthCredentialStoreTests(unittest.TestCase):
         self.assertInvalid("CREDENTIAL", C.cred_import,
                            {"steamLoginSecure": "short"}, self.cred_path)
         self.assertInvalid("CREDENTIAL", C.cred_import,
-                           {"steamLoginSecure": "bad;value_1234567890"}, self.cred_path)
+                           {"steamLoginSecure": "SYNTHETIC_bad;value_1234567890"}, self.cred_path)
         # Clear wipes and removes; second clear idempotent.
         res = C.cred_clear(self.cred_path)
         self.assertTrue(res["cleared"])
