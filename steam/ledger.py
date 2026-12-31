@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import PROTOCOL, RUN
+from . import PROTOCOL, PROTOCOL_AUTH, ALLOWED_PROTOCOLS, RUN
 from .batch import SEQ_WIDTH
 from .protocol import Invalid, LANGS, admission, catalog_page, digest, packed, require
 
@@ -54,6 +54,25 @@ BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL")
 # never trigger BLOCKED. Only consecutive item anomalies trip the item breaker.
 ITEM_ERRORS = ("HTTP_302", "HTTP_404", "DETAIL_UNAVAILABLE")
 ITEM_BREAKER_CONSECUTIVE = 8
+# rv-s1-b0.2 (spec v2 section 6): frozen three-tier error classification.
+# Tier 1: batch stop (BLOCKED, 0 retries); also http in (401, 403, 429).
+AUTH_BLOCK_ERRORS = ("CHALLENGE", "SECRET_GUARD", "TLS", "CREDENTIAL", "INTERNAL",
+                     "LOGIN_REDIRECT", "AGECHECK_302")
+AUTH_STOP_ERROR_CODES = ("HTTP_401", "HTTP_403", "HTTP_429") + AUTH_BLOCK_ERRORS
+# Tier 2: per-item terminal gap (failed on try_no=1, 0 retries, excluded from the
+# 3-error system streak, covered by the item breaker, permanently excluded from
+# later retry plans by default).
+AUTH_ITEM_ERRORS = ("SITE_ERROR", "REDIRECT_OTHER", "HTTP_404")
+# Tier 3: retryable once per batch, 3 consecutive system errors stop as CHECK.
+AUTH_RETRY_ERRORS = ("TIMEOUT", "TRANSPORT", "HTML_INCOMPLETE", "HTML_LANGUAGE",
+                     "HTML_ID", "TAGS_UNKNOWN", "BAD_HTML", "EMPTY", "BODY_LENGTH",
+                     "ENCODING")
+AUTH_REDIRECT_CLASSES = frozenset(
+    ("login", "agecheck", "store_home", "same_app_slug", "other"))
+AUTH_DIAG_FIELDS = frozenset((
+    "seq", "appid", "http", "error", "wire_bytes", "wire_sha", "redirect_class",
+    "html_lang", "has_canonical_app", "has_site_error_marker",
+    "has_challenge_marker", "tag_count"))
 PLAN_FILE = "plan.json"
 TARGET_TOKENS = {
     "review:all": ("review", "all"),
@@ -169,6 +188,68 @@ def is_v2(db):
     return bool(flag)
 
 
+def item_errors_for(protocol):
+    """Item-anomaly error tuple for a ledger protocol (b0.1 unchanged)."""
+    require(protocol in ALLOWED_PROTOCOLS, "PROTOCOL")
+    return ITEM_ERRORS if protocol == PROTOCOL else AUTH_ITEM_ERRORS
+
+
+def is_block(protocol, http, error):
+    """True when (http, error) is a tier-1 BLOCKED signal for ``protocol``."""
+    require(protocol in ALLOWED_PROTOCOLS, "PROTOCOL")
+    if http in (401, 403, 429):
+        return True
+    if protocol == PROTOCOL:
+        return error in BLOCK_ERRORS
+    return error in AUTH_STOP_ERROR_CODES
+
+
+def validate_auth_diag(diag):
+    """Enforce the closed diagnostic whitelist (no HTML, headers, URLs or cookies)."""
+    require(isinstance(diag, dict) and set(diag) == AUTH_DIAG_FIELDS, "AUTH_DIAG")
+    require(type(diag["seq"]) is int and diag["seq"] >= 1, "AUTH_DIAG")
+    require(type(diag["appid"]) is int and diag["appid"] > 0, "AUTH_DIAG")
+    require(diag["http"] is None or (type(diag["http"]) is int and
+                                     100 <= diag["http"] <= 599), "AUTH_DIAG")
+    require(diag["error"] is None or (type(diag["error"]) is str and
+            len(diag["error"]) <= 40), "AUTH_DIAG")
+    require(diag["wire_bytes"] is None or (type(diag["wire_bytes"]) is int and
+            diag["wire_bytes"] >= 0), "AUTH_DIAG")
+    wb, ws = diag["wire_bytes"], diag["wire_sha"]
+    require((wb is None and ws is None) or
+            (wb is not None and isinstance(ws, str) and len(ws) == 64 and
+             all(ch in "0123456789abcdef" for ch in ws)), "AUTH_DIAG")
+    rc = diag["redirect_class"]
+    require(rc is None or (type(rc) is str and rc in AUTH_REDIRECT_CLASSES),
+            "AUTH_DIAG")
+    lang = diag["html_lang"]
+    require(lang is None or (type(lang) is str and 0 < len(lang) <= 64 and
+            all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in lang)),
+            "AUTH_DIAG")
+    for key in ("has_canonical_app", "has_site_error_marker", "has_challenge_marker"):
+        require(type(diag[key]) is bool, "AUTH_DIAG")
+    tc = diag["tag_count"]
+    require(tc is None or (type(tc) is int and 1 <= tc <= 20), "AUTH_DIAG")
+    # Failures and unknowns never record tag_count as zero; only clean 200
+    # successes carry a positive tag_count.
+    require((diag["error"] is None) == (diag["http"] == 200 and tc is not None),
+            "AUTH_DIAG")
+    require(rc is None or (diag["http"] is not None and
+                           300 <= diag["http"] < 400), "AUTH_DIAG")
+    return True
+
+
+def default_auth_diag(row, seq=None, appid=None):
+    """Whitelist-only fallback diagnostic row built from an attempt/trace row."""
+    return dict(
+        seq=row["seq"] if seq is None else seq,
+        appid=row["appid"] if appid is None else appid,
+        http=row["http"], error=row["error"], wire_bytes=row["wire_bytes"],
+        wire_sha=row["wire_sha"], redirect_class=None, html_lang=None,
+        has_canonical_app=False, has_site_error_marker=False,
+        has_challenge_marker=False, tag_count=None)
+
+
 def connect(folder=AREA, *, readonly=False):
     folder = Path(folder)
     uri = (folder / "ledger.sqlite").resolve().as_uri()
@@ -210,6 +291,8 @@ def _populate(folder, now, mono, config, window_s, plan_items, plan_bytes):
             "PLAN_MISMATCH")
     (folder / "raw").mkdir()
     (folder / "events").mkdir()
+    if config is not None and config.protocol == PROTOCOL_AUTH:
+        (folder / "diag").mkdir()
     (folder / "lock").write_bytes(b"0")
     db = sqlite3.connect(folder / "ledger.sqlite", factory=Ledger)
     db.row_factory = sqlite3.Row
@@ -242,8 +325,8 @@ def _populate(folder, now, mono, config, window_s, plan_items, plan_bytes):
                              reserve_s,concurrency,review_min_gap_s,store_min_gap_s,seq_width,
                              fetch_catalog,include_anchors,pending)
                              VALUES(1,?,?,?,?,?,?,'NEW',?,?,?,?,?,?,?,?,?,?,?,?,0)""",
-                           (config.batch_id, PROTOCOL, now, mono, now + effective, now,
-                            config.config_json, config.config_sha256, config.mode,
+                            (config.batch_id, config.protocol, now, mono, now + effective, now,
+                             config.config_json, config.config_sha256, config.mode,
                             config.max_calls, effective, config.reserve_seconds,
                             config.concurrency, config.review_min_gap_s,
                             config.store_min_gap_s, SEQ_WIDTH, int(config.fetch_catalog),
@@ -281,7 +364,7 @@ def exclusive(folder):
 def head(db):
     row = db.execute("SELECT * FROM control WHERE singleton=1").fetchone()
     if is_v2(db):
-        require(row is not None and row["protocol"] == PROTOCOL and
+        require(row is not None and row["protocol"] in ALLOWED_PROTOCOLS and
                 row["window_s"] is not None and row["window_s"] > 0 and
                 row["deadline"] == row["started"] + row["window_s"], "LEDGER_VERSION")
         text = row["config_json"]
@@ -292,6 +375,7 @@ def head(db):
         except (ValueError, TypeError):
             raise Invalid("CONFIG_TAMPER") from None
         require(isinstance(body, dict) and body.get("batch_id") == row["run"] and
+                body.get("protocol", PROTOCOL) == row["protocol"] and
                 body.get("mode") == row["mode"] and
                 body.get("max_calls") == row["max_calls"] and
                 body.get("concurrency") == row["concurrency"] and
@@ -856,6 +940,19 @@ def save(folder, ev, body=None, width=4):
     persist(Path(folder) / f"events/{seq:0{width}d}.json", packed(ev))
 
 
+def save_auth_diag(folder, seq, diag, width=4, exist_ok=False):
+    """Write-once per-attempt b0.2 diagnostic JSON under ``diag/`` (whitelist only)."""
+    validate_auth_diag(diag)
+    require(diag["seq"] == seq, "AUTH_DIAG")
+    target = Path(folder) / "diag" / f"{seq:0{width}d}.json"
+    if exist_ok and target.exists():
+        existing = json.loads(target.read_bytes())
+        require(existing == diag, "AUTH_DIAG")
+        return
+    require(target.parent.is_dir() and not target.parent.is_symlink(), "AUTH_DIAG")
+    persist(target, packed(diag))
+
+
 def finish(db, folder, ev):
     """Commit attempt, state and new downstream jobs as one transaction."""
     with db:
@@ -870,6 +967,7 @@ def finish(db, folder, ev):
             # an in-flight inversion as a zero-length CLOCK_INVERSION error record; any
             # other inverted event is refused here before anything is written.
             control = head(db)
+            item_errs = item_errors_for(control["protocol"])
             require(type(ev["finished"]) in (int, float) and
                     ev["finished"] >= row["started"] and
                     ev["finished"] >= control["started"], "TIME_ORDER")
@@ -885,7 +983,7 @@ def finish(db, folder, ev):
             advance(db, folder, job, ev["result"])
         else:
             v2 = is_v2(db)
-            if v2 and job["stage"] != "catalog" and ev["error"] in ITEM_ERRORS:
+            if v2 and job["stage"] != "catalog" and ev["error"] in item_errs:
                 # F6b: a single-item anomaly is final on its first attempt. No second
                 # automatic retry, no wait/due and no pending increment.
                 db.execute("UPDATE jobs SET state='failed',due=? WHERE id=?",
@@ -911,9 +1009,12 @@ def halt_reason(db):
         if len(recent) == 3 and all(row["error"] for row in recent):
             return "CHECK"
         return None
+    protocol = head(db)["protocol"]
+    item_errs = item_errors_for(protocol)
+    block_codes = (BLOCK_ERRORS if protocol == PROTOCOL else AUTH_STOP_ERROR_CODES)
     blocked = db.execute(f"""SELECT 1 FROM trace WHERE finished IS NOT NULL AND
-        (http IN (401,403,429) OR error IN ({','.join('?' * len(BLOCK_ERRORS))}))
-        LIMIT 1""", BLOCK_ERRORS).fetchone()
+        (http IN (401,403,429) OR error IN ({','.join('?' * len(block_codes))}))
+        LIMIT 1""", block_codes).fetchone()
     if blocked:
         return "BLOCKED"
     # S5-04: an in-flight completion stamped earlier than its own start is an abnormal
@@ -929,11 +1030,11 @@ def halt_reason(db):
         return "CHECK"
     # F1 + F6b: the 3-error system streak ignores local INTERRUPTED settlements (F1) and
     # single-item anomalies (F6b). A success still breaks the streak.
-    marks = ",".join("?" * len(ITEM_ERRORS))
+    marks = ",".join("?" * len(item_errs))
     recent = db.execute(f"""SELECT error FROM trace WHERE finished IS NOT NULL
         AND coalesce(error,'') != 'INTERRUPTED'
         AND NOT (stage != 'catalog' AND coalesce(error,'') IN ({marks}))
-        ORDER BY finished DESC, seq DESC LIMIT 3""", ITEM_ERRORS).fetchall()
+        ORDER BY finished DESC, seq DESC LIMIT 3""", item_errs).fetchall()
     if len(recent) == 3 and all(row["error"] for row in recent):
         return "CHECK"
     # F6b item breaker: consecutive single-item anomalies in completion order. Any
@@ -942,7 +1043,7 @@ def halt_reason(db):
         AND coalesce(error,'') != 'INTERRUPTED'
         ORDER BY finished DESC, seq DESC LIMIT ?""", (ITEM_BREAKER_CONSECUTIVE,)).fetchall()
     if len(tail) == ITEM_BREAKER_CONSECUTIVE and all(
-            row["stage"] != "catalog" and row["error"] in ITEM_ERRORS for row in tail):
+            row["stage"] != "catalog" and row["error"] in item_errs for row in tail):
         return "CHECK"
     return None
 
@@ -970,7 +1071,8 @@ def _restore_v2(db, folder, now):
             require(ev["seq"] == r["seq"], "EVENT_ORDER")
             if not ev.get("error"):
                 body = read_body(folder, ev, width)
-                result, _ = decode(r["stage"], r["appid"], r["arg"], body, ev["finished"])
+                result, _ = decode(r["stage"], r["appid"], r["arg"], body, ev["finished"],
+                                   protocol=c["protocol"])
                 require(result == ev["result"], "ORPHAN_CONFLICT")
         else:
             # F4: local settlement of an unsaved in-flight attempt is clamped into the
@@ -981,6 +1083,12 @@ def _restore_v2(db, folder, now):
             ev = event(r["seq"], settled, error="INTERRUPTED")
             save(folder, ev, width=width)
         finish(db, folder, ev)
+    if c["protocol"] == PROTOCOL_AUTH:
+        for r in db.execute("SELECT * FROM trace ORDER BY seq").fetchall():
+            dpath = Path(folder) / "diag" / f"{r['seq']:0{width}d}.json"
+            if not dpath.is_file():
+                save_auth_diag(folder, r["seq"], default_auth_diag(r), width=width,
+                               exist_ok=True)
 
 
 def restore(db, folder, now):

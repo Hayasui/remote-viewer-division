@@ -1767,5 +1767,314 @@ class Stage5OfflinePatchTests(unittest.TestCase):
         self.assertIsNone(me["non_302_item_failure_ratio"])
 
 
+def auth_retry_plan(batch_id, appids):
+    items = [dict(ordinal=n, appid=int(appid), cohort="retry_gap", force_full=0,
+                  target_stages=["html"])
+             for n, appid in enumerate(appids, 1)]
+    doc = dict(schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
+               batch_id=batch_id, protocol="rv-s1-b0.2", cohort="retry_gap",
+               counts={"retry_gap": len(items)}, items=items)
+    data = P.packed(doc)
+    return doc, data
+
+
+def auth_shard_config(folder_root, batch_id, appids, **overrides):
+    _, data = auth_retry_plan(batch_id, appids)
+    plan_path = Path(folder_root) / f"{batch_id}.plan.json"
+    plan_path.write_bytes(data)
+    base = dict(
+        batch_id=batch_id, mode="retry_gap", valid_from_utc="2020-01-01T00:00:00Z",
+        valid_until_utc="2035-01-01T00:00:00Z", max_calls=max(20, len(appids) * 3),
+        window_seconds=7200, reserve_seconds=45, concurrency=1, review_min_gap_s=2.6,
+        store_min_gap_s=2.6, interrupt_at=None, plan_path=str(plan_path),
+        plan_sha256=P.digest(data), fetch_catalog=False, include_anchors=False,
+        protocol="rv-s1-b0.2")
+    base.update(overrides)
+    return BATCH.BatchConfig.from_dict(base)
+
+
+def simulate_auth(folder, cfg, respond, creds=None, limit=10000):
+    """Fast synthetic-clock driver for b0.2 using real attempt_auth/L APIs.
+
+    ``respond(row)`` returns the transport dict (or raises) for one html attempt;
+    wall timestamps advance without real sleeping while respecting configured
+    pacing, retry due times and block/CHECK halts.
+    """
+    db = L.connect(folder)
+    try:
+        c = L.head(db)
+        width, start, mono0 = c["seq_width"], c["started"], c["mono"]
+        t = start
+        worker = L.worker_start(db, t)
+        outcome = None
+        last_finish = start
+        for _ in range(limit):
+            stop = L.check_limits(db, t, mono0 + (t - start)) or L.halt_reason(db)
+            if stop:
+                outcome = stop
+                break
+            ready, wait, pending = L.pick_many(db, t, 1)
+            if ready:
+                row, gap = ready[0]
+                seq = L.reserve(db, row, worker, t, mono0 + (t - start), gap, pending)
+                latency = 0.4
+
+                def fake_transport(job, tls_, ctrl_):
+                    nonlocal latency
+                    r = respond(dict(job))
+                    latency = float(r.pop("latency", 0.4)) if isinstance(r, dict) else 0.4
+                    return r
+
+                finish_t = t + max(latency, 0.01)
+                job = {k: row[k] for k in ("id", "cohort", "appid", "stage", "arg")}
+                with patch.object(C.time, "time", return_value=finish_t):
+                    ev, body, diag = C.attempt_auth(
+                        job, seq, None, dict(L.head(db)), fake_transport, creds=creds)
+                    L.save(folder, ev, body, width=width)
+                    L.save_auth_diag(folder, seq, diag, width=width)
+                    L.finish(db, folder, ev)
+                last_finish = max(last_finish, ev["finished"])
+                t = max(finish_t, t + float(gap))
+                continue
+            if pending == 0 and wait is None:
+                outcome = "DONE"
+                break
+            if wait is None:
+                outcome = "CHECK"
+                break
+            t += max(wait, 1e-6)
+        else:
+            outcome = outcome or "CHECK"
+        if outcome is None:
+            outcome = "CHECK"
+        end_t = max(t, last_finish)
+        L.worker_stop(db, worker, outcome, end_t)
+        return outcome
+    finally:
+        db.close()
+
+
+class AuthShardProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=L.BASE / "_scratch")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.creds = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_0123456789abcdef",
+                      "sessionid": "SYNTHETIC_SESSIONID_9876543210abcdef"}
+
+    def assertInvalid(self, code, func, *args, **kwargs):
+        with self.assertRaises(P.Invalid) as caught:
+            func(*args, **kwargs)
+        self.assertEqual(caught.exception.args[0], code)
+
+    def test_b0_2_shard_seal_verify_html_tags_only_and_diag_whitelist(self):
+        ids = [920001, 920002, 920003, 920004, 920005, 920006, 920007]
+        cfg = auth_shard_config(self.root, "auth-shard-mix-1", ids)
+        folder = self.root / "ledger-a"
+        plan_doc, plan_bytes = auth_retry_plan(cfg.batch_id, ids)
+        L.create(folder, epoch_t("2026-12-31T00:00:00Z"), 0.0, config=cfg,
+                 plan_items=plan_doc["items"], plan_bytes=plan_bytes)
+
+        tag_map = {
+            920001: [f"Alpha{k}" for k in range(14)],
+            920003: ["Cozy", "Farming", "Indie"],
+        }
+        loc_marker = "https://store.steampowered.com/?snr=LOCATION_SECRET_MARKER_778899"
+
+        def respond(job):
+            appid = job["appid"]
+            if appid in tag_map:
+                return dict(status=200, headers={"Content-Encoding": "identity",
+                                                 "Set-Cookie": "steamLoginSecure=evil"},
+                            body=html_wire_tags(appid, tag_map[appid]),
+                            latency=0.5)
+            if appid == 920002:
+                # Two consecutive SITE_ERRORs then a REDIRECT_OTHER and HTTP_404:
+                # item terminal errors never trip the 3-error system CHECK.
+                return dict(status=200, body=b"<html><title>Site Error</title></html>",
+                            latency=0.3)
+            if appid == 920004:
+                return dict(status=200, body=b"<html><title>Site Error</title></html>",
+                            latency=0.3)
+            if appid == 920005:
+                return dict(status=302, headers={"Location": loc_marker}, body=None,
+                            latency=0.3)
+            if appid == 920006:
+                # Layer 3 TIMEOUT on try 1 then recovered on try 2.
+                state = respond.calls.get(appid, 0)
+                respond.calls[appid] = state + 1
+                if state == 0:
+                    return dict(status=None, error="TIMEOUT", body=None, latency=0.2)
+                return dict(status=200, body=html_wire_tags(appid, ["Strategy", "RPG"]),
+                            latency=0.5)
+            return dict(status=404, body=None, latency=0.2)
+
+        respond.calls = {}
+        outcome = simulate_auth(folder, cfg, respond, creds=self.creds)
+        self.assertEqual(outcome, "DONE")
+        target = self.root / "auth-shard-mix-1.zip"
+        reader = B.seal_shard(folder, target, script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.manifest["protocol"], "rv-s1-b0.2")
+        self.assertEqual(reader.control["protocol"], "rv-s1-b0.2")
+        self.assertEqual(reader.protocol, "rv-s1-b0.2")
+        # Raw member kinds: html_tags_only only for b0.2 html successes.
+        for row in reader.attempts:
+            if row["error"] is None:
+                rec = reader.records[row["artifact"]]
+                self.assertEqual(rec["kind"], "html_tags_only")
+                body = reader.body(row)
+                tags = P.parse_html_tags_only(body, appid=row["appid"])
+                self.assertEqual(P.html_tags_only_bytes(row["appid"], tags), body)
+                self.assertNotIn(b"<html", body)
+                self.assertEqual(row["wire_sha"], P.digest(html_wire_tags(
+                    row["appid"], tag_map.get(row["appid"], ["Strategy", "RPG"]))))
+                self.assertNotEqual(row["wire_sha"], row["sha256"])
+        # Job states and retries per three-tier table.
+        db_jobs = {j["appid"]: j for j in reader.jobs}
+        self.assertEqual(db_jobs[920002]["state"], "failed")
+        self.assertEqual(db_jobs[920004]["state"], "failed")
+        self.assertEqual(db_jobs[920005]["state"], "failed")
+        self.assertEqual(db_jobs[920007]["state"], "failed")
+        self.assertEqual(db_jobs[920006]["state"], "ok")
+        self.assertEqual(db_jobs[920001]["state"], "ok")
+        self.assertIsNotNone(reader.auth_diag)
+        d_by_seq = {d["seq"]: d for d in reader.auth_diag}
+        for row in reader.attempts:
+            d = d_by_seq[row["seq"]]
+            self.assertEqual(set(d), L.AUTH_DIAG_FIELDS)
+            self.assertNotEqual(d["tag_count"], 0)  # never zero on failure/unknown
+        r302 = next(d for d in reader.auth_diag if d["error"] == "REDIRECT_OTHER")
+        self.assertEqual(r302["redirect_class"], "store_home")
+        # Verify the decompressed content of EVERY zip member leaks neither raw
+        # HTML nor raw Location nor Cookie values nor session key names.
+        import zipfile
+        with zipfile.ZipFile(target, "r") as z:
+            names = z.namelist()
+            self.assertIn(B.AUTH_DIAG_MEMBER, names)
+            for name in names:
+                if name.endswith(".jsonl") or name.endswith(".json") or name.startswith("raw/"):
+                    raw_member = z.read(name)
+                    self.assertNotIn(b"LOCATION_SECRET_MARKER_778899", raw_member)
+                    self.assertNotIn(self.creds["steamLoginSecure"].encode(), raw_member)
+                    self.assertNotIn(self.creds["sessionid"].encode(), raw_member)
+                    self.assertNotIn(b"Set-Cookie", raw_member)
+        self.assertEqual(C.scan_secret_leaks([target], self.creds), [])
+        # Tampering with auth_diag member is rejected by verify_bundle.
+        bad_zip = self.root / "auth-shard-bad-diag.zip"
+
+        def corrupt_diag(name, data):
+            if name == B.AUTH_DIAG_MEMBER:
+                lines = data.decode("utf-8").splitlines()
+                obj = json.loads(lines[0])
+                obj["tag_count"] = 99  # mismatch with job result or whitelist range
+                lines[0] = P.packed(obj).decode("utf-8")
+                return ("\n".join(lines) + "\n").encode("utf-8")
+            return data
+
+        self._rewrite_zip(target, bad_zip, corrupt_diag)
+        self.assertRaises(P.Invalid, B.verify_bundle, bad_zip, B.file_sha(bad_zip))
+
+    def _rewrite_zip(self, src, dst, transform):
+        import zipfile
+        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "x") as zout:
+            for info in zin.infolist():
+                zout.writestr(info, transform(info.filename, zin.read(info.filename)))
+        return dst
+
+    def test_b0_2_batch_level_block_stops_immediately_and_checks_three_errors(self):
+        # Case 1: 302 to login on item 2 -> BLOCKED, item 1 succeeded, items 3/4 never ran.
+        ids = [921001, 921002, 921003, 921004]
+        cfg = auth_shard_config(self.root, "auth-block-login-1", ids)
+        folder = self.root / "ledger-block"
+        plan_doc, plan_bytes = auth_retry_plan(cfg.batch_id, ids)
+        L.create(folder, epoch_t("2026-12-31T01:00:00Z"), 0.0, config=cfg,
+                 plan_items=plan_doc["items"], plan_bytes=plan_bytes)
+
+        def respond_login(job):
+            if job["appid"] == 921001:
+                return dict(status=200, body=html_wire_tags(921001, ["Puzzle", "Casual"]), latency=0.3)
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/login/?redir=abc"},
+                        latency=0.2)
+
+        outcome = simulate_auth(folder, cfg, respond_login, creds=self.creds)
+        self.assertEqual(outcome, "BLOCKED")
+        reader = B.seal_shard(folder, self.root / "block.zip", script_commit=COMMIT)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.control["status"], "BLOCKED")
+        self.assertEqual(len(reader.attempts), 2)
+        self.assertEqual([r["error"] for r in reader.attempts], [None, "LOGIN_REDIRECT"])
+        states = {j["appid"]: j["state"] for j in reader.jobs}
+        self.assertEqual(states, {921001: "ok", 921002: "wait", 921003: "queued", 921004: "queued"})
+        self.assertEqual(reader.auth_diag[-1]["redirect_class"], "login")
+        self.assertIsNone(reader.auth_diag[-1]["tag_count"])
+
+        # Case 2: 3 consecutive system errors -> CHECK stop (with retries or across jobs).
+        ids2 = [922001, 922002, 922003]
+        cfg2 = auth_shard_config(self.root, "auth-check-3err-1", ids2, max_calls=10)
+        folder2 = self.root / "ledger-check"
+        plan_doc2, plan_bytes2 = auth_retry_plan(cfg2.batch_id, ids2)
+        L.create(folder2, epoch_t("2026-12-31T02:00:00Z"), 0.0, config=cfg2,
+                 plan_items=plan_doc2["items"], plan_bytes=plan_bytes2)
+        outcome2 = simulate_auth(
+            folder2, cfg2,
+            lambda job: dict(status=None, error="TIMEOUT", latency=0.2), creds=self.creds)
+        self.assertEqual(outcome2, "CHECK")
+        reader2 = B.seal_shard(folder2, self.root / "check.zip", script_commit=COMMIT)
+        self.addCleanup(reader2.close)
+        self.assertEqual(reader2.control["status"], "CHECK")
+        # Every attempt failed, no success stored, tag_count all None.
+        self.assertTrue(all(r["error"] == "TIMEOUT" for r in reader2.attempts))
+        self.assertTrue(all(d["tag_count"] is None for d in reader2.auth_diag))
+
+    def test_b0_2_real_work_batch_scheduler_single_thread_and_pacing(self):
+        # Real work_batch scheduler (concurrency=1, store_min_gap_s=2.6) with fake
+        # transport: proves real worker thread + L.save + L.finish + halt path.
+        ids = [923001, 923002]
+        cfg = auth_shard_config(self.root, "auth-real-wb-1", ids, max_calls=10,
+                                window_seconds=120)
+        folder, marker = C.batch_paths(cfg)
+        # Redirect batch_paths into test root by patching L.AREA parent.
+        with patch.object(L, "AREA", self.root / "steam-synthetic-area"):
+            folder, marker = C.batch_paths(cfg)
+            C.begin_batch(cfg, require_plan=True)
+            db = L.connect(folder)
+            try:
+                self.assertEqual(L.head(db)["protocol"], "rv-s1-b0.2")
+                self.assertEqual(L.head(db)["concurrency"], 1)
+                self.assertFalse((folder / "raw" / "000001.body").exists())
+                w = L.worker_start(db, time.time())
+                outcome = C.work_batch(
+                    db, folder, cfg, w, tls=C.context(),
+                    transport=lambda job, tls_, ctrl_: dict(
+                        status=200, headers={}, body=html_wire_tags(job["appid"], ["Deckbuilding", "Roguelike"])),
+                    verbose=False, auth_creds=self.creds)
+                L.worker_stop(db, w, outcome, time.time())
+                self.assertEqual(outcome, "DONE")
+                self.assertEqual(L.head(db)["status"], "DONE")
+            finally:
+                db.close()
+            reader = B.seal_shard(folder, self.root / "real-wb.zip", script_commit=COMMIT)
+            self.addCleanup(reader.close)
+            self.assertEqual(len(reader.attempts), 2)
+            for r in reader.attempts:
+                self.assertGreaterEqual(r["gap"], 2.6)
+            t0, t1 = reader.attempts[0]["started"], reader.attempts[1]["started"]
+            self.assertGreaterEqual(t1 - t0 + 0.001, 2.6)
+            self.assertEqual(C.scan_secret_leaks([self.root / "real-wb.zip"], self.creds), [])
+
+
+def epoch_t(text):
+    from datetime import datetime
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def html_wire_tags(appid, tags):
+    body = "".join(f'<a class="app_tag"> {tag} </a>' for tag in tags)
+    return (f'<html lang="en"><title>Synthetic</title><link rel="canonical" '
+            f'href="https://{P.STORE}/app/{appid}/Synthetic/">'
+            f'<div class="popular_tags">{body}</div></html>').encode("utf-8")
+
+
 if __name__ == "__main__":
     unittest.main()

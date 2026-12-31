@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import http.client
+import json
 import math
 import os
+import random
 import re
+import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -13,15 +17,18 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from steam import RUN
+from steam import ALLOWED_PROTOCOLS, PROTOCOL, PROTOCOL_AUTH, RUN
 from steam import batch as B
 from steam import ledger as L
 from steam import plan as PLAN
+from steam import protocol as P
 from steam.protocol import (API, CATALOG, Invalid, decode, digest, endpoint, packed,
                             parse_json, require)
 
@@ -443,6 +450,8 @@ def validate_plan(document, cfg):
     """
     require(isinstance(document, dict) and document.get("schema") == PLAN.PLAN_SCHEMA,
             "PLAN_SCHEMA")
+    if "protocol" in document:
+        require(document["protocol"] == getattr(cfg, "protocol", PROTOCOL), "PROTOCOL")
     require(document.get("kind") == cfg.mode, "PLAN_KIND")
     require(document.get("batch_id") == cfg.batch_id, "PLAN_BATCH_ID")
     require(document.get("mode") == cfg.mode, "PLAN_MODE")
@@ -474,6 +483,8 @@ def validate_plan(document, cfg):
             require(isinstance(targets, list) and bool(targets) and all(
                 type(token) is str and token in L.TARGET_TOKENS for token in targets) and
                 len(set(targets)) == len(targets), "PLAN_TARGET_STAGES")
+            if getattr(cfg, "protocol", PROTOCOL) == PROTOCOL_AUTH:
+                require(targets == ["html"], "TARGET_STAGES")
         else:
             require(targets is None, "PLAN_TARGET_STAGES")
             require(force_full == (1 if cohort == "update" else 0), "PLAN_FORCE_FULL")
@@ -553,15 +564,26 @@ def begin_batch(cfg, *, now=None, mono=None, require_plan=False, check_credentia
     return folder, marker
 
 
-def _perform(job, seq, tls, control, folder, width, transport, stop=None, guard=None):
+def _perform(job, seq, tls, control, folder, width, transport, stop=None, guard=None,
+             auth_creds=None):
     """Worker-thread part: network transport or fake, then write-once evidence files."""
+    proto = control.get("protocol", PROTOCOL) if isinstance(control, dict) \
+        else control["protocol"]
+    if proto == PROTOCOL_AUTH:
+        ev, body, diag = attempt_auth(job, seq, tls, control, transport,
+                                      creds=auth_creds,
+                                      stop=stop, guard=guard)
+        L.save(folder, ev, body, width=width)
+        L.save_auth_diag(folder, seq, diag, width=width)
+        return ev
     ev, body = attempt(job, seq, tls, control, get_once if transport is None else transport,
                        stop=stop, guard=guard)
     L.save(folder, ev, body, width=width)
     return ev
 
 
-def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
+def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True,
+               auth_creds=None):
     """Scheduler loop for a v2 ledger with up to ``cfg.concurrency`` (1/2/4) flights.
 
     SQLite is touched only by this main thread (serialised single connection); worker
@@ -593,15 +615,29 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     """
     c0 = L.head(db)
     require(L.is_v2(db), "LEDGER_VERSION")
+    proto = c0["protocol"]
     width = c0["seq_width"]
     concurrency = c0["concurrency"]
+    auth_creds_local = None
+    if proto == PROTOCOL_AUTH:
+        require(cfg.protocol == PROTOCOL_AUTH and concurrency == 1 and
+                c0["fetch_catalog"] == 0 and cfg.mode == "retry_gap",
+                "CONFIG_PROTOCOL")
+        if auth_creds is not None:
+            auth_creds_local = dict(auth_creds)
+        elif transport is None:
+            auth_creds_local = cred_load()
+        send = transport if transport is not None else (
+            lambda job, tls_, ctrl_: get_once_auth(job, tls_, ctrl_,
+                                                   creds=auth_creds_local))
+    else:
+        send = get_once if transport is None else transport
     worker_row = db.execute("SELECT started FROM workers WHERE id=?", (worker,)).fetchone()
     require(worker_row is not None, "WORKER_ID")
     worker_started = worker_row["started"]
     executor = ThreadPoolExecutor(max_workers=concurrency)
     inflight = {}
     outcome = None
-    send = get_once if transport is None else transport
     # F3 + N1: workers set the stop flag before stamping a block result; the main thread
     # never reserves a request after it could have started later than the block
     # completion. The guard lock orders both sides and carries max_reserved.
@@ -611,7 +647,8 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     def submit(row, seq, control_snapshot):
         job = {key: row[key] for key in ("id", "cohort", "appid", "stage", "arg")}
         future = executor.submit(_perform, job, seq, tls, control_snapshot,
-                                 folder, width, send, stop_dispatch, guard)
+                                 folder, width, send, stop_dispatch, guard,
+                                 auth_creds_local)
         inflight[future] = (job, seq)
 
     def harvest(futures):
@@ -744,10 +781,15 @@ def work_batch(db, folder, cfg, worker, tls=None, transport=None, verbose=True):
     if outcome is None:
         outcome = "CHECK"
     executor.shutdown(wait=True)
+    if auth_creds_local is not None:
+        for key in list(auth_creds_local):
+            auth_creds_local[key] = ""
+        auth_creds_local.clear()
     return outcome
 
 
-def run_batch(folder, cfg, *, tls=None, transport=None, hard_timer=True, verbose=True):
+def run_batch(folder, cfg, *, tls=None, transport=None, hard_timer=True, verbose=True,
+              auth_creds=None):
     """Resume or continue an existing batch under the exclusive workspace lock."""
     folder = Path(folder)
     expected_folder, marker = batch_paths(cfg)
@@ -783,7 +825,7 @@ def run_batch(folder, cfg, *, tls=None, transport=None, hard_timer=True, verbose
             worker = L.worker_start(db, time.time())
             try:
                 outcome = work_batch(db, folder, cfg, worker, tls, transport,
-                                     verbose=verbose)
+                                     verbose=verbose, auth_creds=auth_creds)
             except KeyboardInterrupt:
                 outcome = "PAUSED"
             except Invalid as exc:
@@ -820,13 +862,1067 @@ def run_config(action, config_path, *, tls=None, transport=None, verbose=True):
     if action == "start":
         cfg.check_window(time.time())
     require(sys.flags.isolated and sys.flags.dont_write_bytecode, "ISOLATION")
+    auth_creds = None
     if action == "start":
+        if cfg.protocol == PROTOCOL_AUTH and transport is None:
+            # Preflight DPAPI credential decryption before consuming .once.
+            auth_creds = cred_load()
         begin_batch(cfg, require_plan=True, check_credentials=transport is None)
     else:
         require(folder.exists(), "NOT_STARTED")
         require(marker.exists(), "MARKER")
     return run_batch(folder, cfg, tls=tls, transport=transport, hard_timer=True,
-                     verbose=verbose)
+                     verbose=verbose, auth_creds=auth_creds)
+
+
+# ---------------------------------------------------------------------------
+# rv-s1-b0.2 authenticated local gap-retry channel (spec v2 sections 4, 5.1, 6).
+# Constants below are transcribed verbatim from stage-0 probe_py.py and frozen.
+# Raw Location, HTML, headers and Cookie values are memory-only and never stored.
+# ---------------------------------------------------------------------------
+
+AUTH_UA = "RV-Steam-local-sample/1.0"
+AUTH_ACCEPT_LANGUAGE = "en-US,en;q=0.9"
+AUTH_ACCEPT_ENCODING = "identity"
+AUTH_TIMEOUT_S = 12
+AUTH_MIN_GAP_S = 2.6
+AUTH_JITTER_MAX_S = 0.6
+AUTH_FIXED_AGE_PARAMS = (
+    ("wants_mature_content", "1"),
+    ("birthtime", "536457600"),
+    ("lastagecheckage", "1-January-1987"),
+    ("Steam_Language", "english"),
+)
+AUTH_COOKIE_ORDER = ("steamLoginSecure", "sessionid")
+AUTH_LOGIN_HOSTS = {"store.steampowered.com", "steamcommunity.com",
+                    "help.steampowered.com", "login.steampowered.com"}
+AUTH_STORE_HOST = "store.steampowered.com"
+AUTH_ENUM_ERRORS = (frozenset(L.AUTH_STOP_ERROR_CODES)
+                    | frozenset(L.AUTH_ITEM_ERRORS)
+                    | frozenset(L.AUTH_RETRY_ERRORS))
+
+
+def validate_auth_cookie_values(values):
+    """Validate stored/sent cookie dict: whitelist keys only, safe value charset."""
+    require(isinstance(values, dict), "CREDENTIAL")
+    require(set(values) <= set(AUTH_COOKIE_ORDER), "CREDENTIAL")
+    require("steamLoginSecure" in values, "CREDENTIAL")
+    for name in AUTH_COOKIE_ORDER:
+        if name not in values:
+            continue
+        value = values[name]
+        require(isinstance(value, str) and 8 <= len(value) <= 4096, "CREDENTIAL")
+        if name == "steamLoginSecure":
+            require(len(value) >= 16, "CREDENTIAL")
+        require(all(0x21 <= ord(ch) <= 0x7E and ch not in ";,\"'\\"
+                    for ch in value), "CREDENTIAL")
+    return values
+
+
+def build_auth_cookie_header(auth_values):
+    """Probe cookie header: fixed age/language params + whitelisted auth cookies."""
+    validate_auth_cookie_values(auth_values)
+    pairs = [f"{name}={value}" for name, value in AUTH_FIXED_AGE_PARAMS]
+    for name in AUTH_COOKIE_ORDER:
+        if name in auth_values:
+            pairs.append(f"{name}={auth_values[name]}")
+    return "; ".join(pairs)
+
+
+def auth_request_headers(auth_values):
+    """Fixed b0.2 request headers (User-Agent, Accept-Language, identity, Cookie)."""
+    return {
+        "User-Agent": AUTH_UA,
+        "Accept-Language": AUTH_ACCEPT_LANGUAGE,
+        "Accept-Encoding": AUTH_ACCEPT_ENCODING,
+        "Connection": "close",
+        "Cookie": build_auth_cookie_header(auth_values),
+    }
+
+
+def classify_location(base_url, location, appid):
+    """Verbatim closed-set in-memory Location classification from probe_py.py.
+
+    Returns one of ``login``/``agecheck``/``same_app_slug``/``store_home``/``other``.
+    The raw ``location`` is never returned, logged or stored.
+    """
+    if not isinstance(location, str):
+        return "other"
+    loc = location.strip()
+    if not loc or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in loc):
+        return "other"
+    try:
+        absolute = urljoin(base_url, loc)
+        parts = urlsplit(absolute)
+        hostname = (parts.hostname or "").lower()
+    except ValueError:
+        return "other"
+    path_l = unquote(parts.path or "/").lower()
+    if hostname in AUTH_LOGIN_HOSTS and (path_l == "/login" or path_l.startswith("/login/")):
+        return "login"
+    if hostname != AUTH_STORE_HOST:
+        return "other"
+    if path_l == "/agecheck" or path_l.startswith("/agecheck/"):
+        return "agecheck"
+    segs = [s for s in path_l.split("/") if s]
+    if len(segs) >= 2 and segs[0] == "app" and segs[1] == str(appid):
+        return "same_app_slug"
+    if path_l in ("", "/", "/index.htm", "/index.html"):
+        return "store_home"
+    return "other"
+
+
+classify_auth_location = classify_location
+
+
+def value_forms(value):
+    """Raw, decoded and URL-encoded variants of a secret value (>= 8 chars)."""
+    if not isinstance(value, str) or not value:
+        return []
+    forms = set()
+    candidates = [value]
+    try:
+        decoded = unquote(value)
+    except Exception:
+        decoded = None
+    if decoded and decoded != value:
+        candidates.append(decoded)
+    for item in list(candidates):
+        forms.add(item)
+        try:
+            forms.add(quote(item, safe=""))
+        except Exception:
+            pass
+    return sorted((f for f in forms if len(f) >= 8), key=len, reverse=True)
+
+
+def steam_secret_bytes(auth_values):
+    """Runtime body-guard needles: ONLY steamLoginSecure value forms (bytes)."""
+    if not isinstance(auth_values, dict):
+        return []
+    return [f.encode("utf-8") for f in value_forms(auth_values.get("steamLoginSecure", ""))]
+
+
+class AuthPageSignals(HTMLParser):
+    """Memory-only page marker scanner (ported from stage-0 PageSignals)."""
+
+    LOGIN_IDS = {"login_form", "login_form_area", "login_form_box", "loginbox"}
+    LOGIN_CLASSES = {"loginbox", "login_form"}
+    AGECHECK_IDS = {"agecheck_form", "age_gate", "app_agegate", "agegate_form",
+                    "agecheck_form_area", "agegate"}
+    AGECHECK_CLASSES = {"agegate_bottom", "agegate_content", "age_gate", "agegate"}
+    AGECHECK_INPUT_NAMES = {"ageday", "agemonth", "ageyear"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lang = None
+        self.title_parts = []
+        self.canonicals = []
+        self.challenge = False
+        self.login_marker = False
+        self.agecheck_marker = False
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        ad = {}
+        for k, v in attrs:
+            kl = (k or "").lower()
+            if kl not in ad:
+                ad[kl] = v or ""
+        aid = ad.get("id", "").strip().lower()
+        classes = set(ad.get("class", "").lower().split())
+        if tag == "html":
+            self.lang = ad.get("lang")
+        if tag == "title":
+            self._in_title = True
+        if tag == "link" and "canonical" in ad.get("rel", "").lower().split():
+            self.canonicals.append(ad.get("href", ""))
+        if aid in ("captcha", "captcha_entry", "challenge-form"):
+            self.challenge = True
+        if aid in self.LOGIN_IDS or (classes & self.LOGIN_CLASSES):
+            self.login_marker = True
+        if aid in self.AGECHECK_IDS or (classes & self.AGECHECK_CLASSES):
+            self.agecheck_marker = True
+        if tag == "form" and "/login" in ad.get("action", "").lower():
+            self.login_marker = True
+        if tag in ("select", "input") and ad.get("name", "").strip().lower() in self.AGECHECK_INPUT_NAMES:
+            self.agecheck_marker = True
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == "title":
+            self._in_title = False
+
+
+def _safe_lang_token(raw_lang):
+    if not isinstance(raw_lang, str):
+        return None
+    token = raw_lang[:64]
+    if 0 < len(token) and all(ch.isascii() and (ch.isalnum() or ch in "-_")
+                              for ch in token):
+        return token
+    return None
+
+
+def analyze_auth_200(plain, appid):
+    """Classify a 200 b0.2 store page in memory.
+
+    Returns ``(error_code_or_None, tags_or_None, markers)``. Success requires
+    non-challenge, non-site_error, non-login/agecheck page, canonical to this
+    store app, ``<html lang>`` starting with ``en`` and non-empty unique
+    ``store_tags``. Only whitelisted markers are returned in ``markers``.
+    """
+    text = plain.decode("utf-8-sig", errors="replace")
+    scan = AuthPageSignals()
+    try:
+        scan.feed(text)
+        scan.close()
+    except (ValueError, AssertionError):
+        pass
+    finally:
+        text = None
+    title = " ".join("".join(scan.title_parts).split()).lower()
+    canonical_normal = False
+    canonical_login = False
+    canonical_agecheck = False
+    for href in scan.canonicals:
+        try:
+            u = urlsplit(href)
+            ch = (u.hostname or "").lower()
+            cpath = u.path or "/"
+        except ValueError:
+            continue
+        if ch == AUTH_STORE_HOST and cpath.rstrip("/").split("/")[:3] == ["", "app", str(appid)]:
+            canonical_normal = True
+        cpl = unquote(cpath).lower()
+        if cpl == "/login" or cpl.startswith("/login/"):
+            canonical_login = True
+        if cpl == "/agecheck" or cpl.startswith("/agecheck/"):
+            canonical_agecheck = True
+    title_hit = any(w in title for w in P.CHALLENGE_TITLE_WORDS)
+    challenge = bool(scan.challenge or (title_hit and not canonical_normal))
+    site_error_title = "site error" in title
+    lowered_plain = plain.lower()
+    region_text = (b"unavailable in your region" in lowered_plain
+                   or b"not available in your region" in lowered_plain)
+    site_error = bool(site_error_title or (region_text and not canonical_normal))
+    login_page = bool(scan.login_marker or canonical_login or "sign in" in title
+                      or title in ("login", "steam login"))
+    agecheck_page = bool(scan.agecheck_marker or canonical_agecheck
+                         or any(w in title for w in ("age verification", "age check", "age gate")))
+    markers = {
+        "html_lang": _safe_lang_token(scan.lang),
+        "has_canonical_app": bool(canonical_normal),
+        "has_site_error_marker": bool(site_error),
+        "has_challenge_marker": bool(challenge),
+    }
+    if site_error:
+        return "SITE_ERROR", None, markers
+    if challenge:
+        return "CHALLENGE", None, markers
+    if login_page:
+        return "LOGIN_REDIRECT", None, markers
+    if agecheck_page:
+        return "AGECHECK_302", None, markers
+    try:
+        tags = P.store_tags(plain, appid)
+    except Invalid as exc:
+        code = exc.args[0] if exc.args else "BAD_HTML"
+        if code == "CHALLENGE":
+            markers["has_challenge_marker"] = True
+            return "CHALLENGE", None, markers
+        if code not in L.AUTH_RETRY_ERRORS:
+            code = "BAD_HTML"
+        return code, None, markers
+    if not scan.lang or not isinstance(scan.lang, str) or \
+            scan.lang.lower().split("-")[0] != "en":
+        return "HTML_LANGUAGE", None, markers
+    return None, tags, markers
+
+
+def classify_auth_response(appid, status, headers=None, body=None, creds=None,
+                           expected_length=None, truncated=False, transport_error=None):
+    """Pure in-memory classification of one b0.2 response (or transport failure).
+
+    Returns fixed-enum fields only; raw Location/HTML/Set-Cookie values are
+    never included in the return value. ``body_out`` is the canonical
+    ``html_tags_only`` projection on success and ``None`` otherwise.
+    """
+    safe_headers = {}
+    for key in ("location", "content-encoding", "content-length", "retry-after"):
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                if str(hk).lower() == key:
+                    safe_headers[key] = hv
+                    break
+    base = dict(http=status, error=None, result=None, body_out=None,
+                wire_bytes=None, wire_sha=None, redirect_class=None,
+                html_lang=None, has_canonical_app=False, has_site_error_marker=False,
+                has_challenge_marker=False, tag_count=None)
+    if status is None:
+        code = str(transport_error or "TRANSPORT").upper()
+        if code in ("TLS_ERROR", "SSL", "SSL_ERROR"):
+            code = "TLS"
+        if code not in ("TLS", "TIMEOUT", "TRANSPORT", "INTERNAL"):
+            code = "TRANSPORT"
+        base.update(http=None, error=code)
+        return base
+    status = int(status)
+    base["http"] = status
+    if status in (401, 403, 429):
+        base["error"] = f"HTTP_{status}"
+        return base
+    if 300 <= status < 400:
+        loc = safe_headers.get("location")
+        rclass = classify_location(f"https://{AUTH_STORE_HOST}/app/{appid}/?l=english",
+                                   loc if isinstance(loc, str) else "", appid)
+        loc = None
+        safe_headers.clear()
+        base["redirect_class"] = rclass
+        if rclass == "login":
+            base["error"] = "LOGIN_REDIRECT"
+        elif rclass == "agecheck":
+            base["error"] = "AGECHECK_302"
+        else:
+            base["error"] = "REDIRECT_OTHER"
+        return base
+    if status == 404:
+        base["error"] = "HTTP_404"
+        return base
+    if status != 200:
+        # Non-listed non-200 statuses (e.g. 5xx) map to transient TRANSPORT inside
+        # the closed enum, never to a permanent item exclusion.
+        base["error"] = "TRANSPORT"
+        return base
+    wire = bytes(body) if isinstance(body, (bytes, bytearray)) else b""
+    wb = len(wire)
+    base["wire_bytes"] = wb
+    base["wire_sha"] = P.digest(wire)
+    enc = str(safe_headers.get("content-encoding") or "identity").strip().lower()
+    safe_headers.clear()
+    if truncated or wb > MAX_BODY or (expected_length is not None and expected_length != wb):
+        base["error"] = "BODY_LENGTH"
+        return base
+    if enc not in ("", "identity"):
+        base["error"] = "ENCODING"
+        return base
+    # Runtime secret guard: ONLY steamLoginSecure value (zero tolerance). Normal
+    # g_sessionID / sessionid strings in page markup are NOT blocked here.
+    s_forms = steam_secret_bytes(creds or {})
+    if s_forms and any(form in wire for form in s_forms):
+        base["error"] = "SECRET_GUARD"
+        return base
+    if wb == 0:
+        base["error"] = "EMPTY"
+        return base
+    error_code, tags, markers = analyze_auth_200(wire, appid)
+    base.update(markers)
+    if error_code is not None:
+        base["error"] = error_code if error_code in AUTH_ENUM_ERRORS else "BAD_HTML"
+        return base
+    base["result"] = {"tags": len(tags)}
+    base["body_out"] = P.html_tags_only_bytes(appid, tags)
+    base["tag_count"] = len(tags)
+    return base
+
+
+def get_once_auth(job, tls, control, creds=None):
+    """One stateless GET for b0.2 via http.client; never follows redirects.
+
+    Only ``store.steampowered.com/app/<appid>/?l=english`` may receive the
+    Cookie header. All ``Set-Cookie`` headers are ignored (never read, stored or
+    replayed). Positive 0-0.6 s send jitter is applied before connecting.
+    Offline tests inject a fake transport or patch ``http.client.HTTPSConnection``.
+    """
+    require(os.name == "nt" and sys.platform == "win32", "INTERNAL")
+    require(job["stage"] == "html" and job["arg"] == "english", "TARGET_STAGES")
+    require(type(job["appid"]) is int and job["appid"] > 0, "PLAN_APPID")
+    host, path = endpoint("html", job["appid"], job["arg"])
+    require(host == AUTH_STORE_HOST and path == f"/app/{job['appid']}/?l=english",
+            "CREDENTIAL")
+    if creds is None:
+        creds = cred_load()
+    cookie_header = build_auth_cookie_header(creds)
+    headers = auth_request_headers(creds)
+    jitter_s = random.uniform(0.0, AUTH_JITTER_MAX_S)
+    if jitter_s > 0:
+        time.sleep(jitter_s)
+    connection = None
+    try:
+        connection = http.client.HTTPSConnection(host, port=443, context=tls,
+                                                 timeout=AUTH_TIMEOUT_S)
+        connection.set_debuglevel(0)
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        status = response.status
+        safe_headers = {}
+        for key in ("location", "content-encoding", "content-length"):
+            val = response.getheader(key)
+            if val is not None:
+                safe_headers[key] = val
+        retry_after = retry_seconds(response.getheader("Retry-After"), time.time())
+        body = None
+        truncated = False
+        expected_length = response.length
+        if status == 200:
+            body = response.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                truncated = True
+                body = body[:MAX_BODY]
+        return {"status": status, "headers": safe_headers, "body": body,
+                "retry_after": retry_after, "error": None, "truncated": truncated,
+                "expected_length": expected_length if not truncated else None}
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+        headers.clear()
+        cookie_header = None
+
+
+def attempt_auth(job, seq, tls, control, transport, creds=None, stop=None, guard=None):
+    """Settle one b0.2 attempt into (ev, projection_body_or_None, diag).
+
+    Never stores raw HTML, headers, Location or cookies. Block-class outcomes
+    set ``stop`` before stamping completion (F3/N1 semantics reused).
+    On success ``ev.wire_bytes``/``ev.wire_sha`` describe the source response while
+    the saved artifact is the ``html_tags_only`` projection.
+    """
+    appid = job["appid"]
+    reserved = _reserved_start(control)
+    if stop is not None and stop.is_set():
+        finished = time.time()
+        if reserved is not None and finished < reserved:
+            finished = reserved
+        diag = L.default_auth_diag({"seq": seq, "appid": appid, "http": None,
+                                    "error": "INTERRUPTED", "wire_bytes": None,
+                                    "wire_sha": None}, seq=seq, appid=appid)
+        return L.event(seq, finished, None, "INTERRUPTED"), None, diag
+    try:
+        resp = transport(job, tls, control) if transport is not None else \
+            get_once_auth(job, tls, control, creds=creds)
+        if isinstance(resp, dict):
+            status = resp.get("status")
+            out = classify_auth_response(
+                appid, status, resp.get("headers"), resp.get("body"), creds=creds,
+                expected_length=resp.get("expected_length"),
+                truncated=bool(resp.get("truncated")),
+                transport_error=resp.get("error"))
+            retry_after = resp.get("retry_after")
+            if isinstance(retry_after, str):
+                retry_after = retry_seconds(retry_after, time.time())
+            elif retry_after is not None:
+                retry_after = int(retry_after) if type(retry_after) is int else None
+        elif isinstance(resp, (tuple, list)) and len(resp) in (3, 4):
+            if len(resp) == 3:
+                status, retry_after, body = resp
+                headers = {}
+            else:
+                status, headers, retry_after, body = resp
+            out = classify_auth_response(appid, status, headers, body, creds=creds)
+            retry_after = retry_after if type(retry_after) is int else (
+                retry_seconds(retry_after, time.time()) if isinstance(retry_after, str) else None)
+        else:
+            raise Invalid("INTERNAL")
+    except Invalid as exc:
+        reason = exc.args[0] if exc.args and exc.args[0] in AUTH_ENUM_ERRORS else "INTERNAL"
+        out = classify_auth_response(appid, None, transport_error=reason)
+        retry_after = None
+    except (ssl.SSLCertVerificationError, ssl.SSLError):
+        out = classify_auth_response(appid, None, transport_error="TLS")
+        retry_after = None
+    except (socket.timeout, TimeoutError):
+        out = classify_auth_response(appid, None, transport_error="TIMEOUT")
+        retry_after = None
+    except (http.client.HTTPException, OSError):
+        out = classify_auth_response(appid, None, transport_error="TRANSPORT")
+        retry_after = None
+    except Exception:
+        out = classify_auth_response(appid, None, transport_error="INTERNAL")
+        retry_after = None
+
+    is_block = out["error"] is not None and L.is_block(PROTOCOL_AUTH, out["http"], out["error"])
+    clock_inv = False
+    if is_block:
+        completed = _block_completion(stop, guard, reserved)
+    else:
+        completed = time.time()
+        if reserved is not None and completed < reserved:
+            completed = reserved
+            clock_inv = True
+    if clock_inv:
+        ev = L.event(seq, completed, None, L.CLOCK_INVERSION)
+    elif out["error"] is None:
+        ev = L.event(seq, completed, 200, wire=out["body_out"], result=out["result"])
+        # wire_bytes/wire_sha on success describe the source response, while
+        # L.save writes the projection (body_out) and sets sha256/bytes.
+        ev["wire_bytes"] = out["wire_bytes"]
+        ev["wire_sha"] = out["wire_sha"]
+    else:
+        ev = L.event(seq, completed, out["http"], out["error"], retry_after)
+        ev["wire_bytes"] = out["wire_bytes"]
+        ev["wire_sha"] = out["wire_sha"]
+    diag = dict(
+        seq=seq, appid=appid, http=ev["http"], error=ev["error"],
+        wire_bytes=ev["wire_bytes"], wire_sha=ev["wire_sha"],
+        redirect_class=None if clock_inv else out["redirect_class"],
+        html_lang=None if clock_inv else out["html_lang"],
+        has_canonical_app=False if clock_inv else out["has_canonical_app"],
+        has_site_error_marker=False if clock_inv else out["has_site_error_marker"],
+        has_challenge_marker=False if clock_inv else out["has_challenge_marker"],
+        tag_count=None if (clock_inv or ev["error"] is not None) else out["tag_count"])
+    L.validate_auth_diag(diag)
+    return ev, (None if clock_inv else out["body_out"]), diag
+
+
+# --------------------------------------------------------------------------- #
+# DPAPI CurrentUser credential store outside the repository (spec v2 4.3).
+# Default path: %LOCALAPPDATA%\\RemoteViewersDivision\\steam_auth\\cred.dpapi
+# Never writes plaintext cookie bytes to disk (ciphertext only on disk).
+# --------------------------------------------------------------------------- #
+
+CRED_SUBDIR = ("RemoteViewersDivision", "steam_auth")
+CRED_FILENAME = "cred.dpapi"
+CRED_AUDIT_FILENAME = "cred_checks.jsonl"
+CRED_MAX_FILE_BYTES = 65536
+DPAPI_ENTROPY = b"rv-steam-b0.2-cred-v1"
+DPAPI_UI_FORBIDDEN = 0x1  # CurrentUser scope; never CRYPTPROTECT_LOCAL_MACHINE.
+CREATE_NO_WINDOW_FLAG = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def default_cred_dir():
+    local = os.environ.get("LOCALAPPDATA")
+    require(isinstance(local, str) and bool(local.strip()), "CREDENTIAL")
+    return Path(local) / CRED_SUBDIR[0] / CRED_SUBDIR[1]
+
+
+def default_cred_path():
+    return default_cred_dir() / CRED_FILENAME
+
+
+def _require_outside_repo(path):
+    resolved = Path(path).resolve(strict=False)
+    base = L.BASE.resolve()
+    require(resolved != base and base not in resolved.parents, "CRED_PATH")
+    return resolved
+
+
+def _check_cred_path(path, *, must_exist=False, check_acl=False):
+    p = Path(path)
+    _require_outside_repo(p)
+    require(not p.is_symlink(), "CRED_PATH")
+    parent = p.parent
+    if parent.exists():
+        require(parent.is_dir() and not parent.is_symlink(), "CRED_PATH")
+        require(p.parent.resolve() / p.name == p.resolve(strict=False), "CRED_PATH")
+    if must_exist:
+        require(p.is_file(), "CRED_MISSING")
+        size = p.stat().st_size
+        require(0 < size <= CRED_MAX_FILE_BYTES, "CRED_SIZE")
+        if check_acl:
+            verify_cred_acl(p)
+    return p
+
+
+def _run_icacls(args):
+    proc = subprocess.run(["icacls", *args], capture_output=True, timeout=20,
+                          creationflags=CREATE_NO_WINDOW_FLAG)
+    require(proc.returncode == 0, "CRED_ACL")
+    return proc.stdout
+
+
+def restrict_cred_acl(path):
+    require(os.name == "nt", "CRED_PLATFORM")
+    who = subprocess.run(["whoami"], capture_output=True, timeout=10,
+                         creationflags=CREATE_NO_WINDOW_FLAG, check=True,
+                         text=True).stdout.strip()
+    require(bool(who) and " " not in who, "CRED_ACL")
+    _run_icacls([str(path), "/inheritance:r", "/grant:r", f"{who}:(F)"])
+
+
+def verify_cred_acl(path):
+    require(os.name == "nt", "CRED_PLATFORM")
+    who = subprocess.run(["whoami"], capture_output=True, timeout=10,
+                         creationflags=CREATE_NO_WINDOW_FLAG, check=True,
+                         text=True).stdout.strip().lower()
+    raw = _run_icacls([str(path)])
+    text = raw.decode("mbcs", errors="replace")
+    principals = []
+    path_text = str(path)
+    for line in text.splitlines():
+        s = line.strip()
+        if s.lower().startswith(path_text.lower()):
+            s = s[len(path_text):].strip()
+        m = re.match(r"^(.+?):\(([A-Z,]+)\)", s)
+        if m:
+            principals.append(m.group(1).strip().lower())
+    # Only the current user and standard local OS principals may hold ACEs;
+    # Everyone / BUILTIN\\Users / Authenticated Users / any other account fails.
+    allowed = {who, "nt authority\\system", "builtin\\administrators", "owner rights",
+               "s-1-5-18", "s-1-5-32-544", "s-1-3-4"}
+    require(principals and who in principals and
+            all(pr in allowed for pr in principals), "CRED_ACL")
+    return True
+
+
+def _dpapi_blob_cls():
+    import ctypes
+    import ctypes.wintypes as w
+
+    class DataBlob(ctypes.Structure):
+        _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.c_void_p)]
+
+    return DataBlob
+
+
+def _dpapi_call(func_name, data):
+    require(os.name == "nt", "CRED_PLATFORM")
+    import ctypes
+    import ctypes.wintypes as w
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    DataBlob = _dpapi_blob_cls()
+    in_blob = DataBlob(len(data), ctypes.cast(ctypes.create_string_buffer(bytes(data)),
+                                              ctypes.c_void_p))
+    entropy_buf = ctypes.create_string_buffer(DPAPI_ENTROPY)
+    entropy_blob = DataBlob(len(DPAPI_ENTROPY), ctypes.cast(entropy_buf, ctypes.c_void_p))
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    desc_ptr = ctypes.c_void_p(None)
+    out_blob = DataBlob()
+    if func_name == "CryptUnprotectData":
+        func = crypt32.CryptUnprotectData
+        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_void_p),
+                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                         w.DWORD, ctypes.POINTER(DataBlob)]
+        func.restype = w.BOOL
+        ok = func(ctypes.byref(in_blob), ctypes.byref(desc_ptr),
+                  ctypes.byref(entropy_blob), None, None, DPAPI_UI_FORBIDDEN,
+                  ctypes.byref(out_blob))
+    else:
+        func = crypt32.CryptProtectData
+        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p,
+                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+                         w.DWORD, ctypes.POINTER(DataBlob)]
+        func.restype = w.BOOL
+        ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
+                  None, None, DPAPI_UI_FORBIDDEN, ctypes.byref(out_blob))
+    try:
+        require(bool(ok) and out_blob.cbData > 0, "CRED_DPAPI")
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(out_blob.pbData)
+        if desc_ptr.value:
+            kernel32.LocalFree(desc_ptr)
+
+
+def dpapi_protect(data):
+    return _dpapi_call("CryptProtectData", data)
+
+
+def dpapi_unprotect(data):
+    return _dpapi_call("CryptUnprotectData", data)
+
+
+def _assert_text_free_of_secrets(text, cookies):
+    if not isinstance(cookies, dict):
+        return
+    lowered = text.lower()
+    for value in cookies.values():
+        if not isinstance(value, str):
+            continue
+        for form in value_forms(value):
+            if form.lower() in lowered:
+                raise Invalid("SECRET_GUARD")
+
+
+def _extract_cookie_dict(source):
+    """Accept {name: val}, {'cookies': {name: val}} or {'cookies': [{name,value}]}."""
+    src_path = None
+    if isinstance(source, Path) or (isinstance(source, str) and source.lstrip()[:1] not in ("{", "[")):
+        candidate = Path(source)
+        is_file = False
+        try:
+            is_file = candidate.is_file()
+        except OSError:
+            is_file = False
+        require(is_file, "CRED_SOURCE")
+        src_path = candidate
+        require(not src_path.is_symlink(), "CRED_SOURCE")
+        raw = src_path.read_bytes()
+        require(len(raw) <= CRED_MAX_FILE_BYTES, "CRED_SOURCE")
+        try:
+            obj = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeError, ValueError):
+            raise Invalid("CRED_SOURCE") from None
+    elif isinstance(source, str):
+        try:
+            obj = json.loads(source)
+        except ValueError:
+            raise Invalid("CRED_SOURCE") from None
+    else:
+        obj = source
+    raw_cookies = obj.get("cookies", obj) if isinstance(obj, dict) else obj
+    pairs = {}
+    if isinstance(raw_cookies, dict):
+        for k, v in raw_cookies.items():
+            if k in AUTH_COOKIE_ORDER:
+                require(k not in pairs, "CRED_COOKIE")
+                pairs[k] = v
+    elif isinstance(raw_cookies, list):
+        for item in raw_cookies:
+            require(isinstance(item, dict) and "name" in item and "value" in item,
+                    "CRED_COOKIE")
+            name = item["name"]
+            if name in AUTH_COOKIE_ORDER:
+                require(name not in pairs, "CRED_COOKIE")
+                pairs[name] = item["value"]
+    else:
+        raise Invalid("CRED_SOURCE")
+    return pairs, src_path
+
+
+def _wipe_dict(d):
+    if isinstance(d, dict):
+        for key in list(d):
+            d[key] = ""
+        d.clear()
+
+
+def _inner_cred_bytes(cookies, updated_at):
+    return packed({"version": 1, "updated_at": updated_at, "cookies": cookies})
+
+
+def _parse_inner_cred(plain):
+    try:
+        obj = json.loads(plain.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise Invalid("CRED_DPAPI") from None
+    require(isinstance(obj, dict) and obj.get("version") == 1 and
+            isinstance(obj.get("updated_at"), str) and
+            isinstance(obj.get("cookies"), dict), "CRED_DPAPI")
+    cookies = obj["cookies"]
+    validate_auth_cookie_values(cookies)
+    return cookies, obj["updated_at"]
+
+
+def cred_import(source, path=None, *, replace=False, delete_source=False,
+                now=None, protect_fn=None, unprotect_fn=None, check_acl=True):
+    """Encrypt whitelisted cookies with DPAPI CurrentUser outside the repo.
+
+    Returns only non-sensitive status fields plus a hygiene reminder; never
+    prints or returns cookie values. Plaintext cookies are never written to disk.
+    """
+    require(os.name == "nt" and sys.platform == "win32", "CRED_PLATFORM")
+    cookies, src_path = _extract_cookie_dict(source)
+    try:
+        validate_auth_cookie_values(cookies)
+        stamp = P.iso(time.time() if now is None else now)
+        inner = _inner_cred_bytes(cookies, stamp)
+        pfunc = protect_fn or dpapi_protect
+        ufunc = unprotect_fn or dpapi_unprotect
+        blob = pfunc(inner)
+        require(isinstance(blob, bytes) and 0 < len(blob) <= CRED_MAX_FILE_BYTES, "CRED_DPAPI")
+        back = ufunc(blob)
+        parsed_back, _ = _parse_inner_cred(back)
+        require(parsed_back == cookies, "CRED_DPAPI")
+        _wipe_dict(parsed_back)
+        target = _check_cred_path(path or default_cred_path(), must_exist=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        require(not target.exists() or replace, "CRED_EXISTS")
+        staging = target.with_name(target.name + ".part")
+        require(not staging.exists(), "CRED_EXISTS")
+        try:
+            with staging.open("xb") as stream:
+                stream.write(blob)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if check_acl:
+                restrict_cred_acl(staging)
+            if replace:
+                os.replace(staging, target)
+            else:
+                staging.rename(target)
+        finally:
+            if staging.exists():
+                try:
+                    staging.unlink()
+                except OSError:
+                    pass
+        deleted_source = False
+        if delete_source and src_path is not None:
+            sp = Path(src_path).resolve(strict=False)
+            _require_outside_repo(sp)
+            require(sp.is_file() and not sp.is_symlink() and sp != target.resolve(),
+                    "CRED_SOURCE")
+            size = sp.stat().st_size
+            with sp.open("r+b") as stream:
+                stream.write(os.urandom(size))
+                stream.flush()
+                os.fsync(stream.fileno())
+            sp.unlink()
+            deleted_source = True
+        out = cred_status(target, unprotect_fn=ufunc, check_acl=check_acl)
+        out["source_deleted"] = deleted_source
+        out["reminder"] = ("Close the dedicated InPrivate window and delete any temporary "
+                           "cookie export file/folder you created; values were never written by import.")
+        _assert_text_free_of_secrets(json.dumps(out, ensure_ascii=False), cookies)
+        return out
+    finally:
+        _wipe_dict(cookies)
+
+
+def _read_cred_blob(path, check_acl=True):
+    p = _check_cred_path(path, must_exist=True, check_acl=check_acl)
+    return p, p.read_bytes()
+
+
+def cred_load(path=None, *, unprotect_fn=None, check_acl=True):
+    """Decrypt cookie dict in memory (internal runtime use only; never logged)."""
+    require(os.name == "nt", "CRED_PLATFORM")
+    p = path or default_cred_path()
+    _, blob = _read_cred_blob(p, check_acl=check_acl)
+    plain = (unprotect_fn or dpapi_unprotect)(blob)
+    cookies, _ = _parse_inner_cred(plain)
+    return cookies
+
+
+def cred_status(path=None, *, unprotect_fn=None, check_acl=True):
+    """Read-only status: updated_at, cookie key names and file size, NEVER values."""
+    p = _check_cred_path(path or default_cred_path(), must_exist=False)
+    if not p.exists():
+        return {"present": False, "path": str(p)}
+    p, blob = _read_cred_blob(p, check_acl=check_acl)
+    size = len(blob)
+    out = {"present": True, "path": str(p), "size_bytes": size,
+           "updated_at": None, "cookie_names": [],
+           "steamLoginSecure_present": False, "sessionid_present": False,
+           "decryptable": False}
+    cookies = None
+    try:
+        plain = (unprotect_fn or dpapi_unprotect)(blob)
+        cookies, stamp = _parse_inner_cred(plain)
+        out.update(updated_at=stamp, cookie_names=sorted(cookies.keys()),
+                   steamLoginSecure_present="steamLoginSecure" in cookies,
+                   sessionid_present="sessionid" in cookies, decryptable=True)
+    except Invalid:
+        out["decryptable"] = False
+    finally:
+        if cookies is not None:
+            _assert_text_free_of_secrets(json.dumps(out, ensure_ascii=False), cookies)
+            _wipe_dict(cookies)
+    return out
+
+
+def cred_clear(path=None, *, overwrite=True):
+    """Securely overwrite (best effort) then unlink the credential file."""
+    p = _check_cred_path(path or default_cred_path(), must_exist=False)
+    if not p.exists():
+        return {"present": False, "cleared": False}
+    require(p.is_file() and not p.is_symlink(), "CRED_PATH")
+    size = p.stat().st_size
+    require(0 < size <= CRED_MAX_FILE_BYTES, "CRED_SIZE")
+    if overwrite:
+        with p.open("r+b") as stream:
+            stream.write(os.urandom(size))
+            stream.flush()
+            os.fsync(stream.fileno())
+    p.unlink()
+    return {"present": False, "cleared": True, "size_bytes": size}
+
+
+def cred_check(path=None, *, check_appid, allow_network=False, auth_ticket=None,
+               transport=None, unprotect_fn=None, check_acl=True, now=None):
+    """D4 single read-only self-check GET; gated, at most once per import.
+
+    ``allow_network=True`` and a non-empty ``auth_ticket`` are mandatory, and a
+    non-sensitive audit log beside the credential file blocks a second check
+    for the same imported blob. Stage 2 exercises this path ONLY with an
+    injected offline ``transport``; no real network is used here.
+    """
+    require(allow_network is True and isinstance(auth_ticket, str) and
+            bool(auth_ticket.strip()), "AUTH_CHECK_FORBIDDEN")
+    require(type(check_appid) is int and check_appid > 0, "PLAN_APPID")
+    require(os.name == "nt", "CRED_PLATFORM")
+    p = _check_cred_path(path or default_cred_path(), must_exist=True, check_acl=check_acl)
+    blob = p.read_bytes()
+    import_id = P.digest(blob)[:32]
+    audit_path = p.parent / CRED_AUDIT_FILENAME
+    require(not audit_path.is_symlink(), "CRED_PATH")
+    if audit_path.exists():
+        require(audit_path.stat().st_size <= 1024 * 1024, "CRED_AUDIT")
+        for ln in audit_path.read_bytes().splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                raise Invalid("CRED_AUDIT") from None
+            require(rec.get("import_id") != import_id, "AUTH_CHECK_ALREADY_USED")
+    cookies = cred_load(p, unprotect_fn=unprotect_fn, check_acl=check_acl)
+    stamp = P.iso(time.time() if now is None else now)
+    try:
+        host, req_path = endpoint("html", check_appid, "english")
+        require(host == AUTH_STORE_HOST and req_path == f"/app/{check_appid}/?l=english",
+                "CREDENTIAL")
+        if transport is not None:
+            req_headers = auth_request_headers(cookies)
+            try:
+                resp = transport({"stage": "html", "appid": check_appid, "arg": "english"},
+                                 req_headers)
+            finally:
+                req_headers.clear()
+            status = resp.get("status") if isinstance(resp, dict) else None
+            rheaders = resp.get("headers") if isinstance(resp, dict) else None
+            rbody = resp.get("body") if isinstance(resp, dict) else None
+            t_error = resp.get("error") if isinstance(resp, dict) else "TRANSPORT"
+            out = classify_auth_response(check_appid, status, rheaders, rbody,
+                                         creds=cookies, transport_error=t_error)
+        else:
+            # Real one-shot GET (stage 4 only; never invoked during stage 2 tests).
+            r = get_once_auth({"stage": "html", "appid": check_appid, "arg": "english"},
+                              context(), None, creds=cookies)
+            out = classify_auth_response(check_appid, r["status"], r["headers"],
+                                         r["body"], creds=cookies,
+                                         expected_length=r["expected_length"],
+                                         truncated=r["truncated"],
+                                         transport_error=r["error"])
+        ok = out["error"] is None
+        result = dict(checked_at=stamp, import_id=import_id, auth_ticket=auth_ticket.strip(),
+                      http=out["http"], ok=ok, error=out["error"],
+                      outcome="valid" if ok else out["error"], requests_sent=1)
+        serialized = json.dumps(result, ensure_ascii=False)
+        _assert_text_free_of_secrets(serialized, cookies)
+        with audit_path.open("ab") as stream:
+            stream.write(packed(result) + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return result
+    finally:
+        _wipe_dict(cookies)
+
+
+def scan_secret_leaks(paths, cookies=None, *, key_names=("steamLoginSecure", "sessionid",
+                                                        "g_sessionID")):
+    """Static scan of files/dirs/zips for secret values and cookie key fragments.
+
+    Returns a sorted list of offending file/member identifiers only (never the
+    matched secret bytes). Empty list means clean.
+    """
+    import zipfile
+    value_needles = []
+    for value in (cookies or {}).values():
+        if isinstance(value, str) and value:
+            for form in value_forms(value):
+                value_needles.append(form.lower().encode("utf-8"))
+    value_needles = sorted(set(value_needles), key=len, reverse=True)
+    key_needles = [k.lower().encode("ascii") for k in (key_names or ()) if k]
+    needles = value_needles + key_needles
+    max_len = max([len(n) for n in needles] or [1])
+    chunk_size = 1024 * 1024
+    hits = set()
+
+    def scan_stream(stream, label):
+        tail = b""
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            data = (tail + chunk).lower()
+            for needle in needles:
+                if needle in data:
+                    hits.add(label)
+                    return
+            tail = data[-(max_len - 1):] if max_len > 1 else b""
+
+    files = []
+    for item in paths:
+        p = Path(item)
+        if p.is_dir():
+            files.extend(sorted(x for x in p.rglob("*") if x.is_file()))
+        elif p.is_file():
+            files.append(p)
+    for f in files:
+        if f.suffix.lower() == ".zip":
+            with zipfile.ZipFile(f, "r") as z:
+                for name in z.namelist():
+                    if any(n.decode("latin1") in name.lower() for n in needles):
+                        hits.add(f"{f}!{name}")
+                    with z.open(name, "r") as stream:
+                        scan_stream(stream, f"{f}!{name}")
+        else:
+            with f.open("rb") as stream:
+                scan_stream(stream, str(f))
+    return sorted(hits)
+
+
+def credential_cli(argv):
+    """CLI for the off-repo DPAPI credential store: import/status/clear/check.
+
+    ``import`` takes ``--input <file.json>`` or ``--stdin`` (no plaintext temp
+    file), ``--path``, ``--replace``, ``--delete-source``.
+    ``check`` requires explicit ``--allow-network`` and ``--auth-ticket``.
+    """
+    args = list(argv)
+    require(bool(args) and args[0] in ("import", "status", "clear", "check"), "COMMAND")
+    cmd = args[0]
+    opts = {"path": None, "replace": False, "delete_source": False, "check_acl": True}
+    positional = []
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok in ("--replace", "--delete-source", "--stdin", "--allow-network"):
+            if tok == "--replace":
+                opts["replace"] = True
+            elif tok == "--delete-source":
+                opts["delete_source"] = True
+            elif tok == "--allow-network":
+                opts["allow_network"] = True
+            else:
+                opts["stdin"] = True
+            i += 1
+            continue
+        require(tok.startswith("--") and i + 1 < len(args), "COMMAND")
+        key = tok[2:].replace("-", "_")
+        opts[key] = args[i + 1]
+        i += 2
+    require(not positional, "COMMAND")
+    path = Path(opts["path"]) if opts.get("path") else None
+    if cmd == "status":
+        out = cred_status(path)
+        print(packed(out).decode("utf-8"), flush=True)
+        return 0
+    if cmd == "clear":
+        out = cred_clear(path)
+        print(packed(out).decode("utf-8"), flush=True)
+        return 0
+    if cmd == "import":
+        if opts.get("stdin"):
+            raw = sys.stdin.buffer.read(CRED_MAX_FILE_BYTES + 1)
+            require(len(raw) <= CRED_MAX_FILE_BYTES, "CRED_SOURCE")
+            source = raw.decode("utf-8-sig")
+        else:
+            require(opts.get("input"), "COMMAND")
+            source = Path(opts["input"])
+        out = cred_import(source, path, replace=bool(opts["replace"]),
+                          delete_source=bool(opts["delete_source"]))
+        print(packed(out).decode("utf-8"), flush=True)
+        return 0
+    # check
+    require(opts.get("appid"), "COMMAND")
+    check_appid = int(opts["appid"])
+    out = cred_check(path, check_appid=check_appid,
+                     allow_network=bool(opts.get("allow_network")),
+                     auth_ticket=opts.get("auth_ticket"))
+    print(packed(out).decode("utf-8"), flush=True)
+    return 0
 
 
 def parse_cli(argv):
@@ -852,6 +1948,8 @@ def parse_cli(argv):
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) > 1 and sys.argv[1] == "cred":
+            sys.exit(credential_cli(sys.argv[2:]))
         action, config = parse_cli(sys.argv[1:])
         sys.exit(run_config(action, config) if config is not None else run(action))
     except Invalid as err:

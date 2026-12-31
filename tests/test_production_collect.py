@@ -21,6 +21,7 @@ from steam import batch as B
 from steam import collect as C
 from steam import ledger as L
 from steam import package as PACK
+from steam import plan as PLAN
 from steam import protocol as P
 from steam import report as R
 
@@ -1955,6 +1956,502 @@ class Stage5DRegressionTests(BatchCase):
         self.assertEqual(calls, [start + 8.5])
         self.assertEqual((ev3["error"], ev3["http"], ev3["finished"], ev3["result"],
                           ev3["artifact"]), ("CHALLENGE", None, start + 10.0, None, None))
+
+
+SYNTH_STEAM_COOKIE = "SYNTHETIC_STEAMLOGINSECURE_0123456789abcdef"
+SYNTH_SESSION_COOKIE = "SYNTHETIC_SESSIONID_9876543210abcdef"
+SYNTH_G_SESSION = "SYNTHETIC_G_SESSIONID_VALUE_55667788"
+
+
+def auth_cfg_dict(**overrides):
+    base = dict(
+        batch_id="auth-unit-1", mode="retry_gap",
+        valid_from_utc=VALID_FROM, valid_until_utc=VALID_UNTIL,
+        max_calls=50, window_seconds=3600, reserve_seconds=45,
+        concurrency=1, review_min_gap_s=2.6, store_min_gap_s=2.6,
+        interrupt_at=None, plan_path=None, plan_sha256=None,
+        fetch_catalog=False, include_anchors=False,
+        protocol="rv-s1-b0.2")
+    base.update(overrides)
+    return base
+
+
+def auth_html_wire(appid, tags=None, lang="en", canonical=None, title="Synthetic Title",
+                   extra=""):
+    if tags is None:
+        tags = [f"SynthTag{k}" for k in range(1, 13)]
+    if canonical is None:
+        canonical = f"https://{P.STORE}/app/{appid}/Synthetic-Slug/"
+    body = "".join(f'<a class="app_tag">{t}</a>' for t in tags)
+    return (
+        f'<html lang="{lang}"><head><title>{title}</title>'
+        f'<link rel="canonical" href="{canonical}"></head><body>'
+        f'{extra}<div class="popular_tags">{body}</div></body></html>'
+    ).encode("utf-8")
+
+
+class AuthBatchConfigTests(BatchCase):
+    def test_b0_1_canonical_fields_and_hash_zero_drift(self):
+        raw = config_dict(batch_id="b0-drift", mode="shard", store_min_gap_s=0.1)
+        cfg_implicit = B.BatchConfig.from_dict(raw)
+        raw_explicit = dict(raw, protocol="rv-s1-b0.1")
+        cfg_explicit = B.BatchConfig.from_dict(raw_explicit)
+        self.assertEqual(cfg_implicit.config_sha256, cfg_explicit.config_sha256)
+        self.assertEqual(cfg_implicit.config_json, cfg_explicit.config_json)
+        body = json.loads(cfg_implicit.config_json)
+        self.assertNotIn("protocol", body)
+        self.assertEqual(len(body), 15)
+        self.assertEqual(set(body), set(B.ALL_FIELDS))
+        self.assertEqual(cfg_implicit.protocol, "rv-s1-b0.1")
+        # Legacy fixture hash pinned to pre-change bytes.
+        legacy_expected = P.digest(P.packed(raw))
+        self.assertEqual(cfg_implicit.config_sha256, legacy_expected)
+        self.assertEqual(cfg_implicit.config_json.encode("utf-8"), P.packed(raw))
+
+    def test_b0_2_protocol_in_hash_and_hard_constraints(self):
+        cfg = B.BatchConfig.from_dict(auth_cfg_dict())
+        body = json.loads(cfg.config_json)
+        self.assertEqual(body["protocol"], "rv-s1-b0.2")
+        self.assertEqual(cfg.body()["protocol"], "rv-s1-b0.2")
+        self.assertEqual(cfg.to_dict()["protocol"], "rv-s1-b0.2")
+        self.assertEqual(B.BatchConfig.from_json(cfg.config_json).config_sha256,
+                         cfg.config_sha256)
+        self.assertEqual(B.BatchConfig(**cfg.to_dict()).config_sha256, cfg.config_sha256)
+        self.assertNotEqual(cfg.config_sha256,
+                            B.BatchConfig.from_dict(dict(auth_cfg_dict(),
+                                                        protocol="rv-s1-b0.1")).config_sha256)
+        bad = (
+            dict(mode="shard"),
+            dict(mode="incremental"),
+            dict(concurrency=2),
+            dict(fetch_catalog=True),
+            dict(include_anchors=True),
+            dict(store_min_gap_s=2.59),
+            dict(store_min_gap_s=1.0),
+        )
+        for overrides in bad:
+            with self.subTest(overrides=overrides):
+                self.assertInvalid("CONFIG_PROTOCOL", B.BatchConfig.from_dict,
+                                   auth_cfg_dict(**overrides))
+        for bad_proto in ("rv-s1-b0.3", "RV-S1-B0.2", "", 123, None):
+            self.assertInvalid("CONFIG_PROTOCOL", B.BatchConfig.from_dict,
+                               auth_cfg_dict(protocol=bad_proto))
+        with patch.object(B.sys, "platform", "linux"):
+            self.assertInvalid("CONFIG_PROTOCOL", B.BatchConfig.from_dict, auth_cfg_dict())
+        # Minimum pacing boundary 2.6 accepted.
+        self.assertEqual(B.BatchConfig.from_dict(auth_cfg_dict(store_min_gap_s=2.6)).protocol,
+                         "rv-s1-b0.2")
+
+    def test_b0_2_plan_target_stages_locked_to_html(self):
+        plan = {
+            "schema": PLAN.PLAN_SCHEMA, "kind": "retry_gap", "mode": "retry_gap",
+            "batch_id": "auth-unit-1", "protocol": "rv-s1-b0.2",
+            "items": [dict(ordinal=1, appid=900101, cohort="retry_gap",
+                           force_full=0, target_stages=["html"])],
+        }
+        cfg = B.BatchConfig.from_dict(auth_cfg_dict())
+        self.assertEqual(len(C.validate_plan(plan, cfg)), 1)
+        bad_plan = dict(plan, items=[dict(plan["items"][0], target_stages=["html", "detail"])])
+        self.assertInvalid("TARGET_STAGES", C.validate_plan, bad_plan, cfg)
+        wrong_proto_plan = dict(plan, protocol="rv-s1-b0.1")
+        self.assertInvalid("PROTOCOL", C.validate_plan, wrong_proto_plan, cfg)
+
+
+class AuthProtocolTests(BatchCase):
+    def test_frozen_constants_and_cookie_header_whitelist(self):
+        self.assertEqual(C.AUTH_UA, "RV-Steam-local-sample/1.0")
+        self.assertEqual(C.AUTH_ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        self.assertEqual(C.AUTH_ACCEPT_ENCODING, "identity")
+        self.assertEqual(C.AUTH_TIMEOUT_S, 12)
+        self.assertEqual(C.MAX_BODY, 16 * 1024 * 1024)
+        self.assertEqual(C.AUTH_FIXED_AGE_PARAMS, (
+            ("wants_mature_content", "1"),
+            ("birthtime", "536457600"),
+            ("lastagecheckage", "1-January-1987"),
+            ("Steam_Language", "english"),
+        ))
+        self.assertEqual(C.AUTH_COOKIE_ORDER, ("steamLoginSecure", "sessionid"))
+        creds = {"steamLoginSecure": SYNTH_STEAM_COOKIE,
+                 "sessionid": SYNTH_SESSION_COOKIE}
+        headers = C.auth_request_headers(creds)
+        self.assertEqual(headers["User-Agent"], "RV-Steam-local-sample/1.0")
+        self.assertEqual(headers["Accept-Language"], "en-US,en;q=0.9")
+        self.assertEqual(headers["Accept-Encoding"], "identity")
+        cookie = headers["Cookie"]
+        for name, value in C.AUTH_FIXED_AGE_PARAMS:
+            self.assertIn(f"{name}={value}", cookie)
+        self.assertIn(f"steamLoginSecure={SYNTH_STEAM_COOKIE}", cookie)
+        self.assertIn(f"sessionid={SYNTH_SESSION_COOKIE}", cookie)
+        self.assertNotIn("g_sessionID", cookie)
+        self.assertEqual(P.request_spec("html", 900001, "english"),
+                         ("store.steampowered.com", "/app/900001/", {"l": "english"}))
+
+    def test_classify_location_closed_set(self):
+        base = "https://store.steampowered.com/app/900001/?l=english"
+        cases = [
+            ("https://store.steampowered.com/login/?redir=/app/900001", "login"),
+            ("/login/home", "login"),
+            ("https://steamcommunity.com/login/home", "login"),
+            ("https://store.steampowered.com/agecheck/app/900001/", "agecheck"),
+            ("https://evil.example.com/login", "other"),
+            ("https://store.steampowered.com/app/900001/Some-Game/?snr=1", "same_app_slug"),
+            ("/app/900001", "same_app_slug"),
+            ("https://store.steampowered.com/", "store_home"),
+            ("https://store.steampowered.com/index.htm", "store_home"),
+            ("/", "store_home"),
+            ("/app/900002/Other/", "other"),
+            ("/wishlist/", "other"),
+            ("", "other"),
+            (None, "other"),
+            ("/\r\nSet-Cookie: x", "other"),
+        ]
+        for loc, expected in cases:
+            with self.subTest(loc=loc):
+                self.assertEqual(C.classify_location(base, loc, 900001), expected)
+
+    def test_get_once_auth_headers_scope_and_set_cookie_ignored(self):
+        captured = {}
+
+        class FakeResponse:
+            status = 200
+            length = None
+
+            def getheader(self, name):
+                table = {
+                    "Content-Encoding": "identity",
+                    "Set-Cookie": f"steamLoginSecure={SYNTH_STEAM_COOKIE}; Path=/",
+                    "Retry-After": None,
+                }
+                return table.get(name)
+
+            def read(self, n):
+                return auth_html_wire(900011)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        class FakeConn:
+            def __init__(self, host, port=None, context=None, timeout=None):
+                captured["init"] = (host, port, context, timeout)
+
+            def set_debuglevel(self, level):
+                captured["debuglevel"] = level
+
+            def request(self, method, path, headers=None):
+                captured["request"] = (method, path, dict(headers))
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                captured["closed"] = True
+
+        tls = C.context()
+        creds = {"steamLoginSecure": SYNTH_STEAM_COOKIE,
+                 "sessionid": SYNTH_SESSION_COOKIE}
+        with patch.object(C.http.client, "HTTPSConnection", FakeConn), \
+                patch.object(C.time, "sleep") as sleep_mock:
+            out = C.get_once_auth(dict(stage="html", appid=900011, arg="english"),
+                                  tls, None, creds=creds)
+        self.assertEqual(captured["init"], ("store.steampowered.com", 443, tls, 12))
+        self.assertTrue(tls.verify_mode == C.ssl.CERT_REQUIRED and tls.check_hostname)
+        method, path, sent_headers = captured["request"]
+        self.assertEqual((method, path), ("GET", "/app/900011/?l=english"))
+        self.assertEqual(sent_headers["User-Agent"], "RV-Steam-local-sample/1.0")
+        self.assertEqual(sent_headers["Accept-Language"], "en-US,en;q=0.9")
+        self.assertEqual(sent_headers["Accept-Encoding"], "identity")
+        self.assertTrue(sleep_mock.called and 0 <= sleep_mock.call_args[0][0] <= 0.6)
+        self.assertTrue(captured["closed"])
+        self.assertEqual(out["status"], 200)
+        self.assertNotIn("set-cookie", {k.lower() for k in out["headers"]})
+        self.assertNotIn("set-cookie", json.dumps(out["headers"]).lower())
+        self.assertNotIn(SYNTH_STEAM_COOKIE, str(out))
+        # Non-html or wrong arg refused before any connection.
+        with patch.object(C.http.client, "HTTPSConnection") as ctor:
+            with self.assertRaises(P.Invalid):
+                C.get_once_auth(dict(stage="detail", appid=900011, arg="english"),
+                                tls, None, creds=creds)
+            self.assertFalse(ctor.called)
+
+    def test_three_tier_error_codes_and_location_never_leaks(self):
+        creds = {"steamLoginSecure": SYNTH_STEAM_COOKIE,
+                 "sessionid": SYNTH_SESSION_COOKIE}
+        appid = 900021
+        # S1 normal page with 15 tags and g_sessionID-like content present in HTML.
+        tags15 = [f"TagName{k}" for k in range(15)]
+        html = auth_html_wire(appid, tags15, extra=f'<script>var g_sessionID="{SYNTH_G_SESSION}";</script>')
+        out = C.classify_auth_response(appid, 200, {"Set-Cookie": "sessionid=whatever"},
+                                       html, creds=creds)
+        self.assertIsNone(out["error"])
+        self.assertEqual(P.parse_html_tags_only(out["body_out"], appid=appid), tags15)
+        self.assertEqual(out["wire_sha"], P.digest(html))
+        self.assertEqual(out["wire_bytes"], len(html))
+        self.assertNotIn(b"<html", out["body_out"])
+        # Projection schema strictness and decode idempotence.
+        res, norm = P.decode("html", appid, "english", out["body_out"], time.time(),
+                             protocol="rv-s1-b0.2")
+        self.assertEqual(res, {"tags": 15})
+        self.assertEqual(norm, out["body_out"])
+        for bad_obj in (
+                dict(appid=appid, format="html_tags_only", lang="en", tags=tags15, ts="x"),
+                dict(appid=appid + 1, format="html_tags_only", lang="en", tags=tags15),
+                dict(appid=appid, format="html_tags_only", lang="zh", tags=tags15),
+                dict(appid=appid, format="html_tags_only", lang="en", tags=["A", "A"]),
+                dict(appid=appid, format="html_tags_only", lang="en", tags=[])):
+            self.assertRaises(P.Invalid, P.parse_html_tags_only, P.packed(bad_obj),
+                              appid=appid)
+        self.assertRaises(P.Invalid, P.parse_html_tags_only,
+                          b'{"appid":1,"format":"html_tags_only","lang":"en", "tags":["A"]}')
+        self.assertRaises(P.Invalid, P.decode, "review", appid, "all",
+                          out["body_out"], time.time(), "rv-s1-b0.2")
+
+        # Tier 1 stop codes.
+        for status in (401, 403, 429):
+            r = C.classify_auth_response(appid, status, {}, b"", creds=creds)
+            self.assertEqual(r["error"], f"HTTP_{status}")
+            self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+            self.assertIn(r["error"], L.AUTH_STOP_ERROR_CODES)
+        for challenge_body in (b'<html><div id="captcha"></div></html>',
+                               b'<html><title>Access Denied</title></html>'):
+            r = C.classify_auth_response(appid, 200, {}, challenge_body, creds=creds)
+            self.assertEqual(r["error"], "CHALLENGE")
+            self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+        for r in (C.classify_auth_response(appid, None, transport_error="TLS"),
+                  C.classify_auth_response(appid, None, transport_error="INTERNAL")):
+            self.assertIn(r["error"], ("TLS", "INTERNAL"))
+            self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+
+        # Redirects: login/agecheck stop, others are item REDIRECT_OTHER with subtype.
+        marker_url = "https://store.steampowered.com/login/?redir=UNIQUE_RAW_LOC_SECRET_MARK"
+        r_login = C.classify_auth_response(appid, 302, {"Location": marker_url}, None, creds)
+        self.assertEqual((r_login["error"], r_login["redirect_class"]),
+                         ("LOGIN_REDIRECT", "login"))
+        self.assertTrue(L.is_block("rv-s1-b0.2", r_login["http"], r_login["error"]))
+        self.assertNotIn("UNIQUE_RAW_LOC_SECRET_MARK", str(r_login))
+        r_age = C.classify_auth_response(appid, 302, {"Location": "/agecheck/app/900021/"},
+                                         None, creds)
+        self.assertEqual((r_age["error"], r_age["redirect_class"]),
+                         ("AGECHECK_302", "agecheck"))
+        for loc, sub in (("/", "store_home"),
+                         (f"/app/{appid}/Same-Slug/", "same_app_slug"),
+                         ("/wishlist/uniqueslug/", "other")):
+            r = C.classify_auth_response(appid, 302, {"Location": loc}, None, creds)
+            self.assertEqual(r["error"], "REDIRECT_OTHER")
+            self.assertEqual(r["redirect_class"], sub)
+            self.assertFalse(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+
+        # Tier 2 item terminal: SITE_ERROR (two forms), HTTP_404; never block.
+        s1 = C.classify_auth_response(appid, 200, {}, b"<html><title>Site Error</title></html>", creds)
+        s2 = C.classify_auth_response(
+            appid, 200, {},
+            b'<html lang="en"><body>This item is unavailable in your region right now.</body></html>',
+            creds)
+        for s in (s1, s2):
+            self.assertEqual(s["error"], "SITE_ERROR")
+            self.assertIn(s["error"], L.AUTH_ITEM_ERRORS)
+            self.assertTrue(s["has_site_error_marker"])
+            self.assertIsNone(s["tag_count"])
+            self.assertIsNone(s["body_out"])
+        s404 = C.classify_auth_response(appid, 404, {}, b"not found", creds)
+        self.assertEqual(s404["error"], "HTTP_404")
+        self.assertIn("HTTP_404", L.AUTH_ITEM_ERRORS)
+
+        # Tier 3 retryable once codes.
+        r_to = C.classify_auth_response(appid, None, transport_error="TIMEOUT")
+        r_tr = C.classify_auth_response(appid, None, transport_error="TRANSPORT")
+        r_enc = C.classify_auth_response(appid, 200, {"Content-Encoding": "gzip"}, b"\x1f\x8b", creds)
+        r500 = C.classify_auth_response(appid, 500, {}, b"err", creds)
+        for r in (r_to, r_tr, r_enc, r500):
+            self.assertIn(r["error"], L.AUTH_RETRY_ERRORS)
+            self.assertFalse(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
+            self.assertIsNone(r["body_out"])
+
+    def test_attempt_auth_source_digest_and_secret_guard(self):
+        creds = {"steamLoginSecure": SYNTH_STEAM_COOKIE,
+                 "sessionid": SYNTH_SESSION_COOKIE}
+        appid = 900031
+        raw_html = auth_html_wire(appid, [f"T{k}" for k in range(12)])
+        ev, body, diag = C.attempt_auth(
+            dict(stage="html", appid=appid, arg="english", job=1), 1, None,
+            {"protocol": "rv-s1-b0.2"},
+            lambda j, t, c: dict(status=200, headers={}, body=raw_html), creds=creds)
+        self.assertIsNone(ev["error"])
+        self.assertEqual(ev["wire_sha"], P.digest(raw_html))
+        self.assertEqual(ev["wire_bytes"], len(raw_html))
+        self.assertEqual(P.parse_html_tags_only(body, appid=appid), [f"T{k}" for k in range(12)])
+        self.assertNotEqual(body, raw_html)
+        self.assertNotEqual(P.digest(body), ev["wire_sha"])
+        self.assertEqual(diag["tag_count"], 12)
+
+        # Runtime guard: steamLoginSecure value echoed -> SECRET_GUARD, stop set, zero body.
+        import threading
+        stop = threading.Event()
+        leaked_html = auth_html_wire(appid, extra=f"<!-- {SYNTH_STEAM_COOKIE} -->")
+        ev2, body2, diag2 = C.attempt_auth(
+            dict(stage="html", appid=appid, arg="english"), 2, None,
+            {"protocol": "rv-s1-b0.2"},
+            lambda j, t, c: dict(status=200, headers={}, body=leaked_html),
+            creds=creds, stop=stop)
+        self.assertEqual(ev2["error"], "SECRET_GUARD")
+        self.assertIsNone(body2)
+        self.assertTrue(stop.is_set())
+        self.assertIsNone(diag2["tag_count"])
+        self.assertNotIn(SYNTH_STEAM_COOKIE, P.packed(ev2).decode() + P.packed(diag2).decode())
+
+        # Sessionid / g_sessionID values in body do NOT trip runtime SECRET_GUARD.
+        sess_html = auth_html_wire(appid, extra=f"sessionid={SYNTH_SESSION_COOKIE} g_sessionID={SYNTH_G_SESSION}")
+        ev3, body3, _ = C.attempt_auth(
+            dict(stage="html", appid=appid, arg="english"), 3, None,
+            {"protocol": "rv-s1-b0.2"},
+            lambda j, t, c: dict(status=200, headers={}, body=sess_html), creds=creds)
+        self.assertIsNone(ev3["error"])
+        self.assertIsNotNone(body3)
+
+
+class AuthCredentialStoreTests(unittest.TestCase):
+    """Offline DPAPI CurrentUser + ACL tests using SYNTHETIC cookies in system temp.
+
+    Never touches %LOCALAPPDATA% default store or any real browser cookie.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()  # system temp, outside repo
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.cred_path = self.root / "store" / "cred.dpapi"
+        self.cookies = {"steamLoginSecure": SYNTH_STEAM_COOKIE,
+                        "sessionid": SYNTH_SESSION_COOKIE}
+
+    def assertInvalid(self, code, func, *args, **kwargs):
+        with self.assertRaises(P.Invalid) as caught:
+            func(*args, **kwargs)
+        self.assertEqual(caught.exception.args[0], code)
+
+    def test_import_status_clear_roundtrip_and_acl_outside_repo(self):
+        exported = {"cookies": [
+            {"name": "steamLoginSecure", "value": SYNTH_STEAM_COOKIE},
+            {"name": "sessionid", "value": SYNTH_SESSION_COOKIE},
+            {"name": "g_sessionID", "value": SYNTH_G_SESSION},
+            {"name": "Steam_Language", "value": "english"},
+        ]}
+        st = C.cred_import(exported, self.cred_path)
+        self.assertTrue(st["present"] and st["decryptable"])
+        self.assertEqual(st["cookie_names"], ["sessionid", "steamLoginSecure"])
+        self.assertTrue(st["steamLoginSecure_present"] and st["sessionid_present"])
+        self.assertTrue(st["size_bytes"] > 0)
+        st_text = json.dumps(st)
+        self.assertNotIn(SYNTH_STEAM_COOKIE, st_text)
+        self.assertNotIn(SYNTH_SESSION_COOKIE, st_text)
+        raw_disk = self.cred_path.read_bytes()
+        self.assertNotIn(SYNTH_STEAM_COOKIE.encode(), raw_disk)
+        self.assertNotIn(SYNTH_SESSION_COOKIE.encode(), raw_disk)
+        self.assertTrue(C.verify_cred_acl(self.cred_path))
+        loaded = C.cred_load(self.cred_path)
+        self.assertEqual(loaded, self.cookies)
+        # Without replace refused; with replace succeeds.
+        self.assertInvalid("CRED_EXISTS", C.cred_import, exported, self.cred_path)
+        C.cred_import(exported, self.cred_path, replace=True)
+        # Inside-repo destination is refused and never created.
+        inside = L.BASE / "_scratch" / "should_not_exist_cred_test" / "cred.dpapi"
+        self.assertInvalid("CRED_PATH", C.cred_import, exported, inside)
+        self.assertFalse(inside.parent.exists())
+        # Bad values rejected.
+        self.assertInvalid("CREDENTIAL", C.cred_import,
+                           {"steamLoginSecure": "short"}, self.cred_path)
+        self.assertInvalid("CREDENTIAL", C.cred_import,
+                           {"steamLoginSecure": "bad;value_1234567890"}, self.cred_path)
+        # Clear wipes and removes; second clear idempotent.
+        res = C.cred_clear(self.cred_path)
+        self.assertTrue(res["cleared"])
+        self.assertFalse(self.cred_path.exists())
+        self.assertFalse(C.cred_clear(self.cred_path)["cleared"])
+        self.assertFalse(C.cred_status(self.cred_path)["present"])
+
+    def test_import_from_file_delete_source_and_symlink_guard(self):
+        src = self.root / "export_plaintext.json"
+        src.write_text(json.dumps({"steamLoginSecure": SYNTH_STEAM_COOKIE}), encoding="utf-8")
+        out = C.cred_import(src, self.cred_path, delete_source=True)
+        self.assertTrue(out["source_deleted"])
+        self.assertFalse(src.exists())
+        # Symlink target rejected (skip when OS privileges disallow symlinks).
+        link = self.root / "link_cred.dpapi"
+        real = self.root / "real_target.bin"
+        real.write_bytes(b"0123456789")
+        try:
+            link.symlink_to(real)
+        except OSError:
+            return
+        self.assertInvalid("CRED_PATH", C.cred_status, link)
+        self.assertInvalid("CRED_PATH", C.cred_clear, link)
+        self.assertTrue(real.is_file())
+
+    def test_cred_check_gates_once_per_import_audit_and_offline_transport(self):
+        C.cred_import(self.cookies, self.cred_path)
+        calls = []
+
+        def fake_get(job, headers):
+            calls.append((job["appid"], dict(headers)))
+            return dict(status=200, headers={},
+                        body=auth_html_wire(job["appid"], [f"Tag{i}" for i in range(8)]))
+
+        # Default refuses without allow_network and sends zero requests.
+        self.assertInvalid("AUTH_CHECK_FORBIDDEN", C.cred_check, self.cred_path,
+                           check_appid=900101, transport=fake_get)
+        self.assertInvalid("AUTH_CHECK_FORBIDDEN", C.cred_check, self.cred_path,
+                           check_appid=900101, allow_network=True, auth_ticket="  ",
+                           transport=fake_get)
+        self.assertEqual(calls, [])
+        res = C.cred_check(self.cred_path, check_appid=900101, allow_network=True,
+                           auth_ticket="RV-AUTHZ-STAGE4-FIXTURE", transport=fake_get)
+        self.assertTrue(res["ok"] and res["http"] == 200 and res["requests_sent"] == 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(SYNTH_STEAM_COOKIE, calls[0][1]["Cookie"])
+        # Audit row exists, contains request count and zero cookie values.
+        audit_file = self.cred_path.parent / C.CRED_AUDIT_FILENAME
+        audit_raw = audit_file.read_bytes().decode("utf-8")
+        self.assertNotIn(SYNTH_STEAM_COOKIE, audit_raw)
+        self.assertNotIn(SYNTH_SESSION_COOKIE, audit_raw)
+        self.assertEqual(len(audit_raw.strip().splitlines()), 1)
+        # Second check for same import refused, no second request.
+        self.assertInvalid("AUTH_CHECK_ALREADY_USED", C.cred_check, self.cred_path,
+                           check_appid=900101, allow_network=True,
+                           auth_ticket="RV-AUTHZ-STAGE4-FIXTURE", transport=fake_get)
+        self.assertEqual(len(calls), 1)
+        # Re-import produces a new blob (new import_id) so one new check is allowed.
+        C.cred_import(self.cookies, self.cred_path, replace=True)
+        res2 = C.cred_check(self.cred_path, check_appid=900101, allow_network=True,
+                            auth_ticket="RV-AUTHZ-STAGE4-FIXTURE-2", transport=fake_get)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(len(calls), 2)
+        # Login redirect result is reported without following redirect.
+        def login_redirect(job, headers):
+            calls.append(("redirect", job["appid"]))
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/login/?goto=/"},
+                        body=None)
+        C.cred_import(self.cookies, self.cred_path, replace=True)
+        res3 = C.cred_check(self.cred_path, check_appid=900102, allow_network=True,
+                            auth_ticket="RV-AUTHZ-STAGE4-FIXTURE-3", transport=login_redirect)
+        self.assertFalse(res3["ok"])
+        self.assertEqual((res3["error"], res3["http"], res3["requests_sent"]),
+                         ("LOGIN_REDIRECT", 302, 1))
+        self.assertEqual(calls[-1], ("redirect", 900102))
+
+    def test_scan_secret_leaks_detects_both_values_and_key_fragments(self):
+        d = self.root / "scan_target"
+        d.mkdir()
+        clean = d / "clean.json"
+        clean.write_bytes(P.packed({"tags": ["Action", "Indie"]}))
+        self.assertEqual(C.scan_secret_leaks([d], self.cookies), [])
+        (d / "leak1.json").write_bytes(f"cookie: {SYNTH_STEAM_COOKIE}".encode())
+        (d / "leak2.txt").write_text(f"g_sessionID={SYNTH_G_SESSION}", encoding="utf-8")
+        (d / "keyfrag.txt").write_text("contains SteamLoginSecure name", encoding="utf-8")
+        leaks = C.scan_secret_leaks([d], self.cookies)
+        self.assertEqual({Path(x).name for x in leaks},
+                         {"leak1.json", "leak2.txt", "keyfrag.txt"})
 
 
 if __name__ == "__main__":

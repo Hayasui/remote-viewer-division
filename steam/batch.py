@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import ALLOWED_PROTOCOLS, PROTOCOL, PROTOCOL_AUTH
 from .protocol import Invalid, digest, packed, require
 
 # "catalog" is the plan-less 0-sample pure directory snapshot batch: fetch_catalog must
@@ -83,6 +86,7 @@ class BatchConfig:
     plan_sha256: str | None
     fetch_catalog: bool
     include_anchors: bool
+    protocol: str = PROTOCOL
     config_json: str = field(init=False, repr=False, compare=False)
     config_sha256: str = field(init=False, repr=False)
     valid_from_epoch: float = field(init=False, repr=False, compare=False)
@@ -133,12 +137,27 @@ class BatchConfig:
         object.__setattr__(self, "valid_until_epoch", until_epoch)
         object.__setattr__(self, "review_min_gap_s", float(self.review_min_gap_s))
         object.__setattr__(self, "store_min_gap_s", float(self.store_min_gap_s))
+        # Protocol tag: absent from canonical bytes for rv-s1-b0.1 (zero drift),
+        # written into the canonical body for rv-s1-b0.2 only.
+        require(type(self.protocol) is str and self.protocol in ALLOWED_PROTOCOLS,
+                "CONFIG_PROTOCOL")
+        if self.protocol == PROTOCOL_AUTH:
+            # Windows-local, single-threaded html-only retry_gap channel.
+            require(os.name == "nt" and sys.platform == "win32", "CONFIG_PROTOCOL")
+            require(self.mode == "retry_gap", "CONFIG_PROTOCOL")
+            require(self.concurrency == 1, "CONFIG_PROTOCOL")
+            require(self.fetch_catalog is False and self.include_anchors is False,
+                    "CONFIG_PROTOCOL")
+            require(self.store_min_gap_s >= 2.6, "CONFIG_PROTOCOL")
         canonical = packed(self.body()).decode("utf-8")
         object.__setattr__(self, "config_json", canonical)
         object.__setattr__(self, "config_sha256", digest(canonical.encode("utf-8")))
 
     def body(self):
-        return {name: getattr(self, name) for name in ALL_FIELDS}
+        body = {name: getattr(self, name) for name in ALL_FIELDS}
+        if self.protocol != PROTOCOL:
+            body["protocol"] = self.protocol
+        return body
 
     def to_dict(self):
         return self.body()
@@ -154,11 +173,15 @@ class BatchConfig:
     @classmethod
     def from_dict(cls, raw):
         require(isinstance(raw, dict), "CONFIG_TYPE")
-        extra = set(raw) - set(ALL_FIELDS)
+        extra = set(raw) - set(ALL_FIELDS) - {"protocol"}
         require(not extra, "CONFIG_UNKNOWN")
         missing = set(REQUIRED_FIELDS) - set(raw)
         require(not missing, "CONFIG_MISSING")
+        protocol = raw.get("protocol", PROTOCOL)
+        require(type(protocol) is str and protocol in ALLOWED_PROTOCOLS,
+                "CONFIG_PROTOCOL")
         values = {}
+        values["protocol"] = protocol
         require(type(raw["batch_id"]) is str, "CONFIG_TYPE")
         require(BATCH_ID_RE.fullmatch(raw["batch_id"]) and ".." not in raw["batch_id"]
                 and not raw["batch_id"].endswith(".once"), "CONFIG_BATCH_ID")

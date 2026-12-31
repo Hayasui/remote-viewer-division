@@ -8,6 +8,8 @@ from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
 
+from . import ALLOWED_PROTOCOLS, PROTOCOL, PROTOCOL_AUTH
+
 API = "api.steampowered.com"
 STORE = "store.steampowered.com"
 CATALOG = "/IStoreService/GetAppList/v1/"
@@ -286,8 +288,76 @@ def store_tags(raw, appid):
     return html.tags
 
 
-def decode(stage, appid, arg, raw, timestamp):
-    """Return metadata and the permitted evidence bytes, never review bodies."""
+HTML_TAGS_FORMAT = "html_tags_only"
+HTML_TAGS_KEYS = frozenset(("appid", "format", "lang", "tags"))
+MAX_HTML_TAGS = 20
+
+
+def _clean_html_tags(tags):
+    require(isinstance(tags, list) and 0 < len(tags) <= MAX_HTML_TAGS,
+            "HTML_TAGS_SCHEMA")
+    for tag in tags:
+        require(type(tag) is str and bool(tag) and tag == tag.strip()
+                and " ".join(tag.split()) == tag
+                and all(ord(ch) >= 0x20 for ch in tag), "HTML_TAGS_SCHEMA")
+    require(len(set(tags)) == len(tags), "HTML_TAGS_SCHEMA")
+    return list(tags)
+
+
+def html_tags_only_bytes(appid, tags):
+    """Canonical ``html_tags_only`` projection bytes (sorted keys, compact, UTF-8).
+
+    Contains only ``appid``, ``format``, ``lang`` and ordered unique non-empty
+    ``tags``: no timestamp, no digest, no raw HTML and no cookie/session field.
+    """
+    require(type(appid) is int and appid > 0, "HTML_TAGS_SCHEMA")
+    clean = _clean_html_tags(tags)
+    return packed({"appid": appid, "format": HTML_TAGS_FORMAT, "lang": "en",
+                   "tags": clean})
+
+
+def parse_html_tags_only(raw, appid=None):
+    """Validate a canonical ``html_tags_only`` projection and return its tag list."""
+    require(isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= 65536,
+            "HTML_TAGS_SCHEMA")
+    data = bytes(raw)
+    try:
+        obj = parse_json(data)
+    except Invalid:
+        raise Invalid("HTML_TAGS_SCHEMA") from None
+    require(isinstance(obj, dict) and set(obj) == HTML_TAGS_KEYS,
+            "HTML_TAGS_SCHEMA")
+    require(obj["format"] == HTML_TAGS_FORMAT and obj["lang"] == "en",
+            "HTML_TAGS_SCHEMA")
+    require(type(obj["appid"]) is int and obj["appid"] > 0, "HTML_TAGS_SCHEMA")
+    if appid is not None:
+        require(type(appid) is int and obj["appid"] == appid, "HTML_TAGS_SCHEMA")
+    tags = _clean_html_tags(obj["tags"])
+    require(packed(obj) == data, "HTML_TAGS_SCHEMA")
+    return tags
+
+
+def html_tags_for_protocol(protocol, raw, appid):
+    """Parse stored html evidence by protocol: b0.1 HTML vs b0.2 projection."""
+    require(protocol in ALLOWED_PROTOCOLS, "PROTOCOL")
+    if protocol == PROTOCOL_AUTH:
+        return parse_html_tags_only(raw, appid=appid)
+    return store_tags(raw, appid)
+
+
+def decode(stage, appid, arg, raw, timestamp, protocol=PROTOCOL):
+    """Return metadata and the permitted evidence bytes, never review bodies.
+
+    For ``(protocol='rv-s1-b0.2', stage='html')`` ``raw`` is the stored
+    ``html_tags_only`` projection, not raw HTML; decoding it returns the same
+    canonical bytes so REPARSE stays idempotent. Raw b0.2 HTML responses are
+    classified in memory in ``collect`` and never passed here.
+    """
+    require(protocol in ALLOWED_PROTOCOLS, "PROTOCOL")
+    if protocol == PROTOCOL_AUTH:
+        require(stage == "html", "TARGET_STAGES")
+        tags = parse_html_tags_only(raw, appid=appid)
+        return {"tags": len(tags)}, html_tags_only_bytes(appid, tags)
     require(raw, "EMPTY")
     if stage == "catalog":
         rows, more = catalog_page(raw, appid, arg)

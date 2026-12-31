@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from . import PROTOCOL, RUN, SCHEMA
+from . import PROTOCOL, PROTOCOL_AUTH, ALLOWED_PROTOCOLS, RUN, SCHEMA
 from . import batch as BATCH
 from . import ledger as L
 from . import plan as PLAN
@@ -30,6 +30,16 @@ FORMAT_V1 = "steam-local-evidence-1"
 FORMAT = FORMAT_V1
 FORMAT_V2 = "steam-batch-evidence-2"
 INDEX = ("control", "workers", "sample", "jobs", "attempts")
+AUTH_DIAG_MEMBER = "index/auth_diag.jsonl"
+
+
+def _raw_kind(protocol, stage):
+    """Archive member kind: b0.2 html stores html_tags_only, b0.1 unchanged."""
+    if stage == "review":
+        return "review_counts_only"
+    if protocol == PROTOCOL_AUTH and stage == "html":
+        return "html_tags_only"
+    return stage
 ORDER = ("singleton", "id", "cohort,ordinal", "id", "seq")
 CATALOG_FIELDS = ("appid", "name", "last_modified", "price_change_number")
 CONTROL_FIELDS = frozenset(("singleton", "run", "protocol", "started", "mono", "deadline",
@@ -382,7 +392,7 @@ def _record(name, size, sha256, rows, kind):
 def _v2_config(c):
     """Validate a frozen v2 control row and return its parsed authorization config."""
     P.require(set(c) == V2_CONTROL_FIELDS and c["singleton"] == 1 and
-              c["protocol"] == PROTOCOL and c["status"] in L.CLOSED and
+              c["protocol"] in ALLOWED_PROTOCOLS and c["status"] in L.CLOSED and
               c["stopped"] is not None and isinstance(c["config_json"], str) and
               isinstance(c["config_sha256"], str), "CONTROL")
     P.require(P.digest(c["config_json"].encode("utf-8")) == c["config_sha256"], "CONFIG_TAMPER")
@@ -391,6 +401,7 @@ def _v2_config(c):
     except (ValueError, TypeError):
         raise P.Invalid("CONFIG_TAMPER") from None
     P.require(cfg.config_json == c["config_json"] and cfg.config_sha256 == c["config_sha256"]
+              and cfg.protocol == c["protocol"]
               and cfg.batch_id == c["run"] and cfg.mode == c["mode"] and
               cfg.max_calls == c["max_calls"] and cfg.concurrency == c["concurrency"] and
               cfg.reserve_seconds == c["reserve_s"] and
@@ -475,7 +486,8 @@ def _catalog_serial(rows):
 def _check_v2_manifest(m, c, cfg):
     P.require(isinstance(m, dict) and set(m) == V2_MANIFEST_FIELDS, "VERSION")
     P.require(m["format"] == FORMAT_V2 and m["source"] == "Steam" and m["task"] == V2_TASK and
-              m["protocol"] == PROTOCOL and m["batch_id"] == c["run"] and
+              m["protocol"] in ALLOWED_PROTOCOLS and m["protocol"] == c["protocol"] and
+              m["batch_id"] == c["run"] and
               m["mode"] == c["mode"] and m["config_sha256"] == c["config_sha256"] and
               m["concurrency"] == c["concurrency"], "VERSION")
     P.require(type(m["shard_total"]) is int and m["shard_total"] >= 1 and
@@ -510,10 +522,12 @@ def _read_member(z, name, expected_bytes, expected_sha, cap=MAX_MEMBER_BYTES):
 class BundleReader:
     """Verified v2 shard reader. Raw bodies are read from the zip on demand, one at a time."""
 
-    def __init__(self, path, sha256, manifest, tables, catalog, records):
+    def __init__(self, path, sha256, manifest, tables, catalog, records, auth_diag=None):
         self.path = Path(path)
         self.sha256 = sha256
         self.manifest = manifest
+        self.protocol = manifest.get("protocol", PROTOCOL)
+        self.auth_diag = auth_diag
         self.control = tables["control"][0]
         self.workers = tables["workers"]
         self.samples = tables["sample"]
@@ -772,7 +786,7 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
 
 
 def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=None,
-                         raw_names=None):
+                         raw_names=None, auth_diag=None):
     """Verify v2 concurrency, block-drain, pacing and per-mode job invariants.
 
     ``load(name)`` must return one raw member's bytes (with its record digest already
@@ -805,8 +819,7 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
     P.require(_catalog_serial(attempts), "CATALOG_PARALLEL")
     P.require(scan_overlap(attempts)["peak"] <= min(c["concurrency"], BATCH.HARD_CONCURRENCY),
               "CONCURRENCY_EXCEEDED")
-    blocks = [row for row in attempts if row["http"] in (401, 403, 429) or
-              row["error"] in L.BLOCK_ERRORS]
+    blocks = [row for row in attempts if L.is_block(cfg.protocol, row["http"], row["error"])]
     if blocks:
         block_finished = min(row["finished"] for row in blocks)
         P.require(all(row["started"] <= block_finished for row in attempts),
@@ -865,13 +878,16 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
         P.require(isinstance(row["wire_bytes"], int) and row["wire_bytes"] > 0 and
                   isinstance(row["wire_sha"], str) and
                   re.fullmatch("[0-9a-f]{64}", row["wire_sha"]), "WIRE_METADATA")
-        if stage != "review":
+        if stage != "review" and not (cfg.protocol == PROTOCOL_AUTH and stage == "html"):
+            # b0.2 html stores html_tags_only projection bytes rather than raw
+            # HTML; wire_bytes/wire_sha above still pin the source response.
             P.require(row["wire_sha"] == row["sha256"] and row["wire_bytes"] == len(data),
                       "RAW_WIRE")
-        result, normalized = P.decode(stage, appid, arg, data, row["finished"])
+        result, normalized = P.decode(stage, appid, arg, data, row["finished"],
+                                      protocol=cfg.protocol)
         P.require(data == normalized and P.packed(result).decode() == job["result"],
                   "REPARSE")
-        expected_kind = "review_counts_only" if stage == "review" else stage
+        expected_kind = _raw_kind(cfg.protocol, stage)
         P.require(item["kind"] == expected_kind and
                   item["rows"] == (result["n"] if stage == "catalog" else 1), "RAW_ROWS")
         if stage == "catalog":
@@ -897,7 +913,7 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
             status = "ok"
         elif len(history) == 2:
             status = "failed"
-        elif job["stage"] != "catalog" and history[-1]["error"] in L.ITEM_ERRORS:
+        elif job["stage"] != "catalog" and history[-1]["error"] in L.item_errors_for(cfg.protocol):
             # F6b: new ledgers make a single-item anomaly terminal on its first attempt
             # ("failed"). Older steam-batch-evidence-2 archives (format unchanged: B5
             # c2/c4, B6-C) kept the same try_no=1 record in "wait"; accept both here.
@@ -913,6 +929,26 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
                                             for j in jobs.values()), "EARLY_DONE")
     P.require(c["pending"] == sum(1 for j in jobs.values()
                                   if j["state"] in ("queued", "wait")), "PENDING_COUNT")
+    if cfg.protocol == PROTOCOL_AUTH:
+        P.require(isinstance(auth_diag, list), "AUTH_DIAG")
+        by_seq = {}
+        for d in auth_diag:
+            L.validate_auth_diag(d)
+            P.require(d["seq"] not in by_seq, "AUTH_DIAG")
+            by_seq[d["seq"]] = d
+        P.require(len(by_seq) == len(attempts), "AUTH_DIAG")
+        for row in attempts:
+            d = by_seq.get(row["seq"])
+            P.require(d is not None and d["appid"] == row["appid"] and
+                      d["http"] == row["http"] and d["error"] == row["error"] and
+                      d["wire_bytes"] == row["wire_bytes"] and
+                      d["wire_sha"] == row["wire_sha"], "AUTH_DIAG")
+            if d["tag_count"] is not None:
+                P.require(row["stage"] == "html" and not row["error"] and
+                          json.loads(jobs[row["job"]]["result"]).get("tags") ==
+                          d["tag_count"], "AUTH_DIAG")
+    else:
+        P.require(auth_diag is None, "AUTH_DIAG")
     _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, manifest)
     return catalog
 
@@ -948,7 +984,8 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
             raise P.Invalid("ARCHIVE_FORMAT") from None
         m = P.parse_json(manifest_raw)
         P.require(isinstance(m, dict) and set(m) == V2_MANIFEST_FIELDS and
-                  m.get("format") == FORMAT_V2, "VERSION")
+                  m.get("format") == FORMAT_V2 and
+                  m.get("protocol") in ALLOWED_PROTOCOLS, "VERSION")
         listing = m["files"]
         P.require(isinstance(listing, list), "ARCHIVE_LIST")
         records = {}
@@ -974,18 +1011,26 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
                 P.require(item["kind"] == "plan" and item["rows"] == 1, "PLAN_MISMATCH")
             elif name in INDEX_V2_NAMES:
                 P.require(item["kind"] == "index", "ARCHIVE_LIST")
+            elif name == AUTH_DIAG_MEMBER:
+                P.require(item["kind"] == "auth_diag" and
+                          m.get("protocol") == PROTOCOL_AUTH, "ARCHIVE_PATH")
             else:
                 P.require(RAW_V2_RE.fullmatch(name) and
                           item["kind"] in ("catalog", "review_counts_only", "detail",
-                                           "html"), "ARCHIVE_PATH")
+                                           "html", "html_tags_only") and
+                          (item["kind"] != "html_tags_only" or
+                           m.get("protocol") == PROTOCOL_AUTH), "ARCHIVE_PATH")
         P.require({name for name in records if name in INDEX_V2_NAMES} == INDEX_V2_NAMES,
                   "MISSING_INDEX")
+        P.require((AUTH_DIAG_MEMBER in records) ==
+                  (m.get("protocol") == PROTOCOL_AUTH), "AUTH_DIAG")
         P.require(("plan.json" in records) == (m["plan_sha256"] is not None),
                   "PLAN_MISMATCH")
         if "plan.json" in records:
             P.require(records["plan.json"]["sha256"] == m["plan_sha256"], "PLAN_MISMATCH")
         tables = {}
         plan_bytes = None
+        auth_diag_rows = None
         for name, item in records.items():
             if name in INDEX_V2_NAMES:
                 data = _read_member(z, name, item["bytes"], item["sha256"])
@@ -995,6 +1040,11 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
                     raise
                 P.require(item["rows"] == len(rows), "INDEX_ROWS")
                 tables[Path(name).stem] = rows
+            elif name == AUTH_DIAG_MEMBER:
+                data = _read_member(z, name, item["bytes"], item["sha256"])
+                rows = [P.parse_json(line) for line in data.splitlines()]
+                P.require(item["rows"] == len(rows), "INDEX_ROWS")
+                auth_diag_rows = rows
             elif name == "plan.json":
                 data = _read_member(z, name, item["bytes"], item["sha256"])
                 try:
@@ -1023,8 +1073,10 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
             item = records[name]
             return _read_member(z, name, item["bytes"], item["sha256"])
 
-        catalog = validate_v2_attempts(tables, load, records, m, cfg, plan_bytes, raw_names)
-        return BundleReader(path, actual, m, tables, catalog, records)
+        catalog = validate_v2_attempts(tables, load, records, m, cfg, plan_bytes, raw_names,
+                                       auth_diag=auth_diag_rows)
+        return BundleReader(path, actual, m, tables, catalog, records,
+                            auth_diag=auth_diag_rows)
 
 
 def _index_file_name(target, index_path):
@@ -1318,8 +1370,7 @@ def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
                 result = json.loads(jobs_by_id[row["job"]]["result"])
                 records.append(_record(name, count, sha,
                                        result["n"] if row["stage"] == "catalog" else 1,
-                                       "review_counts_only" if row["stage"] == "review"
-                                       else row["stage"]))
+                                       _raw_kind(c["protocol"], row["stage"])))
             for table in INDEX:
                 name = f"index/{table}.jsonl"
                 data = _jsonl(tables[table])
@@ -1340,10 +1391,39 @@ def seal_shard(folder, target, *, script_commit, shard_id=None, shard_index=1,
                 z.writestr(info, plan_bytes)
                 records.append(_record("plan.json", len(plan_bytes), P.digest(plan_bytes), 1,
                                        "plan"))
+            if c["protocol"] == PROTOCOL_AUTH:
+                diag_dir = folder / "diag"
+                P.require(diag_dir.is_dir() and not diag_dir.is_symlink(), "AUTH_DIAG")
+                expected_diag_names = {f"{r['seq']:0{width}d}.json" for r in attempts_rows}
+                P.require({p.name for p in diag_dir.iterdir()} == expected_diag_names,
+                          "AUTH_DIAG")
+                diag_rows = []
+                for row in attempts_rows:
+                    dpath = diag_dir / f"{row['seq']:0{width}d}.json"
+                    try:
+                        d = json.loads(dpath.read_bytes())
+                    except (OSError, ValueError):
+                        raise P.Invalid("AUTH_DIAG") from None
+                    L.validate_auth_diag(d)
+                    P.require(d["appid"] == row["appid"] and
+                              d["http"] == row["http"] and
+                              d["error"] == row["error"] and
+                              d["wire_bytes"] == row["wire_bytes"] and
+                              d["wire_sha"] == row["wire_sha"], "AUTH_DIAG")
+                    diag_rows.append(d)
+                diag_data = _jsonl(diag_rows)
+                P.require(uncompressed + len(diag_data) <= shard_limit, "SHARD_OVERFLOW")
+                uncompressed += len(diag_data)
+                info = zipfile.ZipInfo(AUTH_DIAG_MEMBER, stamp)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o600 << 16
+                z.writestr(info, diag_data)
+                records.append(_record(AUTH_DIAG_MEMBER, len(diag_data),
+                                       P.digest(diag_data), len(diag_rows), "auth_diag"))
             metadata = dict(
                 format=FORMAT_V2, source="Steam", task=V2_TASK, batch_id=batch_id,
                 shard_id=shard_id, shard_index=shard_index, shard_total=shard_total,
-                mode=c["mode"], protocol=PROTOCOL, config_sha256=c["config_sha256"],
+                mode=c["mode"], protocol=c["protocol"], config_sha256=c["config_sha256"],
                 concurrency=c["concurrency"], script_commit=script_commit,
                 plan_sha256=cfg.plan_sha256, seed=L.SEED, planned_random=L.SAMPLE,
                 uncompressed_bytes=uncompressed,
