@@ -1,0 +1,1336 @@
+diff --git a/steam/collect.py b/steam/collect.py
+index 5de0f46..7c55e24 100644
+--- a/steam/collect.py
++++ b/steam/collect.py
+@@ -1119,35 +1119,48 @@ def analyze_auth_200(plain, appid):
+         "has_canonical_app": bool(canonical_normal),
+         "has_site_error_marker": bool(site_error),
+         "has_challenge_marker": bool(challenge),
+-        # page_kind mirrors stage-0 probe analyze_200 (memory-only return field,
++        # page_kind is the effective classification (memory-only return field,
+         # never part of AUTH_DIAG_FIELDS and never persisted).
+-        "page_kind": ("challenge" if challenge else
+-                      "site_error" if site_error else
+-                      "login" if login_page else
+-                      "agecheck" if agecheck_page else
+-                      "normal_app" if canonical_normal else "other"),
++        "page_kind": None,
+     }
+-    if site_error:
+-        return "SITE_ERROR", None, markers
++    # Tier-1 CHALLENGE takes precedence over SITE_ERROR; normal pages (normal
++    # canonical + extractable store_tags) are protected from login/agecheck markers.
+     if challenge:
++        markers["page_kind"] = "challenge"
+         return "CHALLENGE", None, markers
+-    if login_page:
+-        return "LOGIN_REDIRECT", None, markers
+-    if agecheck_page:
+-        return "AGECHECK_302", None, markers
++    if site_error:
++        markers["page_kind"] = "site_error"
++        return "SITE_ERROR", None, markers
++    tags = None
++    tags_error = None
+     try:
+         tags = P.store_tags(plain, appid)
+     except Invalid as exc:
+-        code = exc.args[0] if exc.args else "BAD_HTML"
++        tags_error = exc.args[0] if exc.args else "BAD_HTML"
++    except Exception:
++        tags_error = "BAD_HTML"
++    normal_page_ok = bool(canonical_normal and tags_error is None and tags)
++    if login_page and not normal_page_ok:
++        markers["page_kind"] = "login"
++        return "LOGIN_REDIRECT", None, markers
++    if agecheck_page and not normal_page_ok:
++        markers["page_kind"] = "agecheck"
++        return "AGECHECK_302", None, markers
++    if tags_error is not None:
++        code = tags_error
+         if code == "CHALLENGE":
+             markers["has_challenge_marker"] = True
++            markers["page_kind"] = "challenge"
+             return "CHALLENGE", None, markers
+         if code not in L.AUTH_RETRY_ERRORS:
+             code = "BAD_HTML"
++        markers["page_kind"] = "normal_app" if canonical_normal else "other"
+         return code, None, markers
+     if not scan.lang or not isinstance(scan.lang, str) or \
+             scan.lang.lower().split("-")[0] != "en":
++        markers["page_kind"] = "normal_app" if canonical_normal else "other"
+         return "HTML_LANGUAGE", None, markers
++    markers["page_kind"] = "normal_app" if canonical_normal else "other"
+     return None, tags, markers
+ 
+ 
+@@ -1224,8 +1237,9 @@ def classify_auth_response(appid, status, headers=None, body=None, creds=None,
+         return base
+     # Runtime secret guard: ONLY steamLoginSecure value (zero tolerance). Normal
+     # g_sessionID / sessionid strings in page markup are NOT blocked here.
+-    s_forms = steam_secret_bytes(creds or {})
+-    if s_forms and any(form in wire for form in s_forms):
++    # Case-insensitive on both sides so lowercase %7c%7c echoes also trip the guard.
++    s_forms = [f.lower() for f in steam_secret_bytes(creds or {})]
++    if s_forms and any(form in wire.lower() for form in s_forms):
+         base["error"] = "SECRET_GUARD"
+         return base
+     if wb == 0:
+@@ -1500,36 +1514,39 @@ def _dpapi_call(func_name, data):
+     crypt32 = ctypes.windll.crypt32
+     kernel32 = ctypes.windll.kernel32
+     DataBlob = _dpapi_blob_cls()
+-    in_blob = DataBlob(len(data), ctypes.cast(ctypes.create_string_buffer(bytes(data)),
+-                                              ctypes.c_void_p))
++    in_buf = ctypes.create_string_buffer(bytes(data))
++    in_blob = DataBlob(len(data), ctypes.cast(in_buf, ctypes.c_void_p))
+     entropy_buf = ctypes.create_string_buffer(DPAPI_ENTROPY)
+     entropy_blob = DataBlob(len(DPAPI_ENTROPY), ctypes.cast(entropy_buf, ctypes.c_void_p))
+     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+     kernel32.LocalFree.restype = ctypes.c_void_p
+     desc_ptr = ctypes.c_void_p(None)
+     out_blob = DataBlob()
+-    if func_name == "CryptUnprotectData":
+-        func = crypt32.CryptUnprotectData
+-        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_void_p),
+-                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+-                         w.DWORD, ctypes.POINTER(DataBlob)]
+-        func.restype = w.BOOL
+-        ok = func(ctypes.byref(in_blob), ctypes.byref(desc_ptr),
+-                  ctypes.byref(entropy_blob), None, None, DPAPI_UI_FORBIDDEN,
+-                  ctypes.byref(out_blob))
+-    else:
+-        func = crypt32.CryptProtectData
+-        func.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p,
+-                         ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
+-                         w.DWORD, ctypes.POINTER(DataBlob)]
+-        func.restype = w.BOOL
+-        ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
+-                  None, None, DPAPI_UI_FORBIDDEN, ctypes.byref(out_blob))
+     try:
++        if func_name == "CryptUnprotectData":
++            func = crypt32.CryptUnprotectData
++            func.argtypes = [ctypes.POINTER(DataBlob), ctypes.POINTER(ctypes.c_void_p),
++                             ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
++                             w.DWORD, ctypes.POINTER(DataBlob)]
++            func.restype = w.BOOL
++            ok = func(ctypes.byref(in_blob), ctypes.byref(desc_ptr),
++                      ctypes.byref(entropy_blob), None, None, DPAPI_UI_FORBIDDEN,
++                      ctypes.byref(out_blob))
++        else:
++            func = crypt32.CryptProtectData
++            func.argtypes = [ctypes.POINTER(DataBlob), ctypes.c_void_p,
++                             ctypes.POINTER(DataBlob), ctypes.c_void_p, ctypes.c_void_p,
++                             w.DWORD, ctypes.POINTER(DataBlob)]
++            func.restype = w.BOOL
++            ok = func(ctypes.byref(in_blob), None, ctypes.byref(entropy_blob),
++                      None, None, DPAPI_UI_FORBIDDEN, ctypes.byref(out_blob))
+         require(bool(ok) and out_blob.cbData > 0, "CRED_DPAPI")
+         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+     finally:
++        ctypes.memset(in_buf, 0, len(in_buf))
+         if out_blob.pbData:
++            if out_blob.cbData:
++                ctypes.memset(out_blob.pbData, 0, out_blob.cbData)
+             kernel32.LocalFree(out_blob.pbData)
+         if desc_ptr.value:
+             kernel32.LocalFree(desc_ptr)
+@@ -1784,28 +1801,40 @@ def cred_check(path=None, *, check_appid, allow_network=False, auth_ticket=None,
+         host, req_path = endpoint("html", check_appid, "english")
+         require(host == AUTH_STORE_HOST and req_path == f"/app/{check_appid}/?l=english",
+                 "CREDENTIAL")
+-        if transport is not None:
+-            req_headers = auth_request_headers(cookies)
+-            try:
+-                resp = transport({"stage": "html", "appid": check_appid, "arg": "english"},
+-                                 req_headers)
+-            finally:
+-                req_headers.clear()
+-            status = resp.get("status") if isinstance(resp, dict) else None
+-            rheaders = resp.get("headers") if isinstance(resp, dict) else None
+-            rbody = resp.get("body") if isinstance(resp, dict) else None
+-            t_error = resp.get("error") if isinstance(resp, dict) else "TRANSPORT"
+-            out = classify_auth_response(check_appid, status, rheaders, rbody,
+-                                         creds=cookies, transport_error=t_error)
+-        else:
+-            # Real one-shot GET (stage 4 only; never invoked during stage 2 tests).
+-            r = get_once_auth({"stage": "html", "appid": check_appid, "arg": "english"},
+-                              context(), None, creds=cookies)
+-            out = classify_auth_response(check_appid, r["status"], r["headers"],
+-                                         r["body"], creds=cookies,
+-                                         expected_length=r["expected_length"],
+-                                         truncated=r["truncated"],
+-                                         transport_error=r["error"])
++        try:
++            if transport is not None:
++                req_headers = auth_request_headers(cookies)
++                try:
++                    resp = transport({"stage": "html", "appid": check_appid, "arg": "english"},
++                                     req_headers)
++                finally:
++                    req_headers.clear()
++                status = resp.get("status") if isinstance(resp, dict) else None
++                rheaders = resp.get("headers") if isinstance(resp, dict) else None
++                rbody = resp.get("body") if isinstance(resp, dict) else None
++                t_error = resp.get("error") if isinstance(resp, dict) else "TRANSPORT"
++                out = classify_auth_response(check_appid, status, rheaders, rbody,
++                                             creds=cookies, transport_error=t_error)
++            else:
++                # Real one-shot GET (stage 4 only; offline tests patch HTTPSConnection).
++                r = get_once_auth({"stage": "html", "appid": check_appid, "arg": "english"},
++                                  context(), None, creds=cookies)
++                out = classify_auth_response(check_appid, r["status"], r["headers"],
++                                             r["body"], creds=cookies,
++                                             expected_length=r["expected_length"],
++                                             truncated=r["truncated"],
++                                             transport_error=r["error"])
++        except Invalid as exc:
++            reason = exc.args[0] if exc.args and exc.args[0] in AUTH_ENUM_ERRORS else "INTERNAL"
++            out = classify_auth_response(check_appid, None, transport_error=reason)
++        except (ssl.SSLCertVerificationError, ssl.SSLError):
++            out = classify_auth_response(check_appid, None, transport_error="TLS")
++        except (socket.timeout, TimeoutError):
++            out = classify_auth_response(check_appid, None, transport_error="TIMEOUT")
++        except (http.client.HTTPException, OSError):
++            out = classify_auth_response(check_appid, None, transport_error="TRANSPORT")
++        except Exception:
++            out = classify_auth_response(check_appid, None, transport_error="INTERNAL")
+         ok = out["error"] is None
+         result = dict(checked_at=stamp, import_id=import_id, auth_ticket=auth_ticket.strip(),
+                       http=out["http"], ok=ok, error=out["error"],
+@@ -1881,31 +1910,43 @@ def credential_cli(argv):
+     ``import`` takes ``--input <file.json>`` or ``--stdin`` (no plaintext temp
+     file), ``--path``, ``--replace``, ``--delete-source``.
+     ``check`` requires explicit ``--allow-network`` and ``--auth-ticket``.
++    Unknown flags or flags belonging to another subcommand fail with ``COMMAND``
++    (exit code 2) before touching any credential file.
+     """
+     args = list(argv)
+     require(bool(args) and args[0] in ("import", "status", "clear", "check"), "COMMAND")
+     cmd = args[0]
++    allowed_value_flags = {
++        "import": ("--input", "--path"),
++        "status": ("--path",),
++        "clear": ("--path",),
++        "check": ("--appid", "--auth-ticket", "--path"),
++    }[cmd]
++    bool_opt_names = {
++        "--replace": "replace",
++        "--delete-source": "delete_source",
++        "--stdin": "stdin",
++        "--allow-network": "allow_network",
++    }
++    allowed_bool_flags = {
++        "import": ("--replace", "--delete-source", "--stdin"),
++        "status": (),
++        "clear": (),
++        "check": ("--allow-network",),
++    }[cmd]
+     opts = {"path": None, "replace": False, "delete_source": False, "check_acl": True}
+-    positional = []
+     i = 1
+     while i < len(args):
+         tok = args[i]
+-        if tok in ("--replace", "--delete-source", "--stdin", "--allow-network"):
+-            if tok == "--replace":
+-                opts["replace"] = True
+-            elif tok == "--delete-source":
+-                opts["delete_source"] = True
+-            elif tok == "--allow-network":
+-                opts["allow_network"] = True
+-            else:
+-                opts["stdin"] = True
++        if tok in allowed_bool_flags:
++            opts[bool_opt_names[tok]] = True
+             i += 1
+             continue
+-        require(tok.startswith("--") and i + 1 < len(args), "COMMAND")
++        require(tok in allowed_value_flags and i + 1 < len(args) and
++                not args[i + 1].startswith("--"), "COMMAND")
+         key = tok[2:].replace("-", "_")
+         opts[key] = args[i + 1]
+         i += 2
+-    require(not positional, "COMMAND")
+     path = Path(opts["path"]) if opts.get("path") else None
+     if cmd == "status":
+         out = cred_status(path)
+@@ -1929,7 +1970,10 @@ def credential_cli(argv):
+         return 0
+     # check
+     require(opts.get("appid"), "COMMAND")
+-    check_appid = int(opts["appid"])
++    try:
++        check_appid = int(opts["appid"])
++    except (TypeError, ValueError):
++        raise Invalid("COMMAND") from None
+     out = cred_check(path, check_appid=check_appid,
+                      allow_network=bool(opts.get("allow_network")),
+                      auth_ticket=opts.get("auth_ticket"))
+diff --git a/steam/ledger.py b/steam/ledger.py
+index 47e2e9c..3dabf38 100644
+--- a/steam/ledger.py
++++ b/steam/ledger.py
+@@ -1096,8 +1096,17 @@ def _restore_v2(db, folder, now):
+         for r in db.execute("SELECT * FROM trace ORDER BY seq").fetchall():
+             dpath = Path(folder) / "diag" / f"{r['seq']:0{width}d}.json"
+             if not dpath.is_file():
+-                save_auth_diag(folder, r["seq"], default_auth_diag(r), width=width,
+-                               exist_ok=True)
++                diag = default_auth_diag(r)
++                if r["error"] is None and r["http"] == 200:
++                    # Crash window after L.save(body) but before L.save_auth_diag:
++                    # rebuild a whitelist diag whose tag_count matches jobs.result
++                    # (tags) so validate_auth_diag and package checks both pass.
++                    jrow = db.execute("SELECT result FROM jobs WHERE id=?",
++                                      (r["job"],)).fetchone()
++                    res = json.loads(jrow["result"]) if jrow and jrow["result"] else None
++                    tc = res.get("tags") if isinstance(res, dict) else None
++                    diag.update(html_lang="en", has_canonical_app=True, tag_count=tc)
++                save_auth_diag(folder, r["seq"], diag, width=width, exist_ok=True)
+ 
+ 
+ def restore(db, folder, now):
+diff --git a/steam/package.py b/steam/package.py
+index d19d899..8a22d3f 100644
+--- a/steam/package.py
++++ b/steam/package.py
+@@ -768,6 +768,8 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
+             P.require(isinstance(tokens, list) and bool(tokens) and
+                       all(type(t) is str and t in L.TARGET_TOKENS for t in tokens) and
+                       len(set(tokens)) == len(tokens), "TARGET_STAGES")
++            if cfg.protocol == PROTOCOL_AUTH:
++                P.require(tokens == ["html"], "TARGET_STAGES")
+             tokens_by_row[row["cohort"], row["appid"]] = tokens
+         elif cohort == "update":
+             P.require(row["force_full"] == 1 and row["target_stages"] is None, "COHORT")
+@@ -853,6 +855,8 @@ def validate_v2_attempts(tables, load, records, manifest, config, plan_bytes=Non
+         job = jobs[row["job"]]
+         P.require(all(job[k] == row[k] for k in ("cohort", "appid", "stage", "arg")),
+                   "JOB_REFERENCE")
++        if cfg.protocol == PROTOCOL_AUTH:
++            P.require(stage == "html" and arg == "english", "TARGET_STAGES")
+         P.require(row["request"] == source_spec(job), "PARAMETERS")
+         group = groups[row["job"]]
+         P.require(row["try_no"] == len(group) + 1 <= 2, "RETRY_COUNT")
+@@ -974,8 +978,8 @@ def verify_bundle(path, expected_digest=None, *, limit=None):
+         infos = z.infolist()
+         names = [info.filename for info in infos]
+         P.require(len(names) == len(set(names)), "DUPLICATE_MEMBER")
+-        P.require(len(names) <= BATCH.HARD_MAX_CALLS + len(INDEX) + 2,
+-                  "DUPLICATE_MEMBER")
++        P.require(len(names) <= BATCH.HARD_MAX_CALLS + len(INDEX) +
++                  (3 if AUTH_DIAG_MEMBER in names else 2), "DUPLICATE_MEMBER")
+         P.require("manifest.json" in names, "ARCHIVE_LIST")
+         P.require(all(info.file_size <= MAX_MEMBER_BYTES for info in infos), "SIZE_BOUND")
+         try:
+diff --git a/steam/report.py b/steam/report.py
+index 683d9b6..3fec915 100644
+--- a/steam/report.py
++++ b/steam/report.py
+@@ -255,6 +255,8 @@ def concurrency_metrics(bundle):
+     c = bundle.control
+     rows = bundle.attempts
+     keys = c.keys()
++    proto = c["protocol"] if "protocol" in keys else PROTOCOL
++    item_errs = L.item_errors_for(proto)
+     configured = (c["concurrency"] if "concurrency" in keys and c["concurrency"] is not None
+                   else 1)
+     duration = c["stopped"] - c["started"]
+@@ -275,7 +277,7 @@ def concurrency_metrics(bundle):
+     errors = Counter(r["error"] for r in bad)
+     # F6: single-item anomalies are counted apart from transfer/service failures.
+     item_errors = Counter(r["error"] for r in bad
+-                          if r["stage"] != "catalog" and r["error"] in L.ITEM_ERRORS)
++                          if r["stage"] != "catalog" and r["error"] in item_errs)
+     item_failed = sum(item_errors.values())
+     lanes = {}
+     for lane in ("catalog", "review", "store"):
+@@ -296,8 +298,7 @@ def concurrency_metrics(bundle):
+     rate_limited = [r for r in rows if r["http"] == 429]
+     first_429 = min(rate_limited, key=lambda r: (r["finished"], r["seq"])) \
+         if rate_limited else None
+-    blocked = [r for r in rows if r["http"] in (401, 403, 429) or
+-               r["error"] in L.BLOCK_ERRORS]
++    blocked = [r for r in rows if L.is_block(proto, r["http"], r["error"])]
+     first_block = min(blocked, key=lambda r: (r["finished"], r["seq"])) \
+         if blocked else None
+     service = sum(max(r["gap"], r["finished"] - r["started"]) for r in rows)
+@@ -322,7 +323,7 @@ def concurrency_metrics(bundle):
+         final_error = None if final is None else final["error"]
+         # D4 micro-fix: catalog-stage failures are system failures even when the error
+         # code belongs to ITEM_ERRORS (e.g. a catalog HTTP_302).
+-        if final is None or final["stage"] == "catalog" or final_error not in L.ITEM_ERRORS:
++        if final is None or final["stage"] == "catalog" or final_error not in item_errs:
+             residual_system_jobs += 1
+     html_attempts = sum(1 for r in rows if r["stage"] == "html")
+     html_302 = sum(1 for r in rows if r["stage"] == "html" and r["error"] == "HTTP_302")
+diff --git a/tests/test_production_collect.py b/tests/test_production_collect.py
+index 49c574d..b642bb2 100644
+--- a/tests/test_production_collect.py
++++ b/tests/test_production_collect.py
+@@ -2335,6 +2335,32 @@ class AuthProtocolTests(BatchCase):
+             self.assertTrue(stop.is_set())
+             self.assertIsNone(diag["tag_count"])
+ 
++    def test_secret_guard_matches_case_and_percent_encoded_echoes(self):
++        # M5: steamLoginSecure containing %7C%7C must trip SECRET_GUARD on raw,
++        # unquoted '||' and lowercase '%7c%7c' echoes (case-insensitive runtime guard).
++        secret_value = "SYNTHETIC_STEAMLOGINSECURE_PIPE%7C%7CAbCdEf123456"
++        creds = {"steamLoginSecure": secret_value}
++        forms = C.value_forms(secret_value)
++        unquoted = "SYNTHETIC_STEAMLOGINSECURE_PIPE||AbCdEf123456"
++        lower_pct = "SYNTHETIC_STEAMLOGINSECURE_PIPE%7c%7cAbCdEf123456"
++        self.assertIn(unquoted, forms)
++        self.assertIn(secret_value, forms)
++        self.assertNotEqual(unquoted, secret_value)
++        for label, echoed in (("raw", secret_value), ("unquoted", unquoted),
++                              ("lower_pct", lower_pct), ("mixed_case", lower_pct.upper())):
++            with self.subTest(form=label):
++                body = auth_html_wire(900042, extra=f"<!-- {echoed} -->")
++                r = C.classify_auth_response(900042, 200, {}, body, creds=creds)
++                self.assertEqual(r["error"], "SECRET_GUARD")
++                self.assertIsNone(r["body_out"])
++                self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
++                self.assertNotIn(echoed, P.packed(r).decode("utf-8"))
++        # Negative control: sessionid / g_sessionID strings do not trip runtime guard.
++        ok_body = auth_html_wire(900042, extra=f"<!-- {SYNTH_SESSION_COOKIE} {SYNTH_G_SESSION} -->")
++        r_ok = C.classify_auth_response(900042, 200, {}, ok_body, creds=creds)
++        self.assertIsNone(r_ok["error"])
++        self.assertIsNotNone(r_ok["body_out"])
++
+ 
+ class AuthCredentialStoreTests(unittest.TestCase):
+     """Offline DPAPI CurrentUser + ACL tests using SYNTHETIC cookies in system temp.
+@@ -2478,6 +2504,254 @@ class AuthCredentialStoreTests(unittest.TestCase):
+         self.assertEqual({Path(x).name for x in leaks},
+                          {"leak1.json", "leak2.txt", "keyfrag.txt"})
+ 
++    def test_dpapi_long_payload_stress_gc_and_buffer_zeroization(self):
++        # B1: 4 KiB-class payloads, heap churn on create_string_buffer allocations
++        # and gc.collect() must never corrupt round-trips (no dangling ctypes ptr).
++        import ctypes
++        import gc
++        seed = b"SYNTHETIC_STEAMLOGINSECURE_STRESS_0123456789abcdef%7C%7C"
++        for size in (4096, 4104, 16384):
++            payload = (seed * (size // len(seed) + 1))[:size]
++            for rnd in range(20):
++                churn_before = [ctypes.create_string_buffer(b"\x11" * 4096)
++                                for _ in range(64)]
++                gc.collect()
++                ct = C.dpapi_protect(payload)
++                self.assertIsInstance(ct, bytes)
++                self.assertNotIn(payload[:64], ct)
++                churn_mid = [ctypes.create_string_buffer(b"\x22" * 8192)
++                             for _ in range(64)]
++                del churn_before
++                gc.collect()
++                back = C.dpapi_unprotect(ct)
++                del churn_mid
++                gc.collect()
++                self.assertEqual(back, payload, f"roundtrip drift size={size} rnd={rnd}")
++                self.assertEqual(len(back), size)
++                ct2 = C.dpapi_protect(back)
++                back2 = C.dpapi_unprotect(ct2)
++                self.assertEqual(back2, payload)
++
++        # Verify both input buffer and native output buffer are memset before LocalFree.
++        payload4k = (seed * 200)[:4096]
++        ct_probe = C.dpapi_protect(payload4k)
++        real_memset = ctypes.memset
++        wiped_sizes = []
++
++        def spy_memset(addr, value, count):
++            wiped_sizes.append(count)
++            return real_memset(addr, value, count)
++
++        with patch.object(ctypes, "memset", spy_memset):
++            ct_p = C.dpapi_protect(payload4k)
++        self.assertEqual(wiped_sizes, [len(payload4k) + 1, len(ct_p)])
++
++        wiped_sizes.clear()
++        with patch.object(ctypes, "memset", spy_memset):
++            pt_u = C.dpapi_unprotect(ct_p)
++        self.assertEqual(pt_u, payload4k)
++        self.assertEqual(wiped_sizes, [len(ct_p) + 1, len(payload4k)])
++
++    def test_cred_check_transport_errors_still_write_audit_once_per_import(self):
++        # B3: transport=None (patched HTTPSConnection, zero real sockets) and
++        # injected transport raising errors must still append exactly 1 audit row
++        # and consume the once-per-import quota (second call AUTH_CHECK_ALREADY_USED).
++        import http.client as hc
++        import socket
++
++        def make_conn_cls(exc, where, calls):
++            class FakeConn:
++                def __init__(self, host, port=None, context=None, timeout=None):
++                    calls.append("init")
++
++                def set_debuglevel(self, level):
++                    pass
++
++                def request(self, method, path, headers=None):
++                    calls.append("request")
++                    if where == "request":
++                        raise exc
++
++                def getresponse(self):
++                    calls.append("getresponse")
++                    if where == "getresponse":
++                        raise exc
++
++                def close(self):
++                    calls.append("close")
++            return FakeConn
++
++        cases = [
++            ("timeout_req", TimeoutError("simulated timeout"), "request", "TIMEOUT"),
++            ("timeout_resp", socket.timeout("simulated socket timeout"), "getresponse", "TIMEOUT"),
++            ("tls_err", C.ssl.SSLError("simulated tls failure"), "getresponse", "TLS"),
++            ("tls_cert", C.ssl.SSLCertVerificationError("simulated cert failure"), "request", "TLS"),
++            ("http_exc", hc.RemoteDisconnected("simulated remote disconnect"), "getresponse", "TRANSPORT"),
++            ("os_reset", ConnectionResetError("simulated reset"), "request", "TRANSPORT"),
++            ("invalid_cred", P.Invalid("CREDENTIAL"), "request", "CREDENTIAL"),
++            ("invalid_unknown", P.Invalid("NOT_A_KNOWN_AUTH_CODE"), "request", "INTERNAL"),
++        ]
++        for idx, (name, exc, where, expected_err) in enumerate(cases):
++            with self.subTest(case=name):
++                sub = self.root / f"b3_{name}"
++                c_path = sub / "cred.dpapi"
++                C.cred_import(self.cookies, c_path, now=1700000000.0 + idx)
++                audit_file = sub / C.CRED_AUDIT_FILENAME
++                self.assertFalse(audit_file.exists())
++                conn_calls = []
++                conn_cls = make_conn_cls(exc, where, conn_calls)
++                with patch.object(C.http.client, "HTTPSConnection", conn_cls), \
++                        patch.object(C.time, "sleep", return_value=None):
++                    res = C.cred_check(c_path, check_appid=900101 + idx,
++                                       allow_network=True, auth_ticket="SYNTHETIC_TICKET_B3",
++                                       transport=None)
++                    self.assertFalse(res["ok"])
++                    self.assertEqual(res["error"], expected_err)
++                    self.assertEqual(res["requests_sent"], 1)
++                    self.assertIsNone(res["http"])
++                    lines = audit_file.read_bytes().splitlines()
++                    self.assertEqual(len(lines), 1)  # audit ledger grew by exactly 1
++                    rec = json.loads(lines[0].decode("utf-8"))
++                    self.assertEqual(lines[0], P.packed(rec))
++                    self.assertEqual(rec["import_id"], res["import_id"])
++                    self.assertEqual((rec["ok"], rec["error"], rec["requests_sent"]),
++                                     (False, expected_err, 1))
++                    init_count = conn_calls.count("init")
++                    self.assertEqual(init_count, 1)
++                    # Same import_id second check blocked BEFORE any transport call.
++                    self.assertInvalid(
++                        "AUTH_CHECK_ALREADY_USED", C.cred_check, c_path,
++                        check_appid=900101 + idx, allow_network=True,
++                        auth_ticket="SYNTHETIC_TICKET_B3_RETRY", transport=None)
++                    self.assertEqual(conn_calls.count("init"), init_count)
++                    self.assertEqual(len(audit_file.read_bytes().splitlines()), 1)
++                self.assertEqual(C.scan_secret_leaks([audit_file], self.cookies), [])
++
++        # Injected transport callables raising exceptions also record exactly once.
++        for idx2, (name, exc, expected_err) in enumerate((
++                ("inj_timeout", TimeoutError("injected timeout"), "TIMEOUT"),
++                ("inj_tls", C.ssl.SSLError("injected tls"), "TLS"))):
++            with self.subTest(case=name):
++                sub = self.root / f"b3_{name}"
++                c_path = sub / "cred.dpapi"
++                C.cred_import(self.cookies, c_path, now=1700001000.0 + idx2)
++                t_calls = []
++
++                def raising_transport(job, headers, _e=exc):
++                    t_calls.append(job["appid"])
++                    raise _e
++
++                res = C.cred_check(c_path, check_appid=900201 + idx2,
++                                   allow_network=True, auth_ticket="SYNTHETIC_TICKET_B3T",
++                                   transport=raising_transport)
++                self.assertEqual((res["ok"], res["error"], res["requests_sent"]),
++                                 (False, expected_err, 1))
++                self.assertEqual(t_calls, [900201 + idx2])
++                self.assertEqual(len((sub / C.CRED_AUDIT_FILENAME).read_bytes().splitlines()), 1)
++                self.assertInvalid(
++                    "AUTH_CHECK_ALREADY_USED", C.cred_check, c_path,
++                    check_appid=900201 + idx2, allow_network=True,
++                    auth_ticket="SYNTHETIC_TICKET_B3T", transport=raising_transport)
++                self.assertEqual(t_calls, [900201 + idx2])
++
++    def test_credential_cli_strict_subcommand_flag_allowlists(self):
++        # M3: unknown flags, cross-subcommand flags or typo'd flags must raise
++        # Invalid("COMMAND") / CLI exit 2 without touching target/default files.
++        import io
++        import subprocess
++        from contextlib import redirect_stdout
++        from types import SimpleNamespace
++
++        victim = self.root / "victim_cred.dpapi"
++        victim_bytes = b"SYNTHETIC_SENTINEL_BYTES_NOT_A_REAL_CREDENTIAL"
++        victim.write_bytes(victim_bytes)
++        other = self.root / "other_cred.dpapi"
++        other.write_bytes(b"SYNTHETIC_OTHER_SENTINEL_BYTES")
++
++        bad_argv = [
++            ["clear", "--ptha", str(victim)],
++            ["clear", "--path", str(victim), "--ptha", str(other)],
++            ["clear", "--allow-network", "--path", str(victim)],
++            ["clear", "--overwrite", "--path", str(victim)],
++            ["status", "--replace"],
++            ["status", "--input", str(other)],
++            ["status", "--allow-network"],
++            ["import", "--relpace"],
++            ["import", "--appid", "900301"],
++            ["import", "--allow-network", "--stdin"],
++            ["import", "--input"],
++            ["check", "--ptha", str(victim)],
++            ["check", "--input", str(other)],
++            ["check", "--path", str(victim)],  # missing --appid
++            ["check", "--appid", "not_an_int"],
++            ["check", "--appid", "--allow-network"],
++            ["clear", "extra_positional"],
++            ["clear", "--path"],
++            ["unknown_subcmd", "--path", str(victim)],
++        ]
++        with patch.object(C, "cred_clear") as clear_mock, \
++                patch.object(C, "cred_import") as import_mock, \
++                patch.object(C, "cred_status") as status_mock, \
++                patch.object(C, "cred_check") as check_mock, \
++                patch.object(C, "default_cred_path", return_value=victim):
++            for argv in bad_argv:
++                with self.subTest(argv=argv):
++                    self.assertInvalid("COMMAND", C.credential_cli, argv)
++            clear_mock.assert_not_called()
++            import_mock.assert_not_called()
++            status_mock.assert_not_called()
++            check_mock.assert_not_called()
++
++        # Default path (no --path at all) is never touched when a typo flag is given.
++        self.assertEqual(victim.read_bytes(), victim_bytes)
++        self.assertEqual(other.read_bytes(), b"SYNTHETIC_OTHER_SENTINEL_BYTES")
++
++        # Valid per-subcommand flags still route to their handlers with right kwargs.
++        with patch.object(C, "cred_status", return_value={"present": False}) as status_mock:
++            buf = io.StringIO()
++            with redirect_stdout(buf):
++                rc = C.credential_cli(["status", "--path", str(victim)])
++            self.assertEqual(rc, 0)
++            status_mock.assert_called_once_with(Path(victim))
++        with patch.object(C, "cred_clear", return_value={"cleared": False}) as clear_mock:
++            with redirect_stdout(io.StringIO()):
++                rc = C.credential_cli(["clear", "--path", str(victim)])
++            self.assertEqual(rc, 0)
++            clear_mock.assert_called_once_with(Path(victim))
++        fake_stdin = SimpleNamespace(buffer=io.BytesIO(b"{}"))
++        with patch.object(C, "cred_import", return_value={"present": True}) as import_mock, \
++                patch.object(sys, "stdin", fake_stdin):
++            with redirect_stdout(io.StringIO()):
++                rc = C.credential_cli(["import", "--stdin", "--path", str(victim),
++                                      "--replace", "--delete-source"])
++            self.assertEqual(rc, 0)
++            self.assertEqual(import_mock.call_args.kwargs,
++                             {"replace": True, "delete_source": True})
++        with patch.object(C, "cred_check", return_value={"ok": True}) as check_mock:
++            with redirect_stdout(io.StringIO()):
++                rc = C.credential_cli(["check", "--path", str(victim), "--appid", "900302",
++                                      "--allow-network", "--auth-ticket", "T1"])
++            self.assertEqual(rc, 0)
++            check_mock.assert_called_once_with(
++                Path(victim), check_appid=900302, allow_network=True, auth_ticket="T1")
++
++        # Real subprocess CLI: exit code 2, STOP COMMAND, target file untouched.
++        collect_py = Path(C.__file__).resolve()
++        sub_cases = [
++            ["clear", "--ptha", str(victim)],
++            ["clear", "--path", str(victim), "--ptha", str(other)],
++            ["import", "--relpace", "--input", str(other)],
++        ]
++        for sub_args in sub_cases:
++            proc = subprocess.run(
++                [sys.executable, "-I", "-B", "-X", "utf8", str(collect_py), "cred", *sub_args],
++                capture_output=True, text=True, encoding="utf-8", timeout=30)
++            self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
++            self.assertEqual(proc.stdout.strip(), "STOP COMMAND")
++            self.assertNotIn(SYNTH_STEAM_COOKIE, proc.stdout + proc.stderr)
++        self.assertEqual(victim.read_bytes(), victim_bytes)
++        self.assertEqual(other.read_bytes(), b"SYNTHETIC_OTHER_SENTINEL_BYTES")
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_scale_offline.py b/tests/test_scale_offline.py
+index 8921a36..0a0440a 100644
+--- a/tests/test_scale_offline.py
++++ b/tests/test_scale_offline.py
+@@ -2382,6 +2382,134 @@ class AuthMixedSeriesTests(unittest.TestCase):
+         pair_b = [stub("b1", "rv-s1-b0.1"), stub("b2", "rv-s1-b0.1")]
+         self.assertNotEqual(E.series_id(pair_a), E.series_id(pair_b))
+ 
++    def _run_small_b02_shard(self, label, appids, respond, start):
++        items = [dict(ordinal=n, appid=a, cohort="retry_gap", force_full=0,
++                      target_stages=["html"])
++                 for n, a in enumerate(appids, 1)]
++        plan = PLAN._plan(dict(
++            schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
++            batch_id=f"auth-cm-{label}", protocol="rv-s1-b0.2", cohort="retry_gap",
++            counts={"retry_gap": len(items)}, items=items))
++        plan_path = self.root / f"{plan.batch_id}.json"
++        plan.write(plan_path)
++        cfg = BATCH.BatchConfig.from_dict(config_dict(
++            plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
++            plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
++            review_min_gap_s=2.6, max_calls=30, window_seconds=3600, reserve_seconds=45))
++        folder = self.root / f"ledger_{label}"
++        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
++                 plan_bytes=plan.data)
++        outcome = simulate_auth_v2(folder, cfg, respond, creds=self.creds)
++        reader = B.seal_shard(folder, self.root / f"{label}.zip", script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        return outcome, reader
++
++    def test_concurrency_metrics_protocol_dispatch_for_b02_and_b01_parity(self):
++        # M1: b0.2 SITE_ERROR / REDIRECT_OTHER count as item_failed with
++        # residual_system_jobs == 0; LOGIN_REDIRECT stop sets first_block_seq.
++        a1, a2, a3 = 931101, 931102, 931103
++
++        def respond_items(job):
++            a = job["appid"]
++            if a == a1:
++                return dict(status=200, headers={}, body=html_wire(a, ("RecoveredOne", "RPG")),
++                            latency=0.2)
++            if a == a2:
++                return dict(status=200, headers={},
++                            body=b"<html><title>Site Error</title></html>", latency=0.2)
++            return dict(status=302, headers={"Location": "https://store.steampowered.com/"},
++                        latency=0.2)
++
++        outcome, reader_a = self._run_small_b02_shard(
++            "items", [a1, a2, a3], respond_items, E1 + 7200.0)
++        self.assertEqual(outcome, "DONE")
++        cm_a = R.concurrency_metrics(reader_a)
++        self.assertEqual(cm_a["item_failed"], 2)
++        self.assertEqual(cm_a["item_error_counts"], {"SITE_ERROR": 1, "REDIRECT_OTHER": 1})
++        self.assertEqual(cm_a["system_failed"], 0)
++        self.assertEqual(cm_a["residual_system_jobs"], 0)
++        self.assertEqual(cm_a["residual_system_ratio"], 0.0)
++        self.assertIsNone(cm_a["first_block_seq"])
++        m_a = R.metrics(reader_a)
++        self.assertEqual(m_a["concurrency"], cm_a)
++        self.assertEqual(m_a["auth_retry"]["site_error"], 1)
++        self.assertEqual(m_a["auth_retry"]["redirect_other"], 1)
++
++        # LOGIN_REDIRECT stop shard: item 1 blocked, item 2 succeeds, item 3 not sent.
++        b1, b2, b3 = 931201, 931202, 931203
++        b_calls = []
++
++        def respond_block(job):
++            a = job["appid"]
++            b_calls.append(a)
++            if a == b2:
++                return dict(status=302, headers={
++                    "Location": f"https://store.steampowered.com/login/?redir=/app/{b2}"},
++                    latency=0.2)
++            return dict(status=200, headers={}, body=html_wire(a, ("BeforeBlock",)),
++                        latency=0.2)
++
++        outcome_b, reader_b = self._run_small_b02_shard(
++            "block", [b1, b2, b3], respond_block, E1 + 10800.0)
++        self.assertEqual(outcome_b, "BLOCKED")
++        self.assertEqual(b_calls, [b1, b2])
++        cm_b = R.concurrency_metrics(reader_b)
++        self.assertIsNotNone(cm_b["first_block_seq"])
++        self.assertEqual(cm_b["first_block_seq"], 2)
++        self.assertIsNotNone(cm_b["first_block_at"])
++        self.assertEqual(cm_b["starts_after_block"], 0)
++        self.assertEqual(cm_b["item_failed"], 0)
++        m_b = R.metrics(reader_b)
++        self.assertEqual(m_b["auth_retry"]["first_stop_error"], "LOGIN_REDIRECT")
++        self.assertEqual(m_b["concurrency"]["first_block_seq"], 2)
++
++        # metrics-shard CLI exposes the same corrected concurrency block.
++        for r, want_item_failed, want_block_seq in (
++                (reader_a, 2, None), (reader_b, 0, 2)):
++            buf = io.StringIO()
++            with patch.object(sys, "argv", ["verify.py", "metrics-shard",
++                                           "--archive", str(r.path)]), \
++                    patch.object(V, "worktree_head", return_value=COMMIT), \
++                    redirect_stdout(buf):
++                code = V.main()
++            self.assertEqual(code, 0)
++            out = json.loads(buf.getvalue())
++            self.assertEqual(out["concurrency"]["item_failed"], want_item_failed)
++            self.assertEqual(out["concurrency"]["first_block_seq"], want_block_seq)
++            if want_block_seq is None:
++                self.assertEqual(out["concurrency"]["residual_system_jobs"], 0)
++
++        # Pure b0.1 parity: fields match legacy L.ITEM_ERRORS / L.BLOCK_ERRORS formula.
++        b01_ids = [931301, 931302, 931303]
++
++        def respond_b01(job):
++            if job["stage"] == "review":
++                return dict(latency=0.0, wire=review_wire(210))
++            if job["stage"] == "detail":
++                return dict(latency=0.0, wire=detail_wire(job["appid"], name=f"Game {job['appid']}"))
++            if job["appid"] in (931301, 931302):
++                return dict(status=302, latency=0.0)
++            return dict(latency=0.0, wire=html_wire(job["appid"], ("AlreadyOk",)))
++
++        b01_reader = make_package(
++            self.root / "b01_cm_ledger", self.root / "b01_cm.zip", "b01-cm-legacy-parity",
++            E1, [("bench_c1", b01_ids, {})], respond_b01)
++        self.addCleanup(b01_reader.close)
++        rows_b01 = b01_reader.attempts
++        cm_b01 = R.concurrency_metrics(b01_reader)
++        legacy_item_failed = sum(1 for r in rows_b01 if r["stage"] != "catalog"
++                                 and r["error"] in L.ITEM_ERRORS)
++        legacy_bad = sum(1 for r in rows_b01 if r["error"])
++        legacy_blocked = [r for r in rows_b01 if r["http"] in (401, 403, 429)
++                          or r["error"] in L.BLOCK_ERRORS]
++        self.assertEqual(legacy_item_failed, 2)
++        self.assertEqual(cm_b01["item_failed"], legacy_item_failed)
++        self.assertEqual(cm_b01["system_failed"], legacy_bad - legacy_item_failed)
++        self.assertEqual(cm_b01["first_block_seq"],
++                         legacy_blocked[0]["seq"] if legacy_blocked else None)
++        self.assertIsNone(cm_b01["first_block_seq"])
++        self.assertEqual(cm_b01["residual_system_jobs"], 0)
++
+ 
+ class SpecV2SampleTests(unittest.TestCase):
+     """Spec v2 section 8.2 frozen acceptance samples S1-S6 (100% offline, synthetic secrets).
+@@ -2956,53 +3084,70 @@ class SpecV2SampleTests(unittest.TestCase):
+                     self.assertNotIn(b"g_sessionID", data)
+                     self.assertNotIn(b"<html", data)
+ 
+-        # Fixture B: response body echoes steamLoginSecure test value (raw and URL-encoded).
+-        encoded_steam = urllib.parse.quote(self.creds["steamLoginSecure"], safe="")
+-        for mode, echoed in (("raw", self.creds["steamLoginSecure"]),):
+-            appids_b = [963101, 963102, 963103]
+-            plan_b = self.make_plan_doc(f"auth-s6-b-{mode}", appids_b)
+-            b_calls = []
+-
+-            def respond_b(job):
+-                b_calls.append(job["appid"])
+-                if job["appid"] == appids_b[1]:
+-                    return dict(status=200, headers={"Set-Cookie": f"steamLoginSecure={echoed}"},
+-                                body=self.s1_page(job["appid"], extra=f"<!-- {echoed} -->"))
+-                return dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS))
+-
+-            outcome_b, _, folder_b, reader_b = self.run_b02(
+-                plan_b, E1 + 7200.0 if mode == "raw" else E1 + 10800.0,
+-                respond_b, label=f"s6_b_{mode}")
+-            self.assertEqual(outcome_b, "BLOCKED")  # immediate SECRET_GUARD stop
+-            self.assertEqual(b_calls, appids_b[:2])  # third item never requested
+-            self.assertEqual(len(reader_b.attempts), 2)
+-            bad_row = reader_b.attempts[1]
+-            self.assertEqual(bad_row["error"], "SECRET_GUARD")
+-            self.assertEqual(bad_row["try_no"], 1)
+-            self.assertIsNone(bad_row["artifact"])
+-            self.assertIsNone(bad_row["bytes"])
+-            self.assertIsNone(bad_row["sha256"])
+-            # Zero raw payload on disk: only item 1's projection exists under raw/.
+-            self.assertEqual(sorted(p.name for p in (folder_b / "raw").iterdir()),
+-                             ["000001.body"])
+-            self.assertEqual(sorted(p for p in reader_b.records if p.startswith("raw/")),
+-                             ["raw/000001.body"])
+-            # Zero secret value or cookie key fragment in any file/member/log/summary.
+-            for target in (folder_b, reader_b.path):
+-                self.assertEqual(C.scan_secret_leaks([target], secret_cookies), [],
+-                                 f"secret leaked to {target}")
+-            self.assertNotIn(echoed.encode(), (folder_b / "ledger.sqlite").read_bytes())
+-            self.assertNotIn(self.creds["steamLoginSecure"].encode(),
+-                             (folder_b / "ledger.sqlite").read_bytes())
+-            db = L.connect(folder_b, readonly=True)
+-            try:
+-                status_txt = P.packed(L.status(db)).decode("utf-8")
+-            finally:
+-                db.close()
+-            self.assertNotIn(self.creds["steamLoginSecure"], status_txt)
+-            self.assertNotIn("steamLoginSecure", P.packed(reader_b.auth_diag).decode())
+-            self.assertNotIn(self.creds["steamLoginSecure"],
+-                             P.packed(reader_b.attempts).decode())
++        # Fixture B: steamLoginSecure test value containing %7C%7C; three echo forms
++        # (raw, unquoted '||', lowercase '%7c%7c') must all trip SECRET_GUARD with zero leak.
++        steam_value_b = "SYNTHETIC_STEAMLOGINSECURE_S6%7C%7C0123456789abcdef"
++        creds_b = dict(self.creds, steamLoginSecure=steam_value_b)
++        secret_cookies_b = {
++            "steamLoginSecure": steam_value_b,
++            "sessionid": self.creds["sessionid"],
++            "g_sessionID": self.g_session,
++        }
++        unquoted_b = urllib.parse.unquote(steam_value_b)
++        self.assertIn("||", unquoted_b)
++        lower_pct_b = steam_value_b.replace("%7C%7C", "%7c%7c")
++        self.assertIn("%7c%7c", lower_pct_b)
++        b_cases = (("raw", steam_value_b, E1 + 7200.0),
++                   ("unquoted", unquoted_b, E1 + 10800.0),
++                   ("lower_pct", lower_pct_b, E1 + 14400.0))
++        for mode, echoed, start_b in b_cases:
++            with self.subTest(mode=mode):
++                appids_b = [963101, 963102, 963103]
++                plan_b = self.make_plan_doc(f"auth-s6-b-{mode}", appids_b)
++                b_calls = []
++
++                def respond_b(job):
++                    b_calls.append(job["appid"])
++                    if job["appid"] == appids_b[1]:
++                        return dict(status=200, headers={"Set-Cookie": f"steamLoginSecure={echoed}"},
++                                    body=self.s1_page(job["appid"], extra=f"<!-- {echoed} -->"))
++                    return dict(status=200, body=self.s1_page(job["appid"], self.S1_TAGS))
++
++                outcome_b, _, folder_b, reader_b = self.run_b02(
++                    plan_b, start_b, respond_b, creds=creds_b, label=f"s6_b_{mode}")
++                self.assertEqual(outcome_b, "BLOCKED")  # immediate SECRET_GUARD stop
++                self.assertEqual(b_calls, appids_b[:2])  # third item never requested
++                self.assertEqual(len(reader_b.attempts), 2)
++                bad_row = reader_b.attempts[1]
++                self.assertEqual(bad_row["error"], "SECRET_GUARD")
++                self.assertEqual(bad_row["try_no"], 1)
++                self.assertIsNone(bad_row["artifact"])
++                self.assertIsNone(bad_row["bytes"])
++                self.assertIsNone(bad_row["sha256"])
++                # Zero raw payload on disk: only item 1's projection exists under raw/.
++                self.assertEqual(sorted(p.name for p in (folder_b / "raw").iterdir()),
++                                 ["000001.body"])
++                self.assertEqual(sorted(p for p in reader_b.records if p.startswith("raw/")),
++                                 ["raw/000001.body"])
++                # Zero secret value (any case/encoding form) or key fragment in ledger/zip.
++                for target in (folder_b, reader_b.path):
++                    self.assertEqual(C.scan_secret_leaks([target], secret_cookies_b), [],
++                                     f"secret leaked to {target}")
++                echoed_lower_b = echoed.lower().encode("utf-8")
++                for f in folder_b.rglob("*"):
++                    if f.is_file():
++                        self.assertNotIn(echoed_lower_b, f.read_bytes().lower(), str(f))
++                self.assertNotIn(steam_value_b.lower().encode("utf-8"),
++                                 (folder_b / "ledger.sqlite").read_bytes().lower())
++                db = L.connect(folder_b, readonly=True)
++                try:
++                    status_txt = P.packed(L.status(db)).decode("utf-8").lower()
++                finally:
++                    db.close()
++                self.assertNotIn(steam_value_b.lower(), status_txt)
++                self.assertNotIn(unquoted_b.lower(), status_txt)
++                self.assertNotIn("steamLoginSecure", P.packed(reader_b.auth_diag).decode())
++                self.assertNotIn(steam_value_b, P.packed(reader_b.attempts).decode())
+ 
+         # Decoded / encoded variant of steamLoginSecure also trips SECRET_GUARD.
+         creds_pct = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_100%2F99ZZ"}
+@@ -3055,6 +3200,248 @@ class SpecV2SampleTests(unittest.TestCase):
+         self.assertEqual(P.parse_html_tags_only(reader.body(reader.attempts[0]), appid=appid),
+                          ["RestoreTagA", "RestoreTagB"])
+ 
++        # B2 subcases: crash window after L.save(body/event) with NO diag/*.json written.
++        # Both before L.finish (attempts.finished IS NULL) and after L.finish must
++        # restore and seal cleanly, rebuilding diag with tag_count == jobs.result.tags.
++        for idx, (case_label, already_finished) in enumerate((
++                ("before_finish_no_diag", False), ("after_finish_no_diag", True))):
++            with self.subTest(case=case_label):
++                appid_b = 964101 + idx
++                plan_b = self.make_plan_doc(f"auth-restore-nodiag-{idx}", [appid_b])
++                cfg_b = BATCH.BatchConfig.from_dict(config_dict(
++                    plan_b.batch_id, mode="retry_gap", plan_path=None, plan_sha256=None,
++                    protocol="rv-s1-b0.2", store_min_gap_s=2.6, review_min_gap_s=2.6,
++                    max_calls=10, window_seconds=3600, reserve_seconds=45))
++                folder_b = self.root / f"restore_nodiag_ledger_{idx}"
++                start_b = E1 + 60000.0 + idx * 1000.0
++                L.create(folder_b, start_b, 0.0, config=cfg_b,
++                         plan_items=plan_b.items, plan_bytes=plan_b.data)
++                raw_html_b = self.s1_page(appid_b, ["RestoreTagA", "RestoreTagB"])
++                db = L.connect(folder_b)
++                try:
++                    worker = L.worker_start(db, start_b + 0.5)
++                    row = db.execute("SELECT * FROM jobs LIMIT 1").fetchone()
++                    seq = L.reserve(db, row, worker, start_b + 2.6, 2.6, 2.6, 0)
++                    out = C.classify_auth_response(appid_b, 200, {}, raw_html_b,
++                                                   creds=self.creds)
++                    ev = L.event(seq, start_b + 3.0, 200, result=out["result"])
++                    ev["wire_bytes"] = out["wire_bytes"]
++                    ev["wire_sha"] = out["wire_sha"]
++                    # Only L.save; deliberately never call L.save_auth_diag.
++                    L.save(folder_b, ev, out["body_out"], width=6)
++                    self.assertFalse((folder_b / "diag" / "000001.json").exists())
++                    if already_finished:
++                        L.finish(db, folder_b, ev)
++                        self.assertIsNotNone(db.execute(
++                            "SELECT finished FROM attempts WHERE seq=?", (seq,)).fetchone()[0])
++                    else:
++                        self.assertIsNone(db.execute(
++                            "SELECT finished FROM attempts WHERE seq=?", (seq,)).fetchone()[0])
++                    L.restore(db, folder_b, start_b + 10.0)
++                    self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",
++                                                (row["id"],)).fetchone()[0], "ok")
++                    self.assertTrue((folder_b / "diag" / "000001.json").is_file())
++                    L.worker_stop(db, worker, "DONE", start_b + 11.0)
++                finally:
++                    db.close()
++                reader_b = B.seal_shard(folder_b, self.root / f"restore_nodiag_{idx}.zip",
++                                        script_commit=COMMIT)
++                self.addCleanup(reader_b.close)
++                self.assertEqual(reader_b.control["status"], "DONE")
++                self.assertEqual(len(reader_b.auth_diag), 1)
++                self.assertEqual(reader_b.auth_diag[0]["tag_count"], 2)
++                self.assertEqual(reader_b.auth_diag[0]["html_lang"], "en")
++                self.assertIs(reader_b.auth_diag[0]["has_canonical_app"], True)
++                self.assertIsNone(reader_b.auth_diag[0]["error"])
++                self.assertEqual(reader_b.auth_diag[0]["http"], 200)
++                self.assertTrue(L.validate_auth_diag(reader_b.auth_diag[0]))
++
++
++class AuthClassify200GuardTests(unittest.TestCase):
++    """M2: 200-page CHALLENGE > SITE_ERROR priority and login/agecheck normal-page guard."""
++
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()  # system temp, outside repo
++        self.addCleanup(self.tmp.cleanup)
++        self.root = Path(self.tmp.name)
++        self.creds = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_M2_0123456789abcd",
++                      "sessionid": "SYNTHETIC_SESSIONID_M2_9876543210"}
++
++    def page(self, appid, title, tags=(), canonical=None, extra="", lang="en"):
++        if canonical is None:
++            canonical = f"https://store.steampowered.com/app/{appid}/M2-Slug/"
++        links = "".join(
++            f'<link rel="canonical" href="{canonical}">' if canonical else "")
++        anchors = "".join(
++            f'<a href="https://store.steampowered.com/tags/en/{t}" class="app_tag">{t}</a>'
++            for t in tags)
++        popular = f'<div class="popular_tags">{anchors}</div>' if tags else ""
++        return (
++            f'<html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title>'
++            f'{links}</head><body>{extra}{popular}</body></html>'
++        ).encode("utf-8")
++
++    def run_shard(self, name, appids, respond, start):
++        items = [dict(ordinal=n, appid=a, cohort="retry_gap", force_full=0,
++                      target_stages=["html"])
++                 for n, a in enumerate(appids, 1)]
++        plan = PLAN._plan(dict(
++            schema=PLAN.PLAN_SCHEMA, kind="retry_gap", mode="retry_gap",
++            batch_id=f"auth-m2-{name}", protocol="rv-s1-b0.2", cohort="retry_gap",
++            counts={"retry_gap": len(items)}, items=items))
++        plan_path = self.root / f"{plan.batch_id}.json"
++        plan.write(plan_path)
++        cfg = BATCH.BatchConfig.from_dict(config_dict(
++            plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
++            plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
++            review_min_gap_s=2.6, max_calls=20, window_seconds=3600, reserve_seconds=45))
++        folder = self.root / f"ledger_{name}"
++        L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
++                 plan_bytes=plan.data)
++        outcome = simulate_auth_v2(folder, cfg, respond, creds=self.creds)
++        reader = B.seal_shard(folder, self.root / f"{name}.zip", script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        return outcome, folder, reader
++
++    def test_challenge_takes_precedence_over_site_error(self):
++        appid = 940101
++        both_htmls = [
++            b'<html><head><title>Site Error</title></head><body>'
++            b'<div id="captcha"></div>unavailable in your region</body></html>',
++            # Normal canonical present: captcha id AND "Site Error" title both true.
++            self.page(appid, "Site Error", tags=(),
++                      extra='<div id="captcha"></div><p>unavailable in your region</p>'),
++            # Challenge title words + region text, no canonical.
++            b'<html><head><title>Access Denied</title></head>'
++            b'<body>not available in your region</body></html>',
++        ]
++        for idx, body in enumerate(both_htmls):
++            with self.subTest(idx=idx):
++                r = C.classify_auth_response(appid, 200, {}, body, creds=self.creds)
++                self.assertEqual(r["error"], "CHALLENGE")
++                self.assertEqual(r["page_kind"], "challenge")
++                self.assertIs(r["has_challenge_marker"], True)
++                self.assertIs(r["has_site_error_marker"], True)
++                self.assertIsNone(r["body_out"])
++                self.assertIsNone(r["tag_count"])
++                self.assertTrue(L.is_block("rv-s1-b0.2", r["http"], r["error"]))
++                err, tags, _ = C.analyze_auth_200(body, appid)
++                self.assertEqual((err, tags), ("CHALLENGE", None))
++
++        # End-to-end: first item CHALLENGE + SITE_ERROR page stops shard BLOCKED,
++        # zero retry and item 2 transport never called.
++        appids = [940111, 940112]
++        calls = []
++
++        def respond(job):
++            calls.append(job["appid"])
++            if job["appid"] == appids[0]:
++                return dict(status=200, headers={}, body=both_htmls[1], latency=0.2)
++            return dict(status=200, headers={}, body=self.page(job["appid"], "Normal", ["TagA"]),
++                        latency=0.2)
++
++        outcome, folder, reader = self.run_shard(
++            "chal_prio", appids, respond, E1 + 20000.0)
++        self.assertEqual(outcome, "BLOCKED")
++        self.assertEqual(calls, [appids[0]])
++        self.assertEqual(len(reader.attempts), 1)
++        self.assertEqual(reader.attempts[0]["error"], "CHALLENGE")
++        self.assertEqual(reader.attempts[0]["try_no"], 1)
++        self.assertEqual(reader.auth_diag[0]["error"], "CHALLENGE")
++        self.assertIsNone(reader.auth_diag[0]["tag_count"])
++        self.assertEqual(list((folder / "raw").iterdir()), [])
++
++    def test_normal_page_protected_from_login_and_agecheck_markers(self):
++        appid = 940201
++        tags = ["Adventure", "Indie", "RPG"]
++        # (b) Required fixture: title contains "Sign In" but canonical + tags normal.
++        sign_in_html = self.page(appid, "Sign In to Adventure", tags=tags)
++        r = C.classify_auth_response(appid, 200, {}, sign_in_html, creds=self.creds)
++        self.assertIsNone(r["error"])
++        self.assertEqual(r["page_kind"], "normal_app")
++        self.assertEqual(P.parse_html_tags_only(r["body_out"], appid=appid), tags)
++
++        # End-to-end recovery on an admitted HTTP_302 gap: html_status OK, tags
++        # written in page order, html gap cleared (same seed pattern as S1).
++        def respond_b01(job):
++            st, a = job["stage"], job["appid"]
++            if st == "review":
++                return dict(latency=0.0, wire=review_wire(220))
++            if st == "detail":
++                return dict(latency=0.0, wire=detail_wire(a, name="Sign In to Adventure"))
++            return dict(status=302, latency=0.0)
++
++        b0_reader = make_package(
++            self.root / "m2_seed_ledger", self.root / "m2_seed.zip", "m2-seed-b01",
++            E1, [("bench_c1", [appid], {})], respond_b01)
++        self.addCleanup(b0_reader.close)
++        outcome, folder, reader = self.run_shard(
++            "normal_signin", [appid], lambda job: dict(
++                status=200, headers={}, body=self.page(job["appid"], "Sign In to Adventure",
++                                                       tags=tags), latency=0.2),
++            E1 + 21000.0)
++        self.assertEqual(outcome, "DONE")
++        self.assertIsNone(reader.attempts[0]["error"])
++        self.assertEqual(reader.auth_diag[0]["tag_count"], len(tags))
++        self.assertIs(reader.auth_diag[0]["has_canonical_app"], True)
++        self.assertEqual(reader.auth_diag[0]["html_lang"], "en")
++        merged = self.root / "m2_normal.sqlite"
++        E.make_series_db(merged, [b0_reader, reader])
++        db = E.open_ro(merged)
++        try:
++            self.assertEqual(db.execute(
++                "SELECT html_status FROM games WHERE appid=?", (appid,)).fetchone()[0], "OK")
++            self.assertEqual([x[0] for x in db.execute(
++                "SELECT tag FROM tags WHERE appid=? AND active=1 ORDER BY tag_rank",
++                (appid,))], tags)
++            self.assertEqual(db.execute(
++                "SELECT count(*) FROM gaps WHERE appid=? AND stage='html'",
++                (appid,)).fetchone()[0], 0)
++        finally:
++            db.close()
++        self.assertEqual(C.scan_secret_leaks([folder, reader.path], self.creds), [])
++
++        # Other normal-page protections: agecheck words, login form id / action, age inputs.
++        protected_cases = [
++            ("age gate title", self.page(appid, "Age Gate Chronicles", tags=tags)),
++            ("age check title", self.page(appid, "Age Check: Odyssey", tags=tags)),
++            ("login_form div", self.page(appid, "Adventure", tags=tags,
++                                         extra='<div id="login_form"></div>')),
++            ("login form action", self.page(appid, "Adventure", tags=tags,
++                                            extra='<form action="https://store.steampowered.com/login"></form>')),
++            ("agecheck form", self.page(appid, "Adventure", tags=tags,
++                                        extra='<form id="agecheck_form"><input name="ageyear"></form>')),
++        ]
++        for label, html_b in protected_cases:
++            with self.subTest(protected=label):
++                pr = C.classify_auth_response(appid, 200, {}, html_b, creds=self.creds)
++                self.assertIsNone(pr["error"])
++                self.assertEqual(pr["page_kind"], "normal_app")
++                self.assertEqual(P.parse_html_tags_only(pr["body_out"], appid=appid), tags)
++
++        # Unprotected pages still stop reliably as LOGIN_REDIRECT / AGECHECK_302.
++        real_login = self.page(
++            appid, "Sign In", tags=(), canonical="https://store.steampowered.com/login/",
++            extra='<form id="login_form" action="/login"></form>')
++        rl = C.classify_auth_response(appid, 200, {}, real_login, creds=self.creds)
++        self.assertEqual((rl["error"], rl["page_kind"]), ("LOGIN_REDIRECT", "login"))
++        self.assertTrue(L.is_block("rv-s1-b0.2", rl["http"], rl["error"]))
++
++        real_age = self.page(
++            appid, "Age Gate", tags=(),
++            canonical=f"https://store.steampowered.com/agecheck/app/{appid}/",
++            extra='<form id="agecheck_form"><select name="ageday"></select>'
++                  '<input name="ageyear"></form>')
++        ra = C.classify_auth_response(appid, 200, {}, real_age, creds=self.creds)
++        self.assertEqual((ra["error"], ra["page_kind"]), ("AGECHECK_302", "agecheck"))
++        self.assertTrue(L.is_block("rv-s1-b0.2", ra["http"], ra["error"]))
++
++        # Rule branch: canonical_normal True + login title but store_tags fails -> LOGIN_REDIRECT.
++        no_tags_login_title = self.page(appid, "Sign In to Adventure", tags=())
++        rn = C.classify_auth_response(appid, 200, {}, no_tags_login_title, creds=self.creds)
++        self.assertEqual(rn["error"], "LOGIN_REDIRECT")
++        self.assertTrue(L.is_block("rv-s1-b0.2", rn["http"], rn["error"]))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_sharded_archive.py b/tests/test_sharded_archive.py
+index 56c1188..069c12a 100644
+--- a/tests/test_sharded_archive.py
++++ b/tests/test_sharded_archive.py
+@@ -2063,6 +2063,167 @@ class AuthShardProtocolTests(unittest.TestCase):
+             self.assertGreaterEqual(t1 - t0 + 0.001, 2.6)
+             self.assertEqual(C.scan_secret_leaks([self.root / "real-wb.zip"], self.creds), [])
+ 
++    # ------------------------------------------------------------------ M4 -- #
++
++    def _make_planless_b02_ledger(self, name, sample_tokens, job_stage, job_arg, appid):
++        """Plan-less b0.2 ledger (no plan.json) with one failed SITE_ERROR attempt.
++
++        Rows are inserted directly to model a forged/off-spec ledger on disk;
++        verify_bundle must refuse any non-html target stage or arg.
++        """
++        cfg = BATCH.BatchConfig.from_dict(config_dict(
++            batch_id=f"auth-planless-{name}", mode="retry_gap", plan_path=None,
++            plan_sha256=None, protocol="rv-s1-b0.2", max_calls=10,
++            window_seconds=3600, reserve_seconds=45,
++            review_min_gap_s=2.6, store_min_gap_s=2.6))
++        folder = self.root / f"ledger_planless_{name}"
++        start = epoch_t("2026-12-31T03:00:00Z")
++        L.create(folder, start, 0.0, config=cfg)
++        db = L.connect(folder)
++        try:
++            with db:
++                db.execute(
++                    "INSERT INTO sample(cohort,ordinal,appid,force_full,target_stages) "
++                    "VALUES(?,?,?,?,?)",
++                    ("retry_gap", 1, appid, 0, P.packed(list(sample_tokens)).decode("utf-8")))
++                cur = db.execute(
++                    "INSERT INTO jobs(cohort,appid,stage,arg) VALUES(?,?,?,?)",
++                    ("retry_gap", appid, job_stage, job_arg))
++                job_id = cur.lastrowid
++            worker = L.worker_start(db, start + 0.5)
++            t0 = start + 2.6
++            with db:
++                db.execute(
++                    "INSERT INTO attempts(seq,job,worker,try_no,started,gap,pending) "
++                    "VALUES(?,?,?,?,?,?,?)", (1, job_id, worker, 1, t0, 2.6, 0))
++                db.execute("UPDATE jobs SET state='flying' WHERE id=?", (job_id,))
++            ev = L.event(1, t0 + 0.4, 200, "SITE_ERROR")
++            L.save(folder, ev, None, width=6)
++            diag = L.default_auth_diag(dict(
++                seq=1, appid=appid, http=200, error="SITE_ERROR",
++                wire_bytes=None, wire_sha=None))
++            L.save_auth_diag(folder, 1, diag, width=6)
++            L.finish(db, folder, ev)
++            L.worker_stop(db, worker, "DONE", t0 + 5.0)
++        finally:
++            db.close()
++        self.assertFalse((folder / "plan.json").exists())
++        return folder, cfg
++
++    def test_m4_planless_b02_non_html_jobs_rejected_positive_html_accepted(self):
++        # Positive: plan-less b0.2 with html/english jobs seals and verifies cleanly.
++        good_folder, _ = self._make_planless_b02_ledger("okhtml", ["html"], "html", "english", 924001)
++        good_zip = self.root / "planless_ok_html.zip"
++        reader = B.seal_shard(good_folder, good_zip, script_commit=COMMIT)
++        self.addCleanup(reader.close)
++        self.assertEqual(reader.protocol, "rv-s1-b0.2")
++        self.assertIsNone(reader.plan_sha256)
++        self.assertNotIn("plan.json", reader.records)
++        self.assertIn(B.AUTH_DIAG_MEMBER, reader.records)
++        verified = B.verify_bundle(good_zip, B.file_sha(good_zip))
++        try:
++            self.assertEqual(verified.batch_id, reader.batch_id)
++        finally:
++            verified.close()
++
++        # Negative: plan-less b0.2 with non-html target tokens matching jobs/attempts
++        # (before M4 this passed both tokens validation and per-job stage set check).
++        bad_specs = [
++            ("bad-detail", ["detail"], "detail", "english", 924011),
++            ("bad-review", ["review:english"], "review", "english", 924012),
++            ("bad-multi", ["html", "detail"], "detail", "english", 924013),
++            ("bad-mix-nonhtml", ["detail"], "html", "english", 924014),
++        ]
++        for name, tokens, st, arg, appid in bad_specs:
++            with self.subTest(name=name):
++                folder, _ = self._make_planless_b02_ledger(name, tokens, st, arg, appid)
++                target = self.root / f"{name}.zip"
++                self.assertInvalid("TARGET_STAGES", B.seal_shard, folder, target,
++                                   script_commit=COMMIT)
++                self.assertFalse(target.exists())
++                self.assertFalse(target.with_suffix(".zip.part").exists())
++
++    def test_m4_validate_v2_attempts_checks_stage_and_arg_on_failed_attempts(self):
++        # Surgical check: even with _validate_v2_jobs bypassed, a failed non-html
++        # or non-english attempt must be rejected by validate_v2_attempts itself.
++        good_folder, _ = self._make_planless_b02_ledger("srcforatt", ["html"], "html", "english", 924021)
++        good_zip = self.root / "m4_src_for_attempts.zip"
++        r0 = B.seal_shard(good_folder, good_zip, script_commit=COMMIT)
++        self.addCleanup(r0.close)
++
++        for label, st, arg in (("failed_detail", "detail", "english"),
++                               ("failed_review", "review", "all"),
++                               ("failed_html_wrong_arg", "html", "schinese")):
++            with self.subTest(case=label):
++                tables = {
++                    "control": [dict(r0.control)],
++                    "workers": json.loads(json.dumps(r0.workers)),
++                    "sample": json.loads(json.dumps(r0.samples)),
++                    "jobs": json.loads(json.dumps(r0.jobs)),
++                    "attempts": json.loads(json.dumps(r0.attempts)),
++                }
++                tables["control"][0]["status"] = "CHECK"
++                tables["control"][0]["pending"] = 1
++                row = tables["attempts"][0]
++                row["stage"], row["arg"] = st, arg
++                row["http"], row["error"] = None, "TIMEOUT"
++                row["artifact"] = row["bytes"] = row["sha256"] = None
++                row["wire_bytes"] = row["wire_sha"] = None
++                row["gap"] = float(tables["control"][0]["review_min_gap_s"])
++                job = tables["jobs"][0]
++                job["stage"], job["arg"] = st, arg
++                job["state"], job["result"] = "wait", None
++                diag = dict(r0.auth_diag[0])
++                diag.update(http=None, error="TIMEOUT", wire_bytes=None, wire_sha=None,
++                            redirect_class=None, html_lang=None, has_canonical_app=False,
++                            has_site_error_marker=False, has_challenge_marker=False,
++                            tag_count=None)
++                with patch.object(B, "_validate_v2_jobs", return_value=None):
++                    self.assertInvalid(
++                        "TARGET_STAGES", B.validate_v2_attempts,
++                        tables, lambda name: r0.read_member(name), r0.records,
++                        r0.manifest, B._v2_config(dict(r0.control)),
++                        plan_bytes=None, raw_names=set(), auth_diag=[diag])
++
++    def test_m4_verify_bundle_member_ceiling_counts_auth_diag_member(self):
++        # Full-budget member boundary: HARD_MAX_CALLS + len(INDEX) + 3 members when
++        # index/auth_diag.jsonl is present must NOT trip DUPLICATE_MEMBER.
++        base = BATCH.HARD_MAX_CALLS + len(B.INDEX)
++
++        def write_zip(path, total_members, include_diag):
++            names = ["manifest.json"]
++            if include_diag:
++                names.append(B.AUTH_DIAG_MEMBER)
++            i = 0
++            while len(names) < total_members:
++                names.append(f"filler/{i:05d}.bin")
++                i += 1
++            self.assertEqual(len(names), total_members)
++            with zipfile.ZipFile(path, "x", zipfile.ZIP_STORED) as z:
++                for n in names:
++                    z.writestr(n, b"{}" if n == "manifest.json" else b"")
++            return path
++
++        def expect_code(zip_path, expected_code):
++            with self.assertRaises(P.Invalid) as caught:
++                B.verify_bundle(zip_path, B.file_sha(zip_path))
++            self.assertEqual(caught.exception.args[0], expected_code)
++
++        # At exact b0.2 limit (auth_diag present): passes member-count gate and
++        # reaches manifest schema validation ("VERSION" on dummy {} manifest).
++        at_cap_diag = write_zip(self.root / "cap_b02_at.zip", base + 3, True)
++        expect_code(at_cap_diag, "VERSION")
++        # One above b0.2 limit: rejected as DUPLICATE_MEMBER before manifest read.
++        over_cap_diag = write_zip(self.root / "cap_b02_over.zip", base + 4, True)
++        expect_code(over_cap_diag, "DUPLICATE_MEMBER")
++
++        # Legacy b0.1 limit unchanged: base + 2 accepted by member-count gate,
++        # base + 3 without auth_diag rejected.
++        at_cap_b01 = write_zip(self.root / "cap_b01_at.zip", base + 2, False)
++        expect_code(at_cap_b01, "VERSION")
++        over_cap_b01 = write_zip(self.root / "cap_b01_over.zip", base + 3, False)
++        expect_code(over_cap_b01, "DUPLICATE_MEMBER")
++
+ 
+ def epoch_t(text):
+     from datetime import datetime
