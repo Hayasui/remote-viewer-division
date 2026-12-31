@@ -1,0 +1,182 @@
+{
+  "baseline_id": "ST-OFFLINE-v1.0-20261229",
+  "baseline_spec_sha256_prefix": "3ae3844e494c8df5",
+  "probe_root_rel": "_scratch/ST前置探针_20261228",
+  "note": "只读指向 _scratch 下 S1-S6 归档原包相对路径，以及 S4_report.md 表 3.1 等基准常量；不复制探针大包进仓库。",
+  "files": {
+    "s4_a1_rev_unified": "04_metrics/S4_R5/raw/01_A1_revenue_unified_A1-10.json",
+    "s4_a2_dl_unified": "04_metrics/S4_R5/raw/02_A2_downloads_unified_A1-10.json",
+    "s4_a3_rev_ios": "04_metrics/S4_R5/raw/03_A3_revenue_ios_A1-5.json",
+    "s4_a4_rev_android": "04_metrics/S4_R5/raw/04_A4_revenue_android_A1-5.json",
+    "s4_c9_day_202612": "04_metrics/S4_R5/raw/09_C9_revenue_202612_day.json",
+    "s4_c10_month_202611_202612": "04_metrics/S4_R5/raw/10_C10_revenue_202611_202612_month.json",
+    "s4_c10b_agg_202611_202612": "04_metrics/S4_R5/raw/10b_Cextra_revenue_202611_202612_agg.json",
+    "s4_d13_dl100": "04_metrics/S4_R5/raw/13_D13_downloads_100_fullhistory_agg.json",
+    "s4_d14_rev100": "04_metrics/S4_R5/raw/14_D14_revenue_100_fullhistory_agg.json",
+    "s4_ids_100": "04_metrics/S4_R5/ids_100.json",
+    "s4_00b_century94": "04_metrics/S4_R5/raw/00b_publisher_apps_century_games.json",
+    "s4_e16_pub_rev_3": "04_metrics/S4_R5/raw/16_E16_publisher_revenue_moonactive_magmatic_greenpixel.json",
+    "s4_e16b_pub_rev_magmatic": "04_metrics/S4_R5/raw/16b_Eextra_publisher_magmatic_only.json",
+    "s1_01_error_txt": "03_app_detail/S1_R1R7R10/S1原始回包/01_unified_62997510bafac62d04f854a3_ERROR.txt",
+    "s1_02_ios_gh": "03_app_detail/S1_R1R7R10/S1原始回包/02_sub_1623318294_US.json",
+    "s1_03_ios_cn_gh": "03_app_detail/S1_R1R7R10/S1原始回包/03_sub_6472696051_US.json",
+    "s1_04_android_gh": "03_app_detail/S1_R1R7R10/S1原始回包/04_sub_com.mergegames.gossipharbor_US.json",
+    "s1_05_cookie_delisted": "03_app_detail/S1_R1R7R10/S1原始回包/05_sub_com.mergegames.cookie_US.json",
+    "s1_07_ios": "03_app_detail/S1_R1R7R10/S1原始回包/07_sub_6749302379_US.json",
+    "s1_08_android": "03_app_detail/S1_R1R7R10/S1原始回包/08_sub_com.mhclyxpb.gatja_US.json",
+    "s2_02_hortor_us": "06_region_fallback/S2_R2/raw/02_sub_com.hortor.femsj.asia_US.json",
+    "s2_03_hortor_tw": "06_region_fallback/S2_R2/raw/03_sub_com.hortor.femsj.asia_TW.json",
+    "s2_04_hortor_hk": "06_region_fallback/S2_R2/raw/04_sub_com.hortor.femsj.asia_HK.json",
+    "s2_05_6758614459_us": "06_region_fallback/S2_R2/raw/05_sub_6758614459_US.json",
+    "s2_06_6758614459_tw": "06_region_fallback/S2_R2/raw/06_sub_6758614459_TW.json",
+    "s2_07_6756707358_us": "06_region_fallback/S2_R2/raw/07_sub_6756707358_US.json",
+    "s2_08_6756707358_tw": "06_region_fallback/S2_R2/raw/08_sub_6756707358_TW.json",
+    "s2_09_ru_pkg_us": "06_region_fallback/S2_R2/raw/09_sub_com.play.merge.restyle.ru_US.json",
+    "s2_10_ru_pkg_ru": "06_region_fallback/S2_R2/raw/10_sub_com.play.merge.restyle.ru_RU.json",
+    "s2_11_us_pkg_us": "06_region_fallback/S2_R2/raw/11_sub_com.play.merge.restyle_US.json",
+    "s2_12_hellokitty_us": "06_region_fallback/S2_R2/raw/12_sub_com.actgames.HelloKittyMDS_US.json",
+    "s2_13_hellokitty_jp": "06_region_fallback/S2_R2/raw/13_sub_com.actgames.HelloKittyMDS_JP.json",
+    "s5_call02_metacore": "05_edge_samples/S5_R6/raw/call02_pubapps_metacore_downloads.json",
+    "s5_call05_everdale_ios": "05_edge_samples/S5_R6/raw/call05_everdale_subapp_ios1528285614_US.json",
+    "s5_call09_mergeacres_and": "05_edge_samples/S5_R6/raw/call09_mergeacres_subapp_android_US.json",
+    "s5_call10_metrics_empty": "05_edge_samples/S5_R6/raw/call10_mergeacres_metrics_downloads.json",
+    "s5_call14_century": "05_edge_samples/S5_R6/raw/call14_centurygames_pubapps_downloads.json",
+    "s5_call19_modelgirl_ios": "05_edge_samples/S5_R6/raw/call19_modelgirl_subapp_ios512150532_US.json",
+    "s5_call20_royalstory_ios": "05_edge_samples/S5_R6/raw/call20_royalstorytool_subapp_ios1023289230_US.json",
+    "s5_call21_guangming_ios": "05_edge_samples/S5_R6/raw/call21_guangmingyongshi_subapp_ios1437737337_US.json",
+    "s5_call24_supercell": "05_edge_samples/S5_R6/raw/call24_supercell_pubapps_downloads.json",
+    "s3_08_publisher_apps_404_txt": "02_publisher_apps/S3_R3R4/raw/08_R3_get_publisher_apps_with_ios_numeric_id_ERROR.txt",
+    "s3_14_moon_active": "02_publisher_apps/S3_R3R4/raw/14_R4_publisher_apps_moon_active_dl_200_0.json",
+    "s3_15_magmatic_602663": "02_publisher_apps/S3_R3R4/raw/15_R4_publisher_apps_magmatic_games_dl_200_0.json",
+    "s3_16_greenpixel": "02_publisher_apps/S3_R3R4/raw/16_R4_publisher_apps_greenpixel_dl_200_0.json",
+    "s3_18_microfun": "02_publisher_apps/S3_R3R4/raw/18_R4_publisher_apps_microfun_dl_200_0.json",
+    "s6_06_list_custom_fields_error_txt": "07_export_and_regression/S6_R8R9/raw/06_list_custom_fields_error.txt",
+    "s6_07_422_empty_id_txt": "07_export_and_regression/S6_R8R9/raw/07_unified_details_empty_id_422.txt",
+    "s6_08_422_native_id_txt": "07_export_and_regression/S6_R8R9/raw/08_unified_details_native_id_422.txt",
+    "s6_09_limit201_input_error_txt": "07_export_and_regression/S6_R8R9/raw/09_publisher_apps_limit201_schema_error.txt",
+    "s6_04_source_single_id_input_error_txt": "07_export_and_regression/S6_R8R9/raw/04_export_fromsource_singleid_error.txt"
+  },
+  "publisher_ids": {
+    "microfun": "55d8ea05a3f735178b006252",
+    "moon_active": "560c7e608ac350643902fee7",
+    "magmatic_602663": "602663fed075bf7b7c865ab8",
+    "magmatic_61ba_404": "61ba18d718009737863aa7db",
+    "greenpixel": "5dd8e16fb2a8d1595f67dae0",
+    "metacore": "620faa5835b51d62e965868d",
+    "everywear": "5d1193c73754b73d2e811539",
+    "supercell": "560c48b48ac350643900b82d",
+    "century": "620d3b8db3ae27635539cde2",
+    "shengqu": "5dbce1b0e434e16f6cd117e8",
+    "chatterbox": "59a837440211a6cd615550d6"
+  },
+  "unified_ids": {
+    "gossip_harbor": "62997510bafac62d04f854a3",
+    "travel_town": "5f09e992d871ea7bfa1d261b",
+    "guangming_yongshi": "5be403b3eba379140ddb5d50",
+    "merge_mayor": "5ee5fc8a549f3a2f75c2a947"
+  },
+  "s4_table_3_1_revenue_baseline": [
+    {
+      "rank": 1,
+      "name": "Gossip Harbor: Merge & Story",
+      "unified_app_id": "62997510bafac62d04f854a3",
+      "revenue": "621898001.17"
+    },
+    {
+      "rank": 2,
+      "name": "Tasty Travels: Merge Game",
+      "unified_app_id": "65823471fc3fe50f8e2b14d9",
+      "revenue": "177675274.31"
+    },
+    {
+      "rank": 3,
+      "name": "Travel Town - Merge Adventure",
+      "unified_app_id": "5f09e992d871ea7bfa1d261b",
+      "revenue": "104079298.98"
+    },
+    {
+      "rank": 4,
+      "name": "Flambé: Merge & Cook",
+      "unified_app_id": "670f5ddf227ce80fad574613",
+      "revenue": "82942497.52"
+    },
+    {
+      "rank": 5,
+      "name": "Seaside Escape: Merge & Story",
+      "unified_app_id": "63492c69e87b39014950901d",
+      "revenue": "79152020.39"
+    },
+    {
+      "rank": 6,
+      "name": "Merge Cooking",
+      "unified_app_id": "6219e63b0c6ad83301492f26",
+      "revenue": "73782099.05"
+    },
+    {
+      "rank": 7,
+      "name": "Mystery Town: Merge Games",
+      "unified_app_id": "6697ac96aa318ab3c8d162e7",
+      "revenue": "68294927.20"
+    },
+    {
+      "rank": 8,
+      "name": "Hollywood Merge",
+      "unified_app_id": "689cf0b943283aa381362c1e",
+      "revenue": "65801075.28"
+    },
+    {
+      "rank": 9,
+      "name": "Merge Mansion: Mystery Puzzles",
+      "unified_app_id": "5eeb9aa938d7e54b44b09d79",
+      "revenue": "48854902.93"
+    },
+    {
+      "rank": 10,
+      "name": "Foodstars: Merge & Cook",
+      "unified_app_id": "68b5e6a94a4c0fdc63acd161",
+      "revenue": "30346076.24"
+    }
+  ],
+  "s4_g03_constants": {
+    "day_count": 26,
+    "day_sum_expected": "100274930.83",
+    "dec_partial_month_expected": "100274930.83",
+    "nov_month_expected": "106222875.40",
+    "agg_nov_dec_expected": "206497806.23",
+    "run_date": "2026-12-28",
+    "invalid_cutoff": "2026-12-31",
+    "valid_cutoff": "2026-11-30"
+  },
+  "g04_constants": {
+    "requested_count": 100,
+    "returned_count": 83,
+    "missing_count": 17,
+    "revenue_explicit_zero_count": 9,
+    "post_cutoff_launch_count_century94": 5
+  },
+  "g06_constants": {
+    "greenpixel": {
+      "unified": 23,
+      "sub_apps": 37
+    },
+    "moon_active": {
+      "unified": 71,
+      "sub_apps": 148
+    },
+    "chatterbox": {
+      "unified": 74,
+      "sub_apps": 78,
+      "ios_sub_apps": 6,
+      "android_sub_apps": 72
+    }
+  },
+  "g08_constants": {
+    "unified_count": 64,
+    "observation_count": 96,
+    "metacore_overlap_count": 32,
+    "havisham_distinct_ids": [
+      "6892c2a0f7ae843c24cff18f",
+      "690b43c033282223b0b4436f"
+    ]
+  }
+}

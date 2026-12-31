@@ -1,0 +1,52 @@
+{
+  "feie_food_street": [
+    {
+      "app_id": "6756707358",
+      "id": "6756707358",
+      "name": "肥鵝美食街",
+      "os": "ios",
+      "active": true,
+      "canonical_country": "TW",
+      "valid_countries": [
+        "TW",
+        "HK",
+        "MO"
+      ],
+      "updated_date": "2026-11-20T00:00:00Z",
+      "release_date": "2026-07-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 100,
+      "worldwide_last_30_days_revenue": 10.0
+    },
+    {
+      "app_id": "6758614459",
+      "id": "6758614459",
+      "name": "肥鵝美食街 区域包",
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [],
+      "updated_date": "2026-10-01T00:00:00Z",
+      "release_date": "2026-06-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0
+    }
+  ],
+  "merge_restyle_ru": [
+    {
+      "app_id": "com.play.merge.restyle.ru",
+      "id": "com.play.merge.restyle.ru",
+      "name": "Merge Restyle RU",
+      "os": "android",
+      "active": true,
+      "canonical_country": "RU",
+      "valid_countries": [
+        "RU"
+      ],
+      "updated_date": "2026-11-01T00:00:00Z",
+      "release_date": "2025-06-21T00:00:00Z",
+      "worldwide_last_30_days_downloads": 100000,
+      "worldwide_last_30_days_revenue": 100000
+    }
+  ],
+  "_synthetic_provenance": "据签认稿 G09 ②③ 与 S2 真回包参数合成的 P0 子包元数据，供 B1 选包/选区/回退纯函数测试；正式 G09 planner 端到端验收留 B2。"
+}

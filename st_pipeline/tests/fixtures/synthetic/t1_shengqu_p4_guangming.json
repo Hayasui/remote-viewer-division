@@ -1,0 +1,98 @@
+{
+  "_synthetic_provenance": {
+    "source": "T1 回执 §5 P4-1 光明勇士固定读数 + S5 call14 已核对相同身份/日期字段",
+    "verified_fields": "光明勇士 app_id=5be403b3eba379140ddb5d50、row_publisher=Shengqu Games(5dbce1b0e434e16f6cd117e8)、30d=4377/25360.93、子包 1437737337 30d=4377/25360.93、两枚 KR 子包 active=false 且 30d=null（依 T1 回执表）",
+    "note": "仅抽取光明勇士单产品行作亲主体 vs 跨主体双路径夹具，不冒充 T1 整页 106 行原始包。"
+  },
+  "meta": {
+    "count": 1,
+    "estimates_period": "P30D"
+  },
+  "data": [
+    {
+      "app_id": "5be403b3eba379140ddb5d50",
+      "canonical_country": "CN",
+      "name": "光明勇士",
+      "publisher_name": "Shengqu Games",
+      "publisher_id": "5dbce1b0e434e16f6cd117e8",
+      "humanized_name": "光明勇士",
+      "icon_url": "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/10/4b/6d/104b6d03-3bcf-a474-e8b5-be31454db958/AppIcon-1x_U007emarketing-0-10-0-85-220-0.png/150x150bb.jpg",
+      "os": "ios",
+      "active": true,
+      "id": "5be403b3eba379140ddb5d50",
+      "price": 0,
+      "release_date": "2018-11-21T00:00:00Z",
+      "updated_date": "2026-09-03T00:00:00Z",
+      "valid_countries": [
+        "CN"
+      ],
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "android_apps": [
+        {
+          "app_id": "com.diandian.legendofhonourkr",
+          "canonical_country": "KR",
+          "name": "맨트라-원티드",
+          "publisher_name": "Century Games Limited",
+          "publisher_id": "Century+Games+Limited",
+          "humanized_name": "맨트라-원티드",
+          "icon_url": "https://play-lh.googleusercontent.com/42t80bYCXky7J7dtt7Uj71ad4XANVPPgFVD5niFRotZDr4Ph9Et9-6-JzJ94YoXDTQ3t=s150",
+          "os": "android",
+          "active": false,
+          "id": "com.diandian.legendofhonourkr",
+          "price": 0,
+          "release_date": null,
+          "updated_date": "2019-11-29T00:00:00Z",
+          "valid_countries": [],
+          "worldwide_last_30_days_downloads": null,
+          "worldwide_last_30_days_revenue": null
+        }
+      ],
+      "ios_apps": [
+        {
+          "app_id": 1437737337,
+          "canonical_country": "CN",
+          "name": "光明勇士",
+          "publisher_name": "Zhejiang Shengqu Technology Co., Ltd.",
+          "publisher_id": 1315938649,
+          "humanized_name": "光明勇士",
+          "icon_url": "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/10/4b/6d/104b6d03-3bcf-a474-e8b5-be31454db958/AppIcon-1x_U007emarketing-0-10-0-85-220-0.png/150x150bb.jpg",
+          "os": "ios",
+          "active": true,
+          "id": 1437737337,
+          "price": 0,
+          "release_date": "2018-11-21T00:00:00Z",
+          "updated_date": "2026-09-03T00:00:00Z",
+          "valid_countries": [
+            "CN"
+          ],
+          "worldwide_last_30_days_downloads": 4377,
+          "worldwide_last_30_days_revenue": 25360.93
+        },
+        {
+          "app_id": 1450489257,
+          "canonical_country": "KR",
+          "name": "맨트라-원티드",
+          "publisher_name": "DianDian Interactive Holding",
+          "publisher_id": 495598783,
+          "humanized_name": "맨트라-원티드",
+          "icon_url": "https://is5-ssl.mzstatic.com/image/thumb/Purple123/v4/60/fe/59/60fe59fd-3530-9a8a-5e23-d285d0692c3e/source/150x150bb.jpg",
+          "os": "ios",
+          "active": false,
+          "id": 1450489257,
+          "price": 0,
+          "release_date": null,
+          "updated_date": "2019-12-20T00:00:00Z",
+          "valid_countries": [],
+          "worldwide_last_30_days_downloads": null,
+          "worldwide_last_30_days_revenue": null
+        }
+      ],
+      "publisher_ids": [
+        "5dbce1b0e434e16f6cd117e8"
+      ],
+      "worldwide_last_30_days_downloads": 4377,
+      "worldwide_last_30_days_revenue": 25360.93
+    }
+  ]
+}

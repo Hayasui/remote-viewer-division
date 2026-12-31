@@ -1,0 +1,3599 @@
+{
+  "_synthetic_provenance": {
+    "source": "_scratch/ST前置探针_20261228/08_T1_定点补测/探针T1回执.md §3 P2 摘要表",
+    "verified_from_receipt": "74 unified IDs/names/active/30d 下载与收入逐行取自回执表；meta.count=74；统一层 publisher_name=Chatterbox Games、子包层 StarBerry 系旧名；6 iOS + 72 Android = 78 子包；Merge Mayor 子包 ID 与 5+4730 / 59788.37+39136.03 取自回执原文。",
+    "synthetic_fill_note": "T1 原始云端落盘 JSON 未回本机；非回执明示的子包 ID（除 Merge Mayor 外）与 release_date/valid_countries/行级 os 逐行归属为合成占位，仅用于离线数据底座测试，不当作 ST 实包证据。"
+  },
+  "meta": {
+    "count": 74,
+    "estimates_period": "P30D"
+  },
+  "data": [
+    {
+      "app_id": "5ee5fc8a549f3a2f75c2a947",
+      "id": "5ee5fc8a549f3a2f75c2a947",
+      "name": "Merge Mayor",
+      "humanized_name": "Merge Mayor",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "ios",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 4735,
+      "worldwide_last_30_days_revenue": 98924.4,
+      "ios_apps": [
+        {
+          "app_id": "1487461340",
+          "id": "1487461340",
+          "name": "Merge Mayor",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Merge Mayor",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 5,
+          "worldwide_last_30_days_revenue": 59788.37
+        }
+      ],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.idlevillage",
+          "id": "games.starberry.idlevillage",
+          "name": "Merge Mayor - Match Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Merge Mayor",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 4730,
+          "worldwide_last_30_days_revenue": 39136.03
+        }
+      ]
+    },
+    {
+      "app_id": "6986d3b30d7fbf896a741c4c",
+      "id": "6986d3b30d7fbf896a741c4c",
+      "name": "Garden Getaway: Merge & Design",
+      "humanized_name": "Garden Getaway",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "ios",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 1108,
+      "worldwide_last_30_days_revenue": 11.41,
+      "ios_apps": [
+        {
+          "app_id": "1900000001",
+          "id": "1900000001",
+          "name": "Garden Getaway: Merge & Design",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Garden Getaway: Merge & Design",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn001",
+          "id": "games.starberry.syn001",
+          "name": "Garden Getaway: Merge & Design",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Garden Getaway: Merge & Design",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 1108,
+          "worldwide_last_30_days_revenue": 11.41
+        }
+      ]
+    },
+    {
+      "app_id": "6b30cd45db0c8b6db7081219",
+      "id": "6b30cd45db0c8b6db7081219",
+      "name": "Color Tower",
+      "humanized_name": "Color Tower",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "ios",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [
+        {
+          "app_id": "1900000002",
+          "id": "1900000002",
+          "name": "Color Tower",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Color Tower",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn002",
+          "id": "games.starberry.syn002",
+          "name": "Color Tower",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Color Tower",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b2cb84bddaeab88533a4afd",
+      "id": "6b2cb84bddaeab88533a4afd",
+      "name": "Spellshire: Vila Mágica",
+      "humanized_name": "Spellshire",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "ios",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [
+        {
+          "app_id": "1900000003",
+          "id": "1900000003",
+          "name": "Spellshire: Vila Mágica",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Spellshire: Vila Mágica",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn003",
+          "id": "games.starberry.syn003",
+          "name": "Spellshire: Vila Mágica",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Spellshire: Vila Mágica",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b2cb17bdc67eea044208261",
+      "id": "6b2cb17bdc67eea044208261",
+      "name": "Lion Bling: Street Brawler",
+      "humanized_name": "Lion Bling",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "ios",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [
+        {
+          "app_id": "1900000004",
+          "id": "1900000004",
+          "name": "Lion Bling: Street Brawler",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Lion Bling: Street Brawler",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ],
+      "android_apps": []
+    },
+    {
+      "app_id": "6b2626e2788a4d2efbdc4930",
+      "id": "6b2626e2788a4d2efbdc4930",
+      "name": "Castleback: Idle Forge RPG",
+      "humanized_name": "Castleback",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [
+        {
+          "app_id": "1900000005",
+          "id": "1900000005",
+          "name": "Castleback: Idle Forge RPG",
+          "os": "ios",
+          "publisher_name": "Starberry Games GmbH",
+          "publisher_id": 1228073651,
+          "humanized_name": "Castleback: Idle Forge RPG",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ],
+      "android_apps": []
+    },
+    {
+      "app_id": "6b24fed1dad84f67b757a86d",
+      "id": "6b24fed1dad84f67b757a86d",
+      "name": "Idle Peg",
+      "humanized_name": "Idle Peg",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn006",
+          "id": "games.starberry.syn006",
+          "name": "Idle Peg",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Peg",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b2379a7f70813cc982752cc",
+      "id": "6b2379a7f70813cc982752cc",
+      "name": "Sticker Match: Memory Puzzle",
+      "humanized_name": "Sticker Match",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn007",
+          "id": "games.starberry.syn007",
+          "name": "Sticker Match: Memory Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Sticker Match: Memory Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b2225563209c2fc3cb80832",
+      "id": "6b2225563209c2fc3cb80832",
+      "name": "Bonk Pit",
+      "humanized_name": "Bonk Pit",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn008",
+          "id": "games.starberry.syn008",
+          "name": "Bonk Pit",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Bonk Pit",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b1f663639547b77da981310",
+      "id": "6b1f663639547b77da981310",
+      "name": "Tile Tumble",
+      "humanized_name": "Tile Tumble",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn009",
+          "id": "games.starberry.syn009",
+          "name": "Tile Tumble",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Tile Tumble",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b1f615a73b5e2452527d957",
+      "id": "6b1f615a73b5e2452527d957",
+      "name": "Paint Blast 3D: Color Puzzle",
+      "humanized_name": "Paint Blast 3D",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn010",
+          "id": "games.starberry.syn010",
+          "name": "Paint Blast 3D: Color Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Paint Blast 3D: Color Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b1661674a78da11190a1c2f",
+      "id": "6b1661674a78da11190a1c2f",
+      "name": "Pebble Pop",
+      "humanized_name": "Pebble Pop",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn011",
+          "id": "games.starberry.syn011",
+          "name": "Pebble Pop",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Pebble Pop",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b164c25ff9acff01c5f4bab",
+      "id": "6b164c25ff9acff01c5f4bab",
+      "name": "OreBits: Auto Planet Miner",
+      "humanized_name": "OreBits",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn012",
+          "id": "games.starberry.syn012",
+          "name": "OreBits: Auto Planet Miner",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "OreBits: Auto Planet Miner",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b1501daf34e3c2ee04169ad",
+      "id": "6b1501daf34e3c2ee04169ad",
+      "name": "Ghost Golf",
+      "humanized_name": "Ghost Golf",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn013",
+          "id": "games.starberry.syn013",
+          "name": "Ghost Golf",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Ghost Golf",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b139641b5710204123efda2",
+      "id": "6b139641b5710204123efda2",
+      "name": "Spooky Inc.: Haunted Tycoon",
+      "humanized_name": "Spooky Inc.",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn014",
+          "id": "games.starberry.syn014",
+          "name": "Spooky Inc.: Haunted Tycoon",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Spooky Inc.: Haunted Tycoon",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b138755cb65e1287a386499",
+      "id": "6b138755cb65e1287a386499",
+      "name": "Ports of Plenty: Idle Tycoon",
+      "humanized_name": "Ports of Plenty",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn015",
+          "id": "games.starberry.syn015",
+          "name": "Ports of Plenty: Idle Tycoon",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Ports of Plenty: Idle Tycoon",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b138754e36a488ac6a3f345",
+      "id": "6b138754e36a488ac6a3f345",
+      "name": "Mini Port",
+      "humanized_name": "Mini Port",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn016",
+          "id": "games.starberry.syn016",
+          "name": "Mini Port",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Mini Port",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b110bc07bb08f9db5bafa26",
+      "id": "6b110bc07bb08f9db5bafa26",
+      "name": "Idle Process",
+      "humanized_name": "Idle Process",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn017",
+          "id": "games.starberry.syn017",
+          "name": "Idle Process",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Process",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b1109bf95fd7335365816a4",
+      "id": "6b1109bf95fd7335365816a4",
+      "name": "Dino Rush: Weapon Upgrade",
+      "humanized_name": "Dino Rush",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn018",
+          "id": "games.starberry.syn018",
+          "name": "Dino Rush: Weapon Upgrade",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Dino Rush: Weapon Upgrade",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0fbabb07c65c5c5f7b30bd",
+      "id": "6b0fbabb07c65c5c5f7b30bd",
+      "name": "Pocket Rail: Idle Train Tycoon",
+      "humanized_name": "Pocket Rail",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn019",
+          "id": "games.starberry.syn019",
+          "name": "Pocket Rail: Idle Train Tycoon",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Pocket Rail: Idle Train Tycoon",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0fb4688e7a593a4a5c0a3b",
+      "id": "6b0fb4688e7a593a4a5c0a3b",
+      "name": "Tiny Shipping",
+      "humanized_name": "Tiny Shipping",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn020",
+          "id": "games.starberry.syn020",
+          "name": "Tiny Shipping",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Tiny Shipping",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0e6a6e0bd4b674957468f2",
+      "id": "6b0e6a6e0bd4b674957468f2",
+      "name": "Shape Defender Tetromino Merge",
+      "humanized_name": "Shape Defender Tetromino Merge",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn021",
+          "id": "games.starberry.syn021",
+          "name": "Shape Defender Tetromino Merge",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Shape Defender Tetromino Merge",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0e5485c0e4aa18c91085f1",
+      "id": "6b0e5485c0e4aa18c91085f1",
+      "name": "Peg Peg: Drop & Merge",
+      "humanized_name": "Peg Peg",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn022",
+          "id": "games.starberry.syn022",
+          "name": "Peg Peg: Drop & Merge",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Peg Peg: Drop & Merge",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0cc5881afaadc48e096654",
+      "id": "6b0cc5881afaadc48e096654",
+      "name": "Bomb Blast 3D: Cube Puzzle",
+      "humanized_name": "Bomb Blast 3D",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn023",
+          "id": "games.starberry.syn023",
+          "name": "Bomb Blast 3D: Cube Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Bomb Blast 3D: Cube Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0a22c8209faf5ef48cab8d",
+      "id": "6b0a22c8209faf5ef48cab8d",
+      "name": "Bentodoku: Cozy Food Puzzle",
+      "humanized_name": "Bentodoku",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn024",
+          "id": "games.starberry.syn024",
+          "name": "Bentodoku: Cozy Food Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Bentodoku: Cozy Food Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b09246f99f850b863740b39",
+      "id": "6b09246f99f850b863740b39",
+      "name": "Idle Satellites",
+      "humanized_name": "Idle Satellites",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn025",
+          "id": "games.starberry.syn025",
+          "name": "Idle Satellites",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Satellites",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b091d70e0aa5af2bf2eaba1",
+      "id": "6b091d70e0aa5af2bf2eaba1",
+      "name": "Splash: Fish Sim",
+      "humanized_name": "Splash",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn026",
+          "id": "games.starberry.syn026",
+          "name": "Splash: Fish Sim",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Splash: Fish Sim",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b07b35387c0d755c748915f",
+      "id": "6b07b35387c0d755c748915f",
+      "name": "Math Merge",
+      "humanized_name": "Math Merge",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn027",
+          "id": "games.starberry.syn027",
+          "name": "Math Merge",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Math Merge",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b03c9fabbb90b27ceef30fa",
+      "id": "6b03c9fabbb90b27ceef30fa",
+      "name": "Color Disks",
+      "humanized_name": "Color Disks",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn028",
+          "id": "games.starberry.syn028",
+          "name": "Color Disks",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Color Disks",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6b0238c944af0752e1ba10e1",
+      "id": "6b0238c944af0752e1ba10e1",
+      "name": "Block Battle",
+      "humanized_name": "Block Battle",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn029",
+          "id": "games.starberry.syn029",
+          "name": "Block Battle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Block Battle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6affe11ccf641ac8bf06ceaa",
+      "id": "6affe11ccf641ac8bf06ceaa",
+      "name": "Merge Defender",
+      "humanized_name": "Merge Defender",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn030",
+          "id": "games.starberry.syn030",
+          "name": "Merge Defender",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Merge Defender",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af6cbb6975f41ce784ee7ac",
+      "id": "6af6cbb6975f41ce784ee7ac",
+      "name": "Rickety Ride",
+      "humanized_name": "Rickety Ride",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn031",
+          "id": "games.starberry.syn031",
+          "name": "Rickety Ride",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Rickety Ride",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af56c5ec03223d3d23b583b",
+      "id": "6af56c5ec03223d3d23b583b",
+      "name": "Emberbound",
+      "humanized_name": "Emberbound",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn032",
+          "id": "games.starberry.syn032",
+          "name": "Emberbound",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Emberbound",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af411d6caa1dea026d5d074",
+      "id": "6af411d6caa1dea026d5d074",
+      "name": "Dirt Collector",
+      "humanized_name": "Dirt Collector",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn033",
+          "id": "games.starberry.syn033",
+          "name": "Dirt Collector",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Dirt Collector",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af411d5de08117f2baa113a",
+      "id": "6af411d5de08117f2baa113a",
+      "name": "Highway Robbery",
+      "humanized_name": "Highway Robbery",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn034",
+          "id": "games.starberry.syn034",
+          "name": "Highway Robbery",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Highway Robbery",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af4101c78be8a1da002c099",
+      "id": "6af4101c78be8a1da002c099",
+      "name": "One Thread: Embroidery Puzzle",
+      "humanized_name": "One Thread",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn035",
+          "id": "games.starberry.syn035",
+          "name": "One Thread: Embroidery Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "One Thread: Embroidery Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af2ad3489339f5ff276569e",
+      "id": "6af2ad3489339f5ff276569e",
+      "name": "Idle Coffee: New York",
+      "humanized_name": "Idle Coffee",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn036",
+          "id": "games.starberry.syn036",
+          "name": "Idle Coffee: New York",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Coffee: New York",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af13f7027703deacc866e20",
+      "id": "6af13f7027703deacc866e20",
+      "name": "Toll Tycoon: Idle Highway",
+      "humanized_name": "Toll Tycoon",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn037",
+          "id": "games.starberry.syn037",
+          "name": "Toll Tycoon: Idle Highway",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Toll Tycoon: Idle Highway",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6af1248b993c5c33dbcdfb6c",
+      "id": "6af1248b993c5c33dbcdfb6c",
+      "name": "Drillionaire: Merge & Dig",
+      "humanized_name": "Drillionaire",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn038",
+          "id": "games.starberry.syn038",
+          "name": "Drillionaire: Merge & Dig",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Drillionaire: Merge & Dig",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aed7887a5cd6a1a80d1a622",
+      "id": "6aed7887a5cd6a1a80d1a622",
+      "name": "Soapbox Derby",
+      "humanized_name": "Soapbox Derby",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn039",
+          "id": "games.starberry.syn039",
+          "name": "Soapbox Derby",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Soapbox Derby",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aed6a7d1271d4829dc0283f",
+      "id": "6aed6a7d1271d4829dc0283f",
+      "name": "Kitchen Jam: Rhythm Chef",
+      "humanized_name": "Kitchen Jam",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn040",
+          "id": "games.starberry.syn040",
+          "name": "Kitchen Jam: Rhythm Chef",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Kitchen Jam: Rhythm Chef",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aec27f3399d6b9b889f45eb",
+      "id": "6aec27f3399d6b9b889f45eb",
+      "name": "BOWLD! Ball on the run",
+      "humanized_name": "BOWLD! Ball on the run",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn041",
+          "id": "games.starberry.syn041",
+          "name": "BOWLD! Ball on the run",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "BOWLD! Ball on the run",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aec18f3087f6daec9ed400a",
+      "id": "6aec18f3087f6daec9ed400a",
+      "name": "Tiny Coaster",
+      "humanized_name": "Tiny Coaster",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn042",
+          "id": "games.starberry.syn042",
+          "name": "Tiny Coaster",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Tiny Coaster",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aec10cc8a7a33135704706d",
+      "id": "6aec10cc8a7a33135704706d",
+      "name": "Paper Titan",
+      "humanized_name": "Paper Titan",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn043",
+          "id": "games.starberry.syn043",
+          "name": "Paper Titan",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Paper Titan",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ae822a974ec5e3ab48b8ef2",
+      "id": "6ae822a974ec5e3ab48b8ef2",
+      "name": "Shine Again: Restore Keepsakes",
+      "humanized_name": "Shine Again",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn044",
+          "id": "games.starberry.syn044",
+          "name": "Shine Again: Restore Keepsakes",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Shine Again: Restore Keepsakes",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ae599afe5958453886b5d44",
+      "id": "6ae599afe5958453886b5d44",
+      "name": "Hexvale: Build your town",
+      "humanized_name": "Hexvale",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn045",
+          "id": "games.starberry.syn045",
+          "name": "Hexvale: Build your town",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Hexvale: Build your town",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ae599afc4fd1c5e2aaccc11",
+      "id": "6ae599afc4fd1c5e2aaccc11",
+      "name": "Neon Blast - Endless Asteroid",
+      "humanized_name": "Neon Blast - Endless Asteroid",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn046",
+          "id": "games.starberry.syn046",
+          "name": "Neon Blast - Endless Asteroid",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Neon Blast - Endless Asteroid",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ae5816894008d123d6257e2",
+      "id": "6ae5816894008d123d6257e2",
+      "name": "Cute Diggers - Tiny Mine",
+      "humanized_name": "Cute Diggers - Tiny Mine",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn047",
+          "id": "games.starberry.syn047",
+          "name": "Cute Diggers - Tiny Mine",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Cute Diggers - Tiny Mine",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ae1697d9f4277709b7492e9",
+      "id": "6ae1697d9f4277709b7492e9",
+      "name": "Hamstronauts: Idle Shooter",
+      "humanized_name": "Hamstronauts",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn048",
+          "id": "games.starberry.syn048",
+          "name": "Hamstronauts: Idle Shooter",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Hamstronauts: Idle Shooter",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6add9efb1d0193e4891b3602",
+      "id": "6add9efb1d0193e4891b3602",
+      "name": "Puzzle Tanks: Turn Tactics",
+      "humanized_name": "Puzzle Tanks",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn049",
+          "id": "games.starberry.syn049",
+          "name": "Puzzle Tanks: Turn Tactics",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Puzzle Tanks: Turn Tactics",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6adb103bed566107b790d401",
+      "id": "6adb103bed566107b790d401",
+      "name": "4 Clues 1 Idea: Word Puzzle",
+      "humanized_name": "4 Clues 1 Idea",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn050",
+          "id": "games.starberry.syn050",
+          "name": "4 Clues 1 Idea: Word Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "4 Clues 1 Idea: Word Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6adaf984192ebc0b4c7caf53",
+      "id": "6adaf984192ebc0b4c7caf53",
+      "name": "Fast Food Tycoon",
+      "humanized_name": "Fast Food Tycoon",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn051",
+          "id": "games.starberry.syn051",
+          "name": "Fast Food Tycoon",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Fast Food Tycoon",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ada1eadf66bdcff46e98491",
+      "id": "6ada1eadf66bdcff46e98491",
+      "name": "Idle Space Rocks",
+      "humanized_name": "Idle Space Rocks",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn052",
+          "id": "games.starberry.syn052",
+          "name": "Idle Space Rocks",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Space Rocks",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad9ae76b7fbe708cec90b7f",
+      "id": "6ad9ae76b7fbe708cec90b7f",
+      "name": "Puzzle Tents: Camp Logic",
+      "humanized_name": "Puzzle Tents",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn053",
+          "id": "games.starberry.syn053",
+          "name": "Puzzle Tents: Camp Logic",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Puzzle Tents: Camp Logic",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad9ae76022e7e479306d6b9",
+      "id": "6ad9ae76022e7e479306d6b9",
+      "name": "Chisel Cube: Esculpa Argila",
+      "humanized_name": "Chisel Cube",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn054",
+          "id": "games.starberry.syn054",
+          "name": "Chisel Cube: Esculpa Argila",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Chisel Cube: Esculpa Argila",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad994c85cfa6a5b14af1f22",
+      "id": "6ad994c85cfa6a5b14af1f22",
+      "name": "Purrfect Fit",
+      "humanized_name": "Purrfect Fit",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn055",
+          "id": "games.starberry.syn055",
+          "name": "Purrfect Fit",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Purrfect Fit",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad98b8ee78acd52c910a70d",
+      "id": "6ad98b8ee78acd52c910a70d",
+      "name": "Tile Adventure: Goblin Slide",
+      "humanized_name": "Tile Adventure",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn056",
+          "id": "games.starberry.syn056",
+          "name": "Tile Adventure: Goblin Slide",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Tile Adventure: Goblin Slide",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad5d5a3cdb6ada31630994f",
+      "id": "6ad5d5a3cdb6ada31630994f",
+      "name": "Push the Button",
+      "humanized_name": "Push the Button",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn057",
+          "id": "games.starberry.syn057",
+          "name": "Push the Button",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Push the Button",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad5a1ec888ae95088d068ac",
+      "id": "6ad5a1ec888ae95088d068ac",
+      "name": "Jelly Squeeze: Color Puzzle",
+      "humanized_name": "Jelly Squeeze",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn058",
+          "id": "games.starberry.syn058",
+          "name": "Jelly Squeeze: Color Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Jelly Squeeze: Color Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad4f4a6ca1952362d2d2306",
+      "id": "6ad4f4a6ca1952362d2d2306",
+      "name": "Rocket Roll: Through the Roof",
+      "humanized_name": "Rocket Roll",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "BR",
+      "valid_countries": [
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn059",
+          "id": "games.starberry.syn059",
+          "name": "Rocket Roll: Through the Roof",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Rocket Roll: Through the Roof",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "BR",
+          "valid_countries": [
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ad260fa4f9d915fef3e8193",
+      "id": "6ad260fa4f9d915fef3e8193",
+      "name": "Rug Rinse: Carpet Cleaning",
+      "humanized_name": "Rug Rinse",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn060",
+          "id": "games.starberry.syn060",
+          "name": "Rug Rinse: Carpet Cleaning",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Rug Rinse: Carpet Cleaning",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6acc67ed557853a7a242b217",
+      "id": "6acc67ed557853a7a242b217",
+      "name": "Slido Jelly: Slide Puzzle",
+      "humanized_name": "Slido Jelly",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn061",
+          "id": "games.starberry.syn061",
+          "name": "Slido Jelly: Slide Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Slido Jelly: Slide Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6aca14d0b93e2eb15720575d",
+      "id": "6aca14d0b93e2eb15720575d",
+      "name": "Mini Golf: Hole in One",
+      "humanized_name": "Mini Golf",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn062",
+          "id": "games.starberry.syn062",
+          "name": "Mini Golf: Hole in One",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Mini Golf: Hole in One",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ac86a5343e10ef68b61d0b1",
+      "id": "6ac86a5343e10ef68b61d0b1",
+      "name": "Boing! Drop Puzzle",
+      "humanized_name": "Boing! Drop Puzzle",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn063",
+          "id": "games.starberry.syn063",
+          "name": "Boing! Drop Puzzle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Boing! Drop Puzzle",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ac78dd1d803a04c9613499a",
+      "id": "6ac78dd1d803a04c9613499a",
+      "name": "Railbound Trails",
+      "humanized_name": "Railbound Trails",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn064",
+          "id": "games.starberry.syn064",
+          "name": "Railbound Trails",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Railbound Trails",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6ac0932e9900f4ea19ec7001",
+      "id": "6ac0932e9900f4ea19ec7001",
+      "name": "Apex Turn: Turn-Based Racing",
+      "humanized_name": "Apex Turn",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn065",
+          "id": "games.starberry.syn065",
+          "name": "Apex Turn: Turn-Based Racing",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Apex Turn: Turn-Based Racing",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "6abce58a84690f2a8623ebcb",
+      "id": "6abce58a84690f2a8623ebcb",
+      "name": "Idle Mint: Loot Box Tycoon",
+      "humanized_name": "Idle Mint",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn066",
+          "id": "games.starberry.syn066",
+          "name": "Idle Mint: Loot Box Tycoon",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Mint: Loot Box Tycoon",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "69e05adb98f4f04502d4e1b1",
+      "id": "69e05adb98f4f04502d4e1b1",
+      "name": "Titanic Mysteries",
+      "humanized_name": "Titanic Mysteries",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn067",
+          "id": "games.starberry.syn067",
+          "name": "Titanic Mysteries",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Titanic Mysteries",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "69dada000b3f75a86920f571",
+      "id": "69dada000b3f75a86920f571",
+      "name": "2am Chat: AI Roleplay Game",
+      "humanized_name": "2am Chat",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": true,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 49.67,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn068",
+          "id": "games.starberry.syn068",
+          "name": "2am Chat: AI Roleplay Game",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "2am Chat: AI Roleplay Game",
+          "icon_url": null,
+          "active": true,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 49.67
+        }
+      ]
+    },
+    {
+      "app_id": "65de993ff5ec6e187936806e",
+      "id": "65de993ff5ec6e187936806e",
+      "name": "Merge Flowers",
+      "humanized_name": "Merge Flowers",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn069",
+          "id": "games.starberry.syn069",
+          "name": "Merge Flowers",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Merge Flowers",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "61d660d31405453ae3858cf0",
+      "id": "61d660d31405453ae3858cf0",
+      "name": "Merge Mysteries",
+      "humanized_name": "Merge Mysteries",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn070",
+          "id": "games.starberry.syn070",
+          "name": "Merge Mysteries",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Merge Mysteries",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "5c1d80b0249f1f054a7fa696",
+      "id": "5c1d80b0249f1f054a7fa696",
+      "name": "Idle Coffee Corp",
+      "humanized_name": "Idle Coffee Corp",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn071",
+          "id": "games.starberry.syn071",
+          "name": "Idle Coffee Corp",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Idle Coffee Corp",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "5b90bc69a2750e0201fb60c5",
+      "id": "5b90bc69a2750e0201fb60c5",
+      "name": "OddBalls Attack!",
+      "humanized_name": "OddBalls Attack!",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "US",
+      "valid_countries": [
+        "US",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn072",
+          "id": "games.starberry.syn072",
+          "name": "OddBalls Attack!",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "OddBalls Attack!",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "US",
+          "valid_countries": [
+            "US",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    },
+    {
+      "app_id": "59a837440211a6cd615550d7",
+      "id": "59a837440211a6cd615550d7",
+      "name": "Mini Golf Battle",
+      "humanized_name": "Mini Golf Battle",
+      "publisher_name": "Chatterbox Games",
+      "publisher_id": "59a837440211a6cd615550d6",
+      "publisher_ids": [
+        "59a837440211a6cd615550d6"
+      ],
+      "os": "android",
+      "active": false,
+      "canonical_country": "DE",
+      "valid_countries": [
+        "DE",
+        "BR"
+      ],
+      "icon_url": null,
+      "price": 0,
+      "entity_type": "unified_app",
+      "is_unified": true,
+      "release_date": "2026-09-15T00:00:00Z",
+      "updated_date": "2026-12-01T00:00:00Z",
+      "worldwide_last_30_days_downloads": 0,
+      "worldwide_last_30_days_revenue": 0.0,
+      "ios_apps": [],
+      "android_apps": [
+        {
+          "app_id": "games.starberry.syn073",
+          "id": "games.starberry.syn073",
+          "name": "Mini Golf Battle",
+          "os": "android",
+          "publisher_name": "StarBerry Games",
+          "publisher_id": "StarBerry+Games",
+          "humanized_name": "Mini Golf Battle",
+          "icon_url": null,
+          "active": false,
+          "canonical_country": "DE",
+          "valid_countries": [
+            "DE",
+            "BR"
+          ],
+          "release_date": "2026-09-15T00:00:00Z",
+          "updated_date": "2026-12-01T00:00:00Z",
+          "worldwide_last_30_days_downloads": 0,
+          "worldwide_last_30_days_revenue": 0.0
+        }
+      ]
+    }
+  ]
+}

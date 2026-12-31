@@ -1,0 +1,27 @@
+{
+  "cutoff_date": "2026-11-30",
+  "cum_start_date": "2010-01-01",
+  "recent_start_date": "2026-06-01",
+  "recent_enabled": true,
+  "enum_limit_ladder": [100, 50, 25, 10],
+  "enum_auto_page_soft_cap_rows": 500,
+  "metrics_batch_size": 50,
+  "skip_p2_for_post_cutoff": false,
+  "allowed_tools": [
+    "sensortower-search-entities",
+    "sensortower-get-publisher-apps",
+    "sensortower-get-sub-app-details",
+    "sensortower-get-app-performance-metrics"
+  ],
+  "initial_enum_limit": 100,
+  "sort_by": "downloads",
+  "metrics_limit_ladder": [50, 25, 10],
+  "backoff_seconds": [15, 45],
+  "max_backoff_retries": 2,
+  "circuit_breaker_429_threshold": 2,
+  "circuit_breaker_5xx_timeout_threshold": 3,
+  "revenue_sentinel_unified_app_id": "62997510bafac62d04f854a3",
+  "revenue_sentinel_recent_expected": "621898001.17",
+  "revenue_sentinel_tolerance": "0.01",
+  "revenue_scope_note": "store_iap_estimate_usd_excl_ads_gross_net_unspecified"
+}
