@@ -26,14 +26,17 @@ from __future__ import annotations
 import math
 import random
 import re
+import json
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 
+from . import PROTOCOL_AUTH
 from . import batch as BATCH
 from . import ledger as L
 from . import protocol as P
@@ -52,6 +55,9 @@ GAP_TOKENS = {
 }
 TOKEN_ORDER = ("review:all", "review:english", "review:schinese", "detail", "html")
 GAP_COLUMNS = {"stage": 1, "arg": 2, "status": 3, "failure": 4}
+# Default permanent per-item exclusions for authenticated html gap retry
+# (spec v2 section 6 tier 2). Never hardcodes any wave-specific AppID.
+DEFAULT_AUTH_EXCLUDE_FAILURES = ("SITE_ERROR", "REDIRECT_OTHER", "HTTP_404")
 
 
 @dataclass(frozen=True)
@@ -557,4 +563,212 @@ def plan_benchmark_cohorts(catalog_ids, seeds, size_per_tier, *, exclude=(),
             items=[_item(n, appid, cohort) for n, appid in enumerate(picked, 1)],
         )
         plans.append(_plan(document))
+    return plans
+
+
+def load_appid_file(path):
+    """Load AppIDs for ``--exclude-appids`` from JSON or plain integer text.
+
+    Accepted file shapes: JSON list of ints, JSON object with ``appids`` list,
+    or plain text integers separated by whitespace/commas (lines starting with
+    ``#`` are treated as comments). Returns sorted unique positive ints.
+    """
+    file = Path(path)
+    P.require(file.is_file(), "EXCLUDE_FILE_MISSING")
+    try:
+        raw = file.read_bytes()
+        P.require(len(raw) <= 16 * 1024 * 1024, "EXCLUDE_FILE_SIZE")
+        text = raw.decode("utf-8-sig")
+    except (OSError, UnicodeError):
+        raise P.Invalid("EXCLUDE_FILE") from None
+    stripped = text.lstrip()
+    if stripped.startswith("["):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            raise P.Invalid("EXCLUDE_FILE") from None
+        ids = obj
+    elif stripped.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            raise P.Invalid("EXCLUDE_FILE") from None
+        P.require(isinstance(obj, dict) and isinstance(obj.get("appids"), list),
+                  "EXCLUDE_FILE")
+        ids = obj["appids"]
+    else:
+        ids = []
+        for line in text.splitlines():
+            line = line.split("#", 1)[0]
+            for tok in re.split(r"[\s,;]+", line.strip()):
+                if not tok:
+                    continue
+                P.require(tok.isdigit(), "EXCLUDE_FILE")
+                ids.append(int(tok))
+    P.require(isinstance(ids, list) and
+              all(type(i) is int and i > 0 for i in ids), "EXCLUDE_FILE")
+    return sorted(set(ids))
+
+
+def _norm_str_codes(value, code, default=()):
+    if value is None:
+        values = list(default)
+    elif isinstance(value, str):
+        values = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        values = []
+        for item in value:
+            P.require(type(item) is str, code)
+            for part in item.split(","):
+                if part.strip():
+                    values.append(part.strip())
+    else:
+        raise P.Invalid(code)
+    return sorted(set(values))
+
+
+def _norm_date_str(value):
+    P.require(value is not None, "PLAN_DATE_REQUIRED")
+    P.require(isinstance(value, str) and
+              re.fullmatch(r"(?:\d{8}|\d{4}-\d{2}-\d{2})", value), "PLAN_DATE")
+    fmt = "%Y%m%d" if "-" not in value else "%Y-%m-%d"
+    try:
+        moment = datetime.strptime(value, fmt)
+    except ValueError:
+        raise P.Invalid("PLAN_DATE") from None
+    return moment.strftime("%Y%m%d")
+
+
+def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
+                   failures=("HTTP_302",), exclude_failures=DEFAULT_AUTH_EXCLUDE_FAILURES,
+                   exclude_appids=(), appids=None, limit=None, shard_size=None,
+                   wave="w1", date_str=None, shard_offset=0,
+                   include_not_started=True):
+    """Offline reusable ``retry_gap`` planner and deterministic shard cutter.
+
+    CLI equivalent: ``verify.py plan --retry-gap --db <steam.sqlite>
+    [--failure HTTP_302] [--exclude-appids <file>] [--appids <csv>]
+    [--limit N] [--shard-size N] --wave <wave> --date <YYYYMMDD> [--out-dir <dir>]``.
+
+    * Opens ``db_path`` read-only and immutable (``mode=ro&immutable=1``,
+      ``PRAGMA query_only=ON``); never writes to it or creates -wal/-shm files,
+      and never requires ``--catalog``.
+    * Selects distinct AppIDs from ``gaps`` where ``stage='html'`` joined to
+      ``admissions`` when ``admitted_only=True`` (default). A candidate is picked
+      when at least one html gap row has ``failure`` in ``failures`` (default
+      ``('HTTP_302',)``), or when ``include_not_started=True`` (default) and it has
+      a ``NOT_STARTED`` html row (so unsent items from a stopped shard re-enter).
+    * Items whose html gap ``failure`` is in ``exclude_failures`` (default
+      ``('SITE_ERROR', 'REDIRECT_OTHER', 'HTTP_404')``) are never picked by default,
+      and ``exclude_appids`` (AppID iterable or path to an exclusion file) plus
+      ``appids`` (optional subset) are applied deterministically.
+    * Results are sorted ascending by AppID, optionally truncated to ``limit``,
+      and sliced into ``shard_size``-sized canonical ``rv-steam-plan-1`` documents
+      (``kind='retry_gap'``, ``mode='retry_gap'``, ``protocol='rv-s1-b0.2'``,
+      ``target_stages=['html']``). Batch names are
+      ``steam-<wave>-auth-<YYYYMMDD>-p-<NNN>`` starting at ``shard_offset + 1``.
+      Same DB + same parameters always produce byte-identical plans and hashes.
+    * Returns ``list[Plan]`` (empty list when nothing is selected). Each plan is
+      accepted directly by ``collect.load_plan`` / ``collect.validate_plan`` and
+      ``package.seal_shard`` with an ``rv-s1-b0.2`` ``BatchConfig``.
+    """
+    P.require(stage == "html", "TARGET_STAGES")
+    P.require(type(admitted_only) is bool and type(include_not_started) is bool,
+              "BOOL_PARAM")
+    failure_list = _norm_str_codes(failures, "FAILURE_LIST", ("HTTP_302",))
+    exclude_failure_list = _norm_str_codes(exclude_failures, "FAILURE_LIST",
+                                           DEFAULT_AUTH_EXCLUDE_FAILURES)
+    failure_set = set(failure_list)
+    exclude_failure_set = set(exclude_failure_list)
+
+    if isinstance(exclude_appids, (str, Path)):
+        excl_ids = set(load_appid_file(exclude_appids))
+    else:
+        try:
+            excl_ids = set(exclude_appids)
+        except TypeError:
+            raise P.Invalid("EXCLUDE_IDS") from None
+        P.require(all(type(i) is int and i > 0 for i in excl_ids), "EXCLUDE_IDS")
+
+    appids_set = None
+    if appids is not None:
+        if isinstance(appids, str):
+            parts = [p.strip() for p in appids.split(",") if p.strip()]
+            try:
+                appids_set = {int(p) for p in parts}
+            except ValueError:
+                raise P.Invalid("EXCLUDE_IDS") from None
+        else:
+            try:
+                appids_set = set(appids)
+            except TypeError:
+                raise P.Invalid("EXCLUDE_IDS") from None
+        P.require(all(type(i) is int and i > 0 for i in appids_set), "EXCLUDE_IDS")
+
+    P.require(limit is None or (type(limit) is int and limit >= 1), "LIMIT")
+    P.require(shard_size is None or (type(shard_size) is int and shard_size >= 1),
+              "SHARD_SIZE")
+    P.require(type(shard_offset) is int and shard_offset >= 0, "SHARD_OFFSET")
+    P.require(isinstance(wave, str) and
+              re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,15}", wave), "WAVE")
+    ymd = _norm_date_str(date_str)
+
+    db = _connect_readonly(db_path)
+    try:
+        names = {row["name"] for row in db.execute("SELECT name FROM sqlite_master")}
+        P.require({"gaps", "admissions"} <= names, "PLAN_DB_SHAPE")
+        join_sql = ("JOIN admissions a ON a.appid=g.appid" if admitted_only
+                    else "LEFT JOIN admissions a ON a.appid=g.appid")
+        gaps_by_appid = defaultdict(list)
+        for row in db.execute(
+                f"SELECT g.appid AS appid, g.failure AS failure, g.status AS status "
+                f"FROM gaps g {join_sql} WHERE g.stage='html'"):
+            gaps_by_appid[int(row["appid"])].append((row["failure"], row["status"]))
+    finally:
+        db.close()
+
+    selected = []
+    for appid, rows in gaps_by_appid.items():
+        if appid in excl_ids:
+            continue
+        if appids_set is not None and appid not in appids_set:
+            continue
+        gap_failures = {f for f, _ in rows}
+        if gap_failures & exclude_failure_set:
+            continue
+        hit = bool(gap_failures & failure_set)
+        if not hit and include_not_started:
+            hit = any(f == "NOT_STARTED" or s == "NOT_STARTED" for f, s in rows)
+        if hit:
+            selected.append(appid)
+    selected.sort()
+    if limit is not None:
+        selected = selected[:limit]
+
+    plans = []
+    if not selected:
+        return plans
+    size = len(selected) if shard_size is None else shard_size
+    shard_total = math.ceil(len(selected) / size)
+    filter_doc = dict(
+        stage="html", arg="english", admitted_only=bool(admitted_only),
+        failure=failure_list, exclude_failures=exclude_failure_list,
+        exclude_appids=sorted(excl_ids),
+        include_not_started=bool(include_not_started))
+    for position in range(1, shard_total + 1):
+        chunk = selected[(position - 1) * size:position * size]
+        nnn = shard_offset + position
+        batch_id = _batch_id(f"steam-{wave}-auth-{ymd}-p-{nnn:03d}")
+        items = [_item(n, appid, "retry_gap", force_full=0, target_stages=["html"])
+                 for n, appid in enumerate(chunk, 1)]
+        document = dict(
+            schema=PLAN_SCHEMA, kind="retry_gap", batch_id=batch_id,
+            mode="retry_gap", protocol=PROTOCOL_AUTH, cohort="retry_gap",
+            filter=filter_doc, counts={"retry_gap": len(items)},
+            shard_index=position, shard_total=shard_total,
+            shard_size=size, count=len(items), items=items,
+        )
+        plans.append(_plan(document))
+    batch_ids = [p.batch_id for p in plans]
+    P.require(len(batch_ids) == len(set(batch_ids)), "BATCH_CONFLICT")
     return plans

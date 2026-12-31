@@ -187,7 +187,8 @@ def _inspect_plan(path):
     P.require(isinstance(mode, str) and mode in B.PLAN_MODES and doc.get("kind") == mode,
               "PLAN_MODE")
     P.require(isinstance(doc.get("batch_id"), str) and bool(doc["batch_id"]), "PLAN_BATCH_ID")
-    identity = SimpleNamespace(mode=mode, batch_id=doc["batch_id"])
+    identity = SimpleNamespace(mode=mode, batch_id=doc["batch_id"],
+                               protocol=doc.get("protocol", C.PROTOCOL))
     items = C.validate_plan(doc, identity)
     return dict(plan=str(file), schema=doc["schema"], kind=doc.get("kind"),
                 batch_id=doc.get("batch_id"), mode=mode,
@@ -244,11 +245,67 @@ def _close_abandoned(folder, commit):
             db.close()
 
 
+def _codes_option(values, default):
+    if values is None:
+        return list(default)
+    out = []
+    for item in values:
+        out.extend(part.strip() for part in item.split(",") if part.strip())
+    return out
+
+
 def _plan_command(args, commit):
     if args.plan:
+        P.require(not getattr(args, "retry_gap", False), "ARGS_CONFLICT")
         result = _inspect_plan(args.plan)
         result["script_commit"] = commit
         return result
+    if getattr(args, "retry_gap", False):
+        # Reusable offline retry_gap planner (spec v2 5.3): reads only --db gaps
+        # (no --catalog), shards into canonical rv-s1-b0.2 retry_gap plans.
+        P.require(bool(args.db) and not args.catalog and not args.cohort and
+                  not args.ladder and not args.seeds and not args.gap_filter and
+                  not args.retry_batch_id and not args.batch_id, "ARGS_CONFLICT")
+        P.require(getattr(args, "date", None) is not None, "PLAN_DATE_REQUIRED")
+        exclude_arg = PLAN.load_appid_file(args.exclude_appids) \
+            if getattr(args, "exclude_appids", None) else ()
+        appids_arg = None
+        if getattr(args, "appids", None):
+            parts = [p.strip() for p in args.appids.split(",") if p.strip()]
+            try:
+                appids_arg = [int(p) for p in parts]
+            except ValueError:
+                raise P.Invalid("EXCLUDE_IDS") from None
+            P.require(appids_arg and all(i > 0 for i in appids_arg), "EXCLUDE_IDS")
+        plans = PLAN.plan_retry_gap(
+            args.db, stage="html",
+            admitted_only=not getattr(args, "include_unadmitted", False),
+            failures=_codes_option(getattr(args, "failure", None), ["HTTP_302"]),
+            exclude_failures=_codes_option(
+                getattr(args, "exclude_failures", None),
+                list(PLAN.DEFAULT_AUTH_EXCLUDE_FAILURES)),
+            exclude_appids=exclude_arg, appids=appids_arg,
+            limit=args.limit,
+            shard_size=args.shard_size,
+            wave=getattr(args, "wave", None) or "w1",
+            date_str=getattr(args, "date", None),
+            shard_offset=getattr(args, "shard_offset", None) or 0,
+            include_not_started=not getattr(args, "no_not_started", False))
+        written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
+        entries = []
+        selected_ids = []
+        for plan, path in zip(plans, written):
+            doc = plan.document
+            item = _plan_meta(plan)
+            item.update(shard_index=doc["shard_index"], shard_total=doc["shard_total"],
+                        first_appid=plan.appids[0], last_appid=plan.appids[-1])
+            if path is not None:
+                item["path"] = path
+            entries.append(item)
+            selected_ids.extend(plan.appids)
+        return dict(kind="retry-gap", db=str(Path(args.db)), selected=len(selected_ids),
+                    shard_total=len(plans), appids=selected_ids, plans=entries,
+                    script_commit=commit)
     cohort = getattr(args, "cohort", None)
     if cohort is not None:
         P.require(bool(args.db), "ARGS_REQUIRED")
@@ -486,7 +543,8 @@ def check(args):
     db = E.open_ro(E.OUTPUT / E.DB)
     try:
         if args.command == "find":
-            return M.locate(db, args.term, args.limit)
+            return M.locate(db, args.term,
+                            args.limit if getattr(args, "limit", None) is not None else 5)
         search = fts_check(db, bundle)
     finally:
         db.close()
@@ -506,7 +564,8 @@ def main():
     ap.add_argument("--archive-sha", help="Pinned SHA-256 of the evidence ZIP from the receipt")
     ap.add_argument("--manifest-sha", help="Pinned SHA-256 of the sample manifest")
     ap.add_argument("--term", default="farm", help="A literal English word or phrase")
-    ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--limit", type=int, default=None,
+                    help="Result cap (default 5 for find; unlimited unless given for plan --retry-gap)")
     # v2 shard / multi-batch series options (ignored by the legacy commands above).
     ap.add_argument("--archive", action="append", dest="archives",
                     help="v2 shard ZIP; repeat in series order for series commands")
@@ -542,6 +601,24 @@ def main():
     ap.add_argument("--exclude-s1", action="store_true",
                     help="Exclude the signed S1-local random draw from bench plans")
     ap.add_argument("--out-dir", help="Directory to write new plan files (never overwrites)")
+    # Reusable offline retry_gap planner options (plan --retry-gap; no --catalog).
+    ap.add_argument("--retry-gap", action="store_true",
+                    help="plan mode: cut rv-s1-b0.2 retry_gap shards from --db gaps without --catalog")
+    ap.add_argument("--failure", action="append", default=None,
+                    help="Allowed gap failure code(s) for plan --retry-gap (repeatable or comma-separated)")
+    ap.add_argument("--exclude-failures", action="append", default=None,
+                    help="Excluded permanent failure codes for plan --retry-gap")
+    ap.add_argument("--exclude-appids", help="File of AppIDs to exclude in plan --retry-gap")
+    ap.add_argument("--appids", help="Comma-separated AppIDs smoke subset for plan --retry-gap")
+    ap.add_argument("--wave", default="w1",
+                    help="Wave token in steam-<wave>-auth-<YYYYMMDD>-p-<NNN> (default w1)")
+    ap.add_argument("--date", help="Plan date YYYYMMDD or YYYY-MM-DD (required for plan --retry-gap)")
+    ap.add_argument("--shard-offset", type=int, default=0,
+                    help="Offset for -p-<NNN> shard numbering in plan --retry-gap (default 0)")
+    ap.add_argument("--include-unadmitted", action="store_true",
+                    help="Do not restrict retry-gap planning to admissions")
+    ap.add_argument("--no-not-started", action="store_true",
+                    help="Do not auto-include NOT_STARTED html gaps in retry-gap planning")
     args = ap.parse_args()
     try:
         if args.s1_baseline:

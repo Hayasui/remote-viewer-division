@@ -1509,5 +1509,229 @@ class Stage5BLadderPlanTests(PlanCase):
                           "main-old-003.json", "main-old-004.json"])
 
 
+class RetryGapPlannerTests(PlanCase):
+    """Spec v2 5.3: general retry_gap planner without --catalog, deterministic shards."""
+
+    def make_local3_db(self, name="local3.sqlite"):
+        from steam import export as E
+        from steam import model as M
+        path = self.root / name
+        conn = sqlite3.connect(path)
+        try:
+            conn.row_factory = sqlite3.Row
+            M.initialize(conn, schema=M.SCHEMA_V3)
+            conn.execute(E.GAPS_SQL)
+            with conn:
+                conn.execute(
+                    "INSERT INTO batches VALUES(?,?,?,?,?,?,?,?,?)",
+                    ("seed-b0", "Steam", M.SCHEMA_V3, "rv-s1-b0.1", COMMIT, "a" * 64,
+                     "2026-12-01T00:00:00.000+00:00", "2026-12-01T01:00:00.000+00:00", "DONE"))
+                # (appid, admitted, html_status, failure, extra_detail_gap)
+                specs = [
+                    (101, True, "RETRY", "HTTP_302", None),
+                    (102, True, "RETRY", "HTTP_302", None),
+                    (103, True, "RETRY", "SITE_ERROR", None),
+                    (104, True, "RETRY", "REDIRECT_OTHER", None),
+                    (105, True, "RETRY", "HTTP_404", None),
+                    (106, True, "NOT_STARTED", "NOT_STARTED", None),
+                    (107, False, "RETRY", "HTTP_302", None),  # unadmitted
+                    (108, True, "OK", None, None),            # recovered: not in gaps
+                    (109, True, "RETRY", "TIMEOUT", None),    # tier-3 residual
+                    (110, True, "RETRY", "HTTP_302", "HTTP_500"),  # also detail gap
+                ]
+                for appid, admitted, status, failure, detail_fail in specs:
+                    at = "2026-12-01T00:30:00.000+00:00"
+                    conn.execute(
+                        "INSERT INTO registry(appid,first_seen_at,checked_at,batch_id,"
+                        "route,type_gate,decision,next_queue,store_url) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (appid, at, at, "seed-b0", "all" if admitted else "rescan",
+                         "eligible", "admitted" if admitted else "below_threshold",
+                         "update", f"https://store.steampowered.com/app/{appid}/"))
+                    conn.execute("INSERT INTO details(appid,app_type) VALUES(?,?)",
+                                 (appid, "game"))
+                    if admitted:
+                        conn.execute(
+                            "INSERT INTO admissions VALUES(?,?,?,?,?,?,?,?,?)",
+                            (appid, "all", 250, None, None, "seed-b0", "random", at, "{}"))
+                    conn.execute(
+                        "INSERT INTO stage_status VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (appid, "html", "english", status, failure, at, "seed-b0", 1,
+                         at if status == "OK" else None,
+                         "seed-b0" if status == "OK" else None,
+                         1 if status == "OK" else None))
+                    if detail_fail is not None:
+                        conn.execute(
+                            "INSERT INTO stage_status VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            (appid, "detail", "english", "RETRY", detail_fail, at,
+                             "seed-b0", 2, None, None, None))
+        finally:
+            conn.close()
+        return path
+
+    def test_selection_rules_defaults_and_no_db_write(self):
+        db = self.make_local3_db()
+        before_bytes = db.read_bytes()
+        before_sha = P.digest(before_bytes)
+        plans = PLAN.plan_retry_gap(db, wave="6d", date_str="20261231")
+        self.assertEqual(len(plans), 1)
+        # Default: admitted HTTP_302 (101, 102, 110) + NOT_STARTED (106).
+        # 103/104/105 permanent excluded, 107 unadmitted excluded, 108 recovered
+        # absent from gaps, 109 TIMEOUT needs explicit opt-in.
+        self.assertEqual(plans[0].appids, [101, 102, 106, 110])
+        self.assertEqual(plans[0].batch_id, "steam-6d-auth-20261231-p-001")
+        self.assertTrue(BATCH.BATCH_ID_RE.fullmatch(plans[0].batch_id))
+        self.assertLessEqual(len(plans[0].batch_id), 64)
+        # Reproducible byte-identical output on repeated call.
+        again = PLAN.plan_retry_gap(str(db), wave="6d", date_str="2026-12-31")
+        self.assertEqual([p.data for p in plans], [p.data for p in again])
+        self.assertEqual(db.read_bytes(), before_bytes)
+        self.assertEqual(P.digest(db.read_bytes()), before_sha)
+        siblings = [p.name for p in db.parent.iterdir() if p.name.startswith(db.name)]
+        self.assertEqual(siblings, [db.name])
+
+        # Explicit failure allowlist includes tier-3 TIMEOUT when human opts in.
+        p_all = PLAN.plan_retry_gap(db, failures=["HTTP_302", "TIMEOUT"],
+                                    exclude_appids=[102], wave="6c", date_str="20261231")
+        self.assertEqual(p_all[0].appids, [101, 106, 109, 110])
+        # admit_unadmitted option + exclude_appids via JSON and text files.
+        excl_json = self.root / "excl.json"
+        excl_json.write_text(json.dumps({"appids": [101]}), encoding="utf-8")
+        excl_txt = self.root / "excl.txt"
+        excl_txt.write_text("# manual exclusions\n102, 106\n", encoding="utf-8")
+        self.assertEqual(PLAN.load_appid_file(excl_json), [101])
+        self.assertEqual(PLAN.load_appid_file(excl_txt), [102, 106])
+        p_un = PLAN.plan_retry_gap(db, admitted_only=False, exclude_appids=excl_json,
+                                   include_not_started=False, wave="w7", date_str="20270101")
+        self.assertEqual(p_un[0].appids, [102, 107, 110])
+        # NOT_STARTED auto-entry can be disabled explicitly.
+        p_no_ns = PLAN.plan_retry_gap(db, include_not_started=False, wave="w7",
+                                      date_str="20270101")
+        self.assertEqual(p_no_ns[0].appids, [101, 102, 110])
+        # Smoke subset and limit; limit applies after ascending sort.
+        p_smoke = PLAN.plan_retry_gap(db, appids=[110, 102, 101], limit=2,
+                                      wave="w7", date_str="20270101")
+        self.assertEqual(p_smoke[0].appids, [101, 102])
+        self.assertEqual(PLAN.plan_retry_gap(db, appids=[999999], wave="w7",
+                                             date_str="20270101"), [])
+
+    def test_sharding_naming_validation_and_real_ledger_ingest(self):
+        db = self.make_local3_db()
+        plans = PLAN.plan_retry_gap(db, shard_size=2, wave="6c", date_str="20261231",
+                                    shard_offset=3)
+        self.assertEqual([p.batch_id for p in plans], [
+            "steam-6c-auth-20261231-p-004", "steam-6c-auth-20261231-p-005"])
+        self.assertEqual([p.appids for p in plans], [[101, 102], [106, 110]])
+        self.assertEqual([p.document["shard_index"] for p in plans], [1, 2])
+        self.assertEqual({p.document["shard_total"] for p in plans}, {2})
+
+        # Every shard ingests via real begin_batch + load_plan with b0.2 config.
+        for idx, plan in enumerate(plans, 1):
+            path = self.write_plan(plan)
+            self.assertEqual(V._inspect_plan(path)["plan_sha256"], plan.sha256)
+            cfg = B_cfg = BATCH.BatchConfig.from_dict(self.config_dict(
+                "retry_gap", batch_id=plan.batch_id, plan_path=str(path),
+                plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
+                review_min_gap_s=2.6, max_calls=100))
+            folder, _ = C.begin_batch(cfg, require_plan=True)
+            self.assertEqual(C.load_plan(cfg, folder, required=True)[0], plan.items)
+            self.assertEqual(self.sample_rows(folder), [
+                ("retry_gap", it["ordinal"], it["appid"], 0, '["html"]')
+                for it in plan.items])
+            self.assertEqual(self.job_rows(folder), [
+                ("retry_gap", it["appid"], "html", "english", "queued")
+                for it in plan.items])
+
+        for kwargs, code in (
+                (dict(date_str=None), "PLAN_DATE_REQUIRED"),
+                (dict(date_str="2026-02-30"), "PLAN_DATE"),
+                (dict(wave="bad wave"), "WAVE"),
+                (dict(shard_size=0), "SHARD_SIZE"),
+                (dict(limit=0), "LIMIT"),
+                (dict(stage="detail"), "TARGET_STAGES"),
+                (dict(shard_offset=-1), "SHARD_OFFSET")):
+            with self.subTest(kwargs=kwargs):
+                base = dict(wave="w1", date_str="20261231")
+                base.update(kwargs)
+                self.assertInvalid(code, PLAN.plan_retry_gap, db, **base)
+
+    def test_verify_cli_plan_retry_gap_without_catalog_and_legacy_unchanged(self):
+        db = self.make_local3_db()
+        excl_file = self.root / "known_excl.json"
+        excl_file.write_text("[102]", encoding="utf-8")
+        out_dir = self.root / "retry-plans"
+
+        def run_main(*extra):
+            buf = io.StringIO()
+            argv = ["verify.py", *extra]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(V, "worktree_head", return_value=COMMIT), \
+                    redirect_stdout(buf):
+                code = V.main()
+            return code, buf.getvalue().strip()
+
+        code, out = run_main(
+            "plan", "--retry-gap", "--db", str(db), "--wave", "6d", "--date", "20261231",
+            "--shard-size", "1", "--exclude-appids", str(excl_file), "--out-dir", str(out_dir))
+        self.assertEqual(code, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["kind"], "retry-gap")
+        self.assertEqual(payload["selected"], 3)
+        self.assertEqual(payload["appids"], [101, 106, 110])
+        self.assertEqual([p["batch_id"] for p in payload["plans"]], [
+            "steam-6d-auth-20261231-p-001", "steam-6d-auth-20261231-p-002",
+            "steam-6d-auth-20261231-p-003"])
+        self.assertEqual(len(list(out_dir.glob("*.json"))), 3)
+        for entry in payload["plans"]:
+            p = Path(entry["path"])
+            self.assertTrue(p.is_file())
+            self.assertEqual(P.digest(p.read_bytes()), entry["plan_sha256"])
+            icode, iout = run_main("plan", "--plan", str(p))
+            self.assertEqual(icode, 0, iout)
+            self.assertEqual(json.loads(iout)["plan_sha256"], entry["plan_sha256"])
+
+        # Never overwrites existing plan files on second run to same out_dir.
+        code2, out2 = run_main(
+            "plan", "--retry-gap", "--db", str(db), "--wave", "6d", "--date", "20261231",
+            "--out-dir", str(out_dir))
+        self.assertEqual(code2, 2)
+        self.assertIn("PLAN_EXISTS", out2)
+
+        # --catalog is rejected with --retry-gap; legacy plan still requires --catalog.
+        code3, out3 = run_main("plan", "--retry-gap", "--db", str(db), "--date", "20261231",
+                               "--catalog", str(excl_file))
+        self.assertEqual((code3, out3), (2, "STOP ARGS_CONFLICT"))
+        code4, out4 = run_main("plan", "--db", str(db))
+        self.assertEqual((code4, out4), (2, "STOP CATALOG_REQUIRED"))
+        code5, out5 = run_main("plan", "--retry-gap", "--db", str(db))
+        self.assertEqual((code5, out5), (2, "STOP PLAN_DATE_REQUIRED"))
+
+        # Legacy find --limit default 5 preserved after making argparse default None.
+        from steam import export as E_mod
+        from steam import report as R_mod
+
+        class DummyDb:
+            def close(self):
+                pass
+
+        for extra, expected_limit in (("", 5), (" --limit 9", 9)):
+            buf = io.StringIO()
+            argv = ["verify.py", "find"] + [part for part in extra.split() if part]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(V, "worktree_head", return_value=COMMIT), \
+                    patch.object(PACK, "load_pinned", return_value=SimpleNamespace()), \
+                    patch.object(E_mod, "audit", return_value={"build_commit": COMMIT}), \
+                    patch.object(R_mod, "metrics", return_value={}), \
+                    patch.object(E_mod, "open_ro", return_value=DummyDb()), \
+                    patch("steam.model.locate", return_value=[]) as locate_mock, \
+                    patch.object(V, "fts_check", return_value={}), \
+                    redirect_stdout(buf):
+                # Call check() directly via argparse namespace from main is complex;
+                # use main() and assert exit code 0.
+                code_f = V.main()
+            self.assertEqual(code_f, 0, buf.getvalue())
+            self.assertEqual(locate_mock.call_args[0][2], expected_limit)
+
+
 if __name__ == "__main__":
     unittest.main()
