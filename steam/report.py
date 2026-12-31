@@ -8,7 +8,7 @@ from datetime import date
 import re
 from collections import Counter, defaultdict
 
-from . import ledger as L
+from . import PROTOCOL, PROTOCOL_AUTH, ledger as L
 from . import model as M
 from . import package as B
 from . import protocol as P
@@ -413,4 +413,72 @@ def metrics(bundle):
                 projection=estimate(bundle, apps, sample))
     if bundle.manifest.get("format") == B.FORMAT_V2:
         result["concurrency"] = concurrency_metrics(bundle)
+        if bundle.control["protocol"] == PROTOCOL_AUTH:
+            result["auth_retry"] = auth_retry_metrics(bundle)
     return result
+
+
+def auth_retry_metrics(bundle):
+    """Read-only b0.2 breakdown (spec v2 5.4/6); never alters b0.1 metric keys.
+
+    Rates use attempted items as denominator unless suffixed ``_planned``:
+    ``recovery_rate_attempted`` = recovered / attempted_items (恢复成功率),
+    ``site_error_rate_attempted`` = SITE_ERROR / attempted_items (地区不可用率),
+    ``redirect_other_rate_attempted`` = REDIRECT_OTHER / attempted_items
+    (其他跳转率). Stop-code distribution and retry counts are attempt-level;
+    outcome counts (recovered/site_error/...) are final-per-item counts.
+    """
+    proto = bundle.control["protocol"] if "protocol" in bundle.control.keys() \
+        else None
+    P.require(proto == PROTOCOL_AUTH, "PROTOCOL")
+    html_jobs = [j for j in bundle.jobs if j["stage"] == "html"]
+    rows = [r for r in bundle.attempts if r["stage"] == "html"]
+    planned_appids = {j["appid"] for j in html_jobs}
+    last_by_appid = {}
+    for r in sorted(rows, key=lambda x: x["seq"]):
+        last_by_appid[r["appid"]] = r
+    attempted_appids = set(last_by_appid)
+    attempted_items = len(attempted_appids)
+    planned_items = len(planned_appids)
+    outcomes = Counter(r["error"] for r in last_by_appid.values())
+    recovered = sum(1 for r in last_by_appid.values() if r["error"] is None)
+    site_error = outcomes.get("SITE_ERROR", 0)
+    redirect_other = outcomes.get("REDIRECT_OTHER", 0)
+    http_404 = outcomes.get("HTTP_404", 0)
+    attempts_n = len(rows)
+    retries = sum(1 for r in rows if r["try_no"] == 2)
+    retried_appids = {r["appid"] for r in rows if r["try_no"] == 2}
+    recovered_on_retry = len({r["appid"] for r in rows
+                              if r["try_no"] == 2 and r["error"] is None})
+    error_counts = {str(k): v for k, v in sorted(Counter(
+        r["error"] for r in rows if r["error"]).items(), key=lambda kv: str(kv[0]))}
+    stop_code_counts = {code: error_counts.get(code, 0)
+                        for code in L.AUTH_STOP_ERROR_CODES}
+    first_block = next((r for r in rows
+                        if L.is_block(PROTOCOL_AUTH, r["http"], r["error"])), None)
+    redirect_classes = {"store_home": 0, "same_app_slug": 0, "other": 0}
+    for d in (getattr(bundle, "auth_diag", None) or []):
+        if d.get("error") == "REDIRECT_OTHER" and d.get("redirect_class") in redirect_classes:
+            redirect_classes[d["redirect_class"]] += 1
+    c = bundle.control
+    return dict(
+        protocol=PROTOCOL_AUTH, batch_outcome=c["status"],
+        planned_items=planned_items, attempted_items=attempted_items,
+        not_started_items=max(0, planned_items - attempted_items),
+        recovered=recovered, site_error=site_error, redirect_other=redirect_other,
+        http_404=http_404,
+        residual_non_item_final=sum(
+            1 for r in last_by_appid.values()
+            if r["error"] is not None and r["error"] not in L.AUTH_ITEM_ERRORS),
+        attempts=attempts_n, retries=retries, retried_items=len(retried_appids),
+        recovered_on_retry=recovered_on_retry,
+        recovery_rate_attempted=(recovered / attempted_items if attempted_items else None),
+        recovery_rate_planned=(recovered / planned_items if planned_items else None),
+        site_error_rate_attempted=(site_error / attempted_items if attempted_items else None),
+        redirect_other_rate_attempted=(redirect_other / attempted_items
+                                       if attempted_items else None),
+        stop_code_counts=stop_code_counts,
+        first_stop_error=first_block["error"] if first_block else None,
+        redirect_other_classes=redirect_classes,
+        error_counts=error_counts,
+    )

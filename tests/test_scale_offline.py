@@ -7,6 +7,7 @@ No network, no credentials, no writes to the real S1-local ledger,
 environment variable ``RV_RUN_SCALE_OFFLINE=1`` is set.
 """
 import hashlib
+import io
 import json
 import os
 import random
@@ -20,6 +21,7 @@ import time
 import unittest
 import zipfile
 from collections import Counter
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -2122,6 +2124,263 @@ class Stage5CSpaceSidecarTests(unittest.TestCase):
         explicit = V.open_v2_archive(zip_path, sha)
         self.addCleanup(explicit.close)
         self.assertEqual(explicit.sha256, sha)
+
+
+def simulate_auth_v2(folder, cfg, respond, creds=None, limit=10000):
+    """Synthetic-clock single-thread b0.2 driver using real ledger/collect APIs."""
+    import threading as _th
+    db = L.connect(folder)
+    try:
+        c = L.head(db)
+        width, start, mono0 = c["seq_width"], c["started"], c["mono"]
+        t = start
+        worker = L.worker_start(db, t)
+        outcome = None
+        last_finish = start
+        stop_event = _th.Event()
+        for _ in range(limit):
+            stop = L.check_limits(db, t, mono0 + (t - start)) or L.halt_reason(db)
+            if stop:
+                outcome = stop
+                break
+            ready, wait, pending = L.pick_many(db, t, 1)
+            if ready:
+                row, gap = ready[0]
+                seq = L.reserve(db, row, worker, t, mono0 + (t - start), gap, pending)
+                latency = 0.4
+
+                def fake_transport(job, tls_, ctrl_):
+                    nonlocal latency
+                    r = dict(respond(dict(job)))
+                    latency = float(r.pop("latency", 0.4))
+                    return r
+
+                finish_t = t + max(latency, 0.01)
+                job = {k: row[k] for k in ("id", "cohort", "appid", "stage", "arg")}
+                with patch.object(C.time, "time", return_value=finish_t):
+                    ev, body, diag = C.attempt_auth(
+                        job, seq, None, dict(L.head(db)), fake_transport,
+                        creds=creds, stop=stop_event)
+                    L.save(folder, ev, body, width=width)
+                    L.save_auth_diag(folder, seq, diag, width=width)
+                    L.finish(db, folder, ev)
+                last_finish = max(last_finish, ev["finished"])
+                t = max(finish_t, t + float(gap))
+                continue
+            if pending == 0 and wait is None:
+                outcome = "DONE"
+                break
+            if wait is None:
+                outcome = "CHECK"
+                break
+            t += max(wait, 1e-6)
+        if outcome is None:
+            outcome = "CHECK"
+        L.worker_stop(db, worker, outcome, max(t, last_finish))
+        return outcome
+    finally:
+        db.close()
+
+
+class AuthMixedSeriesTests(unittest.TestCase):
+    """Spec v2 5.4/5.5 mixed rv-s1-b0.1 + rv-s1-b0.2 series and metrics."""
+
+    def setUp(self):
+        scratch = L.BASE / "_scratch"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.creds = {"steamLoginSecure": "SYNTHETIC_STEAMLOGINSECURE_0123456789abcdef",
+                      "sessionid": "SYNTHETIC_SESSIONID_9876543210abcdef"}
+
+    def build_mixed_fixture(self):
+        a1, a2, a3, a4 = 930001, 930002, 930003, 930004
+        appids = [a1, a2, a3, a4]
+        tags_a1 = ["RecoveredTagAlphaX", "TurnBased", "Indie", "Strategy", "RPG",
+                   "PixelArt", "Coop", "StoryRich", "Deckbuilding", "Tactics",
+                   "Fantasy", "PvE"]
+
+        def respond_b01(job):
+            stage, appid = job["stage"], job["appid"]
+            if stage == "review":
+                return dict(latency=0.0, wire=review_wire(210))
+            if stage == "detail":
+                return dict(latency=0.0, wire=detail_wire(appid, name=f"Game {appid}"))
+            if appid == a4:
+                return dict(latency=0.0, wire=html_wire(appid, ("AlreadyCozy",)))
+            return dict(status=302, latency=0.0)
+
+        b0_reader = make_package(
+            self.root / "b0_ledger", self.root / "b0_1.zip", "b0-anon-base", E1,
+            [("bench_c1", appids, {})], respond_b01)
+        self.addCleanup(b0_reader.close)
+        db1 = self.root / "after_b01.sqlite"
+        E.make_series_db(db1, [b0_reader])
+
+        plans = PLAN.plan_retry_gap(db1, failures=("HTTP_302",), shard_size=2,
+                                    wave="mix", date_str="20270110")
+        self.assertEqual([p.appids for p in plans], [[a1, a2], [a3]])
+
+        def respond_auth(job):
+            appid = job["appid"]
+            if appid == a1:
+                return dict(status=200, headers={}, body=html_wire(appid, tuple(tags_a1)),
+                            latency=0.5)
+            if appid == a2:
+                return dict(status=200, headers={},
+                            body=b"<html><head><title>Site Error</title></head><body>unavailable in your region</body></html>",
+                            latency=0.5)
+            return dict(status=302, headers={"Location": "https://store.steampowered.com/"},
+                        latency=0.5)
+
+        auth_readers = []
+        for index, plan in enumerate(plans):
+            plan_path = self.root / f"{plan.batch_id}.json"
+            plan.write(plan_path)
+            cfg = BATCH.BatchConfig.from_dict(config_dict(
+                plan.batch_id, mode="retry_gap", plan_path=str(plan_path),
+                plan_sha256=plan.sha256, protocol="rv-s1-b0.2", store_min_gap_s=2.6,
+                review_min_gap_s=2.6, max_calls=50, window_seconds=3600,
+                reserve_seconds=45))
+            folder = self.root / f"auth_ledger_{index}"
+            start = E1 + 3600.0 * (index + 1)
+            L.create(folder, start, 0.0, config=cfg, plan_items=plan.items,
+                     plan_bytes=plan.data)
+            outcome = simulate_auth_v2(folder, cfg, respond_auth, creds=self.creds)
+            self.assertEqual(outcome, "DONE")
+            r = B.seal_shard(folder, self.root / f"auth_{index}.zip",
+                             script_commit=COMMIT)
+            self.addCleanup(r.close)
+            auth_readers.append(r)
+        return (b0_reader, auth_readers), (a1, a2, a3, a4, tags_a1)
+
+    def test_mixed_series_build_audit_rebuild_db_csv_fts_and_metrics(self):
+        (b0, auth), (a1, a2, a3, a4, tags_a1) = self.build_mixed_fixture()
+        r1, r2 = auth
+        readers = [b0, r1, r2]
+        target = self.root / "mixed_series"
+        sha = E.build_series(readers, target, COMMIT)
+        m = E.audit_series(target, readers, sha)
+        self.assertEqual(m["protocol"], "mixed")
+        self.assertEqual(m["series_format"], E.SERIES_FORMAT)
+        self.assertEqual(m["schema"], "rv-steam-local-3")
+        self.assertEqual([b["protocol"] for b in m["included_batches"]],
+                         ["rv-s1-b0.1", "rv-s1-b0.2", "rv-s1-b0.2"])
+        for rec in m["included_batches"]:
+            self.assertEqual(set(rec), E.BATCH_RECORD_MIXED_KEYS)
+        self.assertEqual(len(E.TABLES), 17)
+        rebuilt = E.rebuild_series(target, readers, m)
+        self.assertTrue(rebuilt["byte_identical"])
+        self.assertEqual(rebuilt["logical_tables"], 17)
+
+        # Verify V.series_check exit-0 semantics for build/audit/rebuild-series and
+        # metrics-shard via V.main() (patched worktree_head for unit test isolation).
+        def run_cli(*argv):
+            buf = io.StringIO()
+            with patch.object(sys, "argv", ["verify.py", *argv]), \
+                    patch.object(V, "worktree_head", return_value=COMMIT), \
+                    redirect_stdout(buf):
+                code = V.main()
+            return code, json.loads(buf.getvalue()) if code == 0 else buf.getvalue()
+
+        arch_args = []
+        for r in readers:
+            arch_args.extend(["--archive", str(r.path)])
+        code_b, out_b = run_cli("build-series", *arch_args, "--target",
+                                str(self.root / "mixed_cli"))
+        self.assertEqual(code_b, 0, out_b)
+        self.assertEqual(out_b["series_id"], m["series_id"])
+        self.assertRegex(out_b["manifest_sha256"], r"^[0-9a-f]{64}$")
+        code_a, out_a = run_cli("audit-series", *arch_args, "--target", str(target))
+        self.assertEqual(code_a, 0, out_a)
+        code_r, out_r = run_cli("rebuild-series", *arch_args, "--target", str(target))
+        self.assertEqual(code_r, 0, out_r)
+        self.assertTrue(out_r["rebuilt"]["byte_identical"])
+
+        code_m1, out_m1 = run_cli("metrics-shard", "--archive", str(r1.path))
+        self.assertEqual(code_m1, 0)
+        ar1 = out_m1["auth_retry"]
+        self.assertEqual((ar1["planned_items"], ar1["recovered"], ar1["site_error"]),
+                         (2, 1, 1))
+        self.assertEqual(ar1["recovery_rate_attempted"], 0.5)
+        self.assertEqual(ar1["site_error_rate_attempted"], 0.5)
+        self.assertIn("LOGIN_REDIRECT", ar1["stop_code_counts"])
+        code_m2, out_m2 = run_cli("metrics-shard", "--archive", str(r2.path))
+        self.assertEqual(code_m2, 0)
+        ar2 = out_m2["auth_retry"]
+        self.assertEqual(ar2["redirect_other"], 1)
+        self.assertEqual(ar2["redirect_other_classes"]["store_home"], 1)
+        self.assertEqual(ar2["redirect_other_rate_attempted"], 1.0)
+        # b0.1 metrics-shard has unchanged keys (no auth_retry key injected).
+        code_m0, out_m0 = run_cli("metrics-shard", "--archive", str(b0.path))
+        self.assertEqual(code_m0, 0)
+        self.assertNotIn("auth_retry", out_m0)
+
+        # Database-level expected states (spec 5.5).
+        db = E.open_ro(target / E.DB)
+        try:
+            self.assertEqual(M._schema(db), "rv-steam-local-3")
+            html_status = {r["appid"]: r["html_status"]
+                           for r in db.execute("SELECT appid,html_status FROM games")}
+            self.assertEqual(html_status[a1], "OK")
+            self.assertEqual(html_status[a2], "RETRY")
+            self.assertEqual(html_status[a3], "RETRY")
+            self.assertEqual(html_status[a4], "OK")
+            tags_stored = [r["tag"] for r in db.execute(
+                "SELECT tag FROM tags WHERE appid=? AND active=1 ORDER BY tag_rank", (a1,))]
+            self.assertEqual(tags_stored, tags_a1)
+            self.assertEqual(db.execute(
+                "SELECT count(*) FROM tags WHERE appid IN (?,?)", (a2, a3)).fetchone()[0], 0)
+            gap_fail = {r["appid"]: r["failure"] for r in db.execute(
+                "SELECT appid,failure FROM gaps WHERE stage='html'")}
+            self.assertNotIn(a1, gap_fail)
+            self.assertEqual(gap_fail[a2], "SITE_ERROR")
+            self.assertEqual(gap_fail[a3], "REDIRECT_OTHER")
+            batch_proto = {r["batch_id"]: r["protocol"] for r in db.execute(
+                "SELECT batch_id,protocol FROM batches")}
+            self.assertEqual(batch_proto, {
+                b0.batch_id: "rv-s1-b0.1", r1.batch_id: "rv-s1-b0.2",
+                r2.batch_id: "rv-s1-b0.2"})
+            fts_hits = [r[0] for r in db.execute(
+                "SELECT rowid FROM game_fts WHERE game_fts MATCH ?", (tags_a1[0],))]
+            self.assertIn(a1, fts_hits)
+        finally:
+            db.close()
+
+        # 17 CSV files with exact header column names from DB tables, and CSVs
+        # byte-identical to a rebuild.
+        csv_files = sorted((target / "csv").glob("*.csv"))
+        self.assertEqual(len(csv_files), 17)
+        self.assertEqual({p.stem for p in csv_files}, set(E.TABLES))
+        dictionary_text = (target / E.DICTIONARY).read_text(encoding="utf-8")
+        self.assertIn("mixed", dictionary_text)
+        self.assertIn("html_tags_only", dictionary_text)
+
+        # Pure b0.1 series stays byte-compatible in shape and series_id formula.
+        pure_target = self.root / "pure_b01_series"
+        pure_sha = E.build_series([b0], pure_target, COMMIT)
+        pm = E.audit_series(pure_target, [b0], pure_sha)
+        self.assertEqual(pm["protocol"], "rv-s1-b0.1")
+        self.assertEqual(set(pm["included_batches"][0]), E.BATCH_RECORD_KEYS)
+        self.assertNotIn("protocol", pm["included_batches"][0])
+        expected_old_sid = E.SERIES_ID_PREFIX + P.digest(P.packed(
+            [[b0.batch_id, b0.sha256]]))[:16]
+        self.assertEqual(pm["series_id"], expected_old_sid)
+        self.assertTrue(E.rebuild_series(pure_target, [b0], pm)["byte_identical"])
+
+        # Identity sensitivity: different protocol labels never share series_id.
+        def stub(batch_id, proto):
+            return SimpleNamespace(
+                manifest={"format": B.FORMAT_V2, "batch_id": batch_id, "protocol": proto},
+                control={"protocol": proto, "run": batch_id}, sha256="f" * 64)
+
+        self.assertNotEqual(
+            E.series_id([stub("batch-x", "rv-s1-b0.1")]),
+            E.series_id([stub("batch-x", "rv-s1-b0.2")]))
+        pair_a = [stub("b1", "rv-s1-b0.1"), stub("b2", "rv-s1-b0.2")]
+        pair_b = [stub("b1", "rv-s1-b0.1"), stub("b2", "rv-s1-b0.1")]
+        self.assertNotEqual(E.series_id(pair_a), E.series_id(pair_b))
 
 
 if __name__ == "__main__":

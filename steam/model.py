@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
 
-from . import PROTOCOL, SCHEMA
+from . import PROTOCOL, ALLOWED_PROTOCOLS, SCHEMA
 from . import protocol as P
 
 SCHEMA_V2 = "rv-steam-local-2"
@@ -224,6 +224,9 @@ def _batch_id(bundle):
 def observations(bundle):
     """One observation per sampled ID and control window. Never blend anchors into draw."""
     batch = _batch_id(bundle)
+    control_keys = bundle.control.keys()
+    proto = bundle.control["protocol"] if "protocol" in control_keys else PROTOCOL
+    P.require(proto in ALLOWED_PROTOCOLS, "PROTOCOL")
     steps = defaultdict(list)
     last = {r["job"]: r for r in bundle.attempts}
     for job in bundle.jobs:
@@ -240,7 +243,7 @@ def observations(bundle):
                 body = bundle.body(row)
                 data = (P.summary(body) if stage == "review" else
                         P.details(body, appid) if stage == "detail" else
-                        P.store_tags(body, appid))
+                        P.html_tags_for_protocol(proto, body, appid))
         steps[job["cohort"], appid].append(Reading(stage, arg, stamp, seq, data, failure))
     source = {r["seq"]: P.iso(r["finished"]) for r in bundle.attempts
               if r["stage"] == "catalog" and not r["error"]}
@@ -277,7 +280,10 @@ def register(db, bundle):
     """
     c = bundle.control
     batch = _batch_id(bundle)
-    header = (batch, "Steam", _schema(db), PROTOCOL, bundle.manifest["script_commit"],
+    proto = c["protocol"] if "protocol" in c.keys() else PROTOCOL
+    P.require(proto in ALLOWED_PROTOCOLS and
+              bundle.manifest.get("protocol", proto) == proto, "PROTOCOL")
+    header = (batch, "Steam", _schema(db), proto, bundle.manifest["script_commit"],
               bundle.sha256, P.iso(c["started"]), P.iso(c["stopped"]), c["status"])
     rows = _bundle_rows(bundle, batch)
     existing = db.execute("SELECT * FROM batches WHERE batch_id=?", (batch,)).fetchone()

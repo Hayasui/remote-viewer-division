@@ -451,13 +451,16 @@ def series_check(args):
         P.require(len(paths) == 1, "ARGS_REQUIRED")
         reader = open_v2_archive(paths[0], args.archive_sha)
         try:
-            return dict(archive=str(Path(paths[0])), archive_sha256=reader.sha256,
-                        batch_id=reader.batch_id, shard_id=reader.shard_id,
-                        shard_index=reader.shard_index, shard_total=reader.shard_total,
-                        mode=reader.mode, script_commit=commit,
-                        archive_script_commit=reader.script_commit,
-                        plan_sha256=reader.plan_sha256, period=reader.manifest["period"],
-                        concurrency=R.concurrency_metrics(reader))
+            payload = dict(archive=str(Path(paths[0])), archive_sha256=reader.sha256,
+                           batch_id=reader.batch_id, shard_id=reader.shard_id,
+                           shard_index=reader.shard_index, shard_total=reader.shard_total,
+                           mode=reader.mode, script_commit=commit,
+                           archive_script_commit=reader.script_commit,
+                           plan_sha256=reader.plan_sha256, period=reader.manifest["period"],
+                           concurrency=R.concurrency_metrics(reader))
+            if reader.manifest.get("protocol") == "rv-s1-b0.2":
+                payload["auth_retry"] = R.auth_retry_metrics(reader)
+            return payload
         finally:
             reader.close()
     P.require(command in ("build-series", "audit-series", "rebuild-series"), "UNKNOWN_COMMAND")

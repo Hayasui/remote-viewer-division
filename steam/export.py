@@ -13,7 +13,7 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 
-from . import PROTOCOL, RUN, SCHEMA
+from . import PROTOCOL, PROTOCOL_AUTH, ALLOWED_PROTOCOLS, RUN, SCHEMA
 from . import ledger as L
 from . import model as M
 from . import package as B
@@ -163,12 +163,33 @@ def dictionary(db):
             "catalog_seq 与 catalog_row 须配合 catalog_batch_id 回查该批原包，不能与 registry.batch_id 混用。"
             "纯分片序列与混合基线序列统一按完整目录批次时间顺序投影目录字段。",
         ]
+    # Pure b0.1 databases keep byte-identical dictionary output; databases that
+    # contain an rv-s1-b0.2 batch get an added protocol explanation only.
+    proto_values = ({r[0] for r in db.execute("SELECT DISTINCT protocol FROM batches")}
+                    if M._schema(db) in M.CAPABILITY_SCHEMAS else {PROTOCOL})
+    has_auth = bool(proto_values - {PROTOCOL})
+    if has_auth:
+        sections[2] = (
+            f"结构版本 `{M._schema(db)}`，混合采集协议（batches.protocol 逐批为 "
+            f"rv-s1-b0.1 匿名主干或 rv-s1-b0.2 本机登录态补采；含 rv-s1-b0.2 批次的 series "
+            f"顶层 manifest protocol 为 mixed）。多批分片原包按批准顺序合入，仅限本机复核，"
+            "未作正式跨项目发布。")
+        sections[-1:-1] = [
+            "- protocol 取值说明：rv-s1-b0.1 为原匿名采集协议（存原始 HTML 或评论计数投影）；"
+            "rv-s1-b0.2 为本机登录态标签补采协议（仅 html 阶段，存 html_tags_only 标签投影，"
+            "不入原始网页与 Cookie）；manifest 顶层 protocol 在纯匿名系列为 rv-s1-b0.1、"
+            "在含 b0.2 批次的混合系列为 mixed。steam.sqlite 仍为 rv-steam-local-3，导出列不变。",
+        ]
     for table, (desc, order) in TABLES.items():
         sections.extend([f"## {table}", "", desc + "。", "", f"导出排序为 `{order}`。", "",
                          "|字段|SQLite 类型|主键序位|说明|", "|---|---|---:|---|"])
         for info in db.execute(f"PRAGMA table_info({table})"):
             _, name, kind, _, _, pk = info
-            sections.append(f"|{name}|{kind or '视图表达式'}|{pk or ''}|{LABELS[name]}|")
+            label = LABELS[name]
+            if has_auth and name == "protocol":
+                label = ("采集协议版本：本表逐批取 rv-s1-b0.1（匿名主干）或 rv-s1-b0.2"
+                         "（登录态 html 标签补采）")
+            sections.append(f"|{name}|{kind or '视图表达式'}|{pk or ''}|{label}|")
         sections.append("")
     return "\n".join(sections).encode("utf-8")
 
@@ -485,6 +506,11 @@ BATCH_RECORD_KEYS = frozenset((
     "batch_id", "archive", "archive_sha256", "archive_bytes", "period", "mode",
     "script_commit", "config_sha256", "concurrency", "shard_id", "shard_index",
     "shard_total", "plan_sha256", "schema"))
+# SERIES_FORMAT stays "steam-series-manifest-1" (minimal change). Pure b0.1
+# manifests use BATCH_RECORD_KEYS and top-level protocol rv-s1-b0.1 (byte-identical
+# to legacy output). Manifests containing any rv-s1-b0.2 batch use top-level
+# protocol "mixed" and add per-batch "protocol" via BATCH_RECORD_MIXED_KEYS.
+BATCH_RECORD_MIXED_KEYS = BATCH_RECORD_KEYS | {"protocol"}
 
 
 def _series_expected_files():
@@ -550,13 +576,39 @@ def _bundle_batch_id(bundle):
     return batch
 
 
+def _bundle_protocol(bundle):
+    """Verified per-batch protocol shared by control row and bundle manifest."""
+    keys = bundle.control.keys()
+    proto = bundle.control["protocol"] if "protocol" in keys else PROTOCOL
+    P.require(proto in ALLOWED_PROTOCOLS and
+              bundle.manifest.get("protocol", proto) == proto, "PROTOCOL")
+    return proto
+
+
+def _series_top_protocol(bundles):
+    items = list(bundles)
+    for b in items:
+        _bundle_protocol(b)
+    return "mixed" if any(_bundle_protocol(b) != PROTOCOL for b in items) else PROTOCOL
+
+
 def series_id(bundles):
-    """Stable release identity derived only from the ordered (batch_id, archive_sha256)."""
+    """Stable release identity from ordered batches and their protocol labels.
+
+    Pure rv-s1-b0.1 series hash ``[[batch_id, sha256], ...]`` exactly as legacy.
+    Mixed series include each batch's protocol in every tuple element so two
+    different protocol assignments never yield the same series identity.
+    """
+    items = _series_inputs(bundles)
+    top = _series_top_protocol(items)
     pairs = []
-    for bundle in _series_inputs(bundles):
+    for bundle in items:
         P.require(isinstance(bundle.sha256, str) and bool(re.fullmatch("[0-9a-f]{64}", bundle.sha256)),
                   "ARCHIVE_HASH")
-        pairs.append([_bundle_batch_id(bundle), bundle.sha256])
+        if top == "mixed":
+            pairs.append([_bundle_batch_id(bundle), bundle.sha256, _bundle_protocol(bundle)])
+        else:
+            pairs.append([_bundle_batch_id(bundle), bundle.sha256])
     return SERIES_ID_PREFIX + P.digest(P.packed(pairs))[:16]
 
 
@@ -605,30 +657,35 @@ def _verified_series(bundles):
         raise
 
 
-def _batch_record(bundle):
+def _batch_record(bundle, include_protocol=False):
     manifest, control = bundle.manifest, bundle.control
     if isinstance(bundle, _S1Baseline):
         # The legacy archive never had a v2 plan, config or shard identity.
-        return dict(batch_id=bundle.batch_id, archive=_archive_ref(bundle.path),
-                    archive_sha256=bundle.sha256, archive_bytes=bundle.path.stat().st_size,
-                    period=manifest["period"], mode=manifest["task"],
-                    script_commit=manifest["script_commit"], config_sha256=None,
-                    concurrency=1, shard_id=None, shard_index=None, shard_total=None,
-                    plan_sha256=None, schema=manifest["sample_schema"])
-    return dict(batch_id=manifest["batch_id"], archive=_archive_ref(bundle.path),
-                archive_sha256=bundle.sha256, archive_bytes=Path(bundle.path).stat().st_size,
-                period=[P.iso(control["started"]), P.iso(control["stopped"])],
-                mode=manifest["mode"], script_commit=manifest["script_commit"],
-                config_sha256=manifest["config_sha256"], concurrency=manifest["concurrency"],
-                shard_id=manifest["shard_id"], shard_index=manifest["shard_index"],
-                shard_total=manifest["shard_total"], plan_sha256=manifest["plan_sha256"],
-                schema=SERIES_SCHEMA)
+        rec = dict(batch_id=bundle.batch_id, archive=_archive_ref(bundle.path),
+                   archive_sha256=bundle.sha256, archive_bytes=bundle.path.stat().st_size,
+                   period=manifest["period"], mode=manifest["task"],
+                   script_commit=manifest["script_commit"], config_sha256=None,
+                   concurrency=1, shard_id=None, shard_index=None, shard_total=None,
+                   plan_sha256=None, schema=manifest["sample_schema"])
+    else:
+        rec = dict(batch_id=manifest["batch_id"], archive=_archive_ref(bundle.path),
+                   archive_sha256=bundle.sha256, archive_bytes=Path(bundle.path).stat().st_size,
+                   period=[P.iso(control["started"]), P.iso(control["stopped"])],
+                   mode=manifest["mode"], script_commit=manifest["script_commit"],
+                   config_sha256=manifest["config_sha256"], concurrency=manifest["concurrency"],
+                   shard_id=manifest["shard_id"], shard_index=manifest["shard_index"],
+                   shard_total=manifest["shard_total"], plan_sha256=manifest["plan_sha256"],
+                   schema=SERIES_SCHEMA)
+    if include_protocol:
+        rec["protocol"] = _bundle_protocol(bundle)
+    return rec
 
 
-def _compare_batches(stored, expected):
+def _compare_batches(stored, expected, *, include_protocol=False):
     P.require(isinstance(stored, list) and len(stored) == len(expected), "SERIES_BATCHES")
+    keys = BATCH_RECORD_MIXED_KEYS if include_protocol else BATCH_RECORD_KEYS
     for left, right in zip(stored, expected):
-        P.require(isinstance(left, dict) and set(left) == BATCH_RECORD_KEYS and
+        P.require(isinstance(left, dict) and set(left) == keys and
                   left.get("batch_id") == right["batch_id"], "SERIES_BATCHES")
         P.require(left.get("archive_sha256") == right["archive_sha256"], "BATCH_CONFLICT")
         P.require(left == right, "SERIES_BATCHES")
@@ -642,7 +699,8 @@ def _check_batches(db, bundle_map):
     for row in rows:
         bundle = bundle_map[row["batch_id"]]
         control, manifest = bundle.control, bundle.manifest
-        header = (row["batch_id"], "Steam", SERIES_SCHEMA, PROTOCOL, manifest["script_commit"],
+        proto = _bundle_protocol(bundle)
+        header = (row["batch_id"], "Steam", SERIES_SCHEMA, proto, manifest["script_commit"],
                   bundle.sha256, P.iso(control["started"]), P.iso(control["stopped"]),
                   control["status"])
         P.require(tuple(row) == header, "BATCH_CONFLICT")
@@ -955,7 +1013,8 @@ def check_lineage_series(db, bundle_map):
         P.require(attempt["appid"] == appid and attempt["stage"] == "html" and
                   not attempt["error"], "TAG_REF")
         stamp = P.iso(attempt["finished"])
-        tags = P.store_tags(bundle_map[batch].body(attempt), appid)
+        tags = P.html_tags_for_protocol(_bundle_protocol(bundle_map[batch]),
+                                        bundle_map[batch].body(attempt), appid)
         for r in group:
             P.require(r["last_seen_at"] == stamp and r["tag"] in tags, "TAG_REF")
     # F10.2: only admitted titles own tag rows; an unadmitted title whose HTML was
@@ -968,8 +1027,10 @@ def check_lineage_series(db, bundle_map):
         attempt = _link_attempt(indexes, r["last_good_batch"], r["last_good_seq"], "TAGS_EVIDENCE")
         actual = [(x[0], x[1]) for x in db.execute("""SELECT tag_rank,tag FROM tags
                    WHERE appid=? AND active=1 ORDER BY tag_rank""", (r["appid"],))]
+        good_bundle = bundle_map[r["last_good_batch"]]
         P.require(actual == list(enumerate(
-            P.store_tags(bundle_map[r["last_good_batch"]].body(attempt), r["appid"]), 1)),
+            P.html_tags_for_protocol(_bundle_protocol(good_bundle),
+                                     good_bundle.body(attempt), r["appid"]), 1)),
             "TAGS_EVIDENCE")
 
     for r in db.execute("SELECT * FROM aliases ORDER BY appid,origin,name"):
@@ -1074,10 +1135,11 @@ def prepare_series(root, ordered, bundle_map, code_commit):
         db.close()
     metadata = dict(
         source="Steam", task=SERIES_TASK, series_format=SERIES_FORMAT, schema=SERIES_SCHEMA,
-        protocol=PROTOCOL, series_id=series_id(ordered), build_commit=code_commit,
+        protocol=_series_top_protocol(ordered), series_id=series_id(ordered), build_commit=code_commit,
         generated_at=P.iso(time.time()),
         period=[P.iso(ordered[0].control["started"]), P.iso(ordered[-1].control["stopped"])],
-        included_batches=[_batch_record(b) for b in ordered], records=counts,
+        included_batches=[_batch_record(b, include_protocol=(_series_top_protocol(ordered) == "mixed"))
+                          for b in ordered], records=counts,
         logical_sha256=table_hashes, files=inventory,
         scope="Local multi-batch accumulation only. No formal acceptance or release.")
     (root / MANIFEST).write_bytes(P.packed(metadata))
@@ -1131,12 +1193,15 @@ def audit_series(target_dir, bundles, expected_manifest=None):
                   "MANIFEST_HASH")
         m = P.parse_json((root / MANIFEST).read_bytes())
         P.require(isinstance(m, dict) and set(m) == SERIES_MANIFEST_KEYS, "SERIES_VERSION")
+        top_protocol = _series_top_protocol(ordered)
         P.require(m["source"] == "Steam" and m["task"] == SERIES_TASK and
                   m["series_format"] == SERIES_FORMAT and m["schema"] == SERIES_SCHEMA and
-                  m["protocol"] == PROTOCOL, "SERIES_VERSION")
+                  m["protocol"] == top_protocol, "SERIES_VERSION")
         P.require(isinstance(m["build_commit"], str) and
                   bool(re.fullmatch("[0-9a-f]{40}", m["build_commit"])), "SERIES_VERSION")
-        _compare_batches(m["included_batches"], [_batch_record(b) for b in ordered])
+        _compare_batches(m["included_batches"],
+                         [_batch_record(b, include_protocol=(top_protocol == "mixed"))
+                          for b in ordered], include_protocol=(top_protocol == "mixed"))
         P.require(m["series_id"] == series_id(ordered), "SERIES_VERSION")
         P.require(m["period"] == [P.iso(ordered[0].control["started"]),
                                   P.iso(ordered[-1].control["stopped"])], "SERIES_PERIOD")
@@ -1177,8 +1242,12 @@ def rebuild_series(target_dir, bundles, manifest=None):
     P.require(isinstance(manifest, dict) and set(manifest) == SERIES_MANIFEST_KEYS and
               manifest.get("schema") == SERIES_SCHEMA and
               manifest.get("series_format") == SERIES_FORMAT, "SERIES_VERSION")
+    top_protocol = _series_top_protocol(ordered)
+    P.require(manifest.get("protocol") == top_protocol, "SERIES_VERSION")
     P.require(manifest["series_id"] == series_id(ordered), "SERIES_VERSION")
-    _compare_batches(manifest["included_batches"], [_batch_record(b) for b in ordered])
+    _compare_batches(manifest["included_batches"],
+                     [_batch_record(b, include_protocol=(top_protocol == "mixed"))
+                      for b in ordered], include_protocol=(top_protocol == "mixed"))
     scratch = L.BASE / "_scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="S4_replay_", dir=scratch) as tmp:
