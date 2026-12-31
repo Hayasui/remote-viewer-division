@@ -1,0 +1,5 @@
+seed_key,seed_name,selection_basis,anchor_app_name,anchor_unified_app_id,queried_publisher_id,queried_publisher_name,scope_policy,allow_large_full_enum,notes
+century_games,Century Games,Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）,Whiteout Survival,638ee532480da915a62f0b34,620d3b8db3ae27635539cde2,Century Games,full_enum,false,既有 S3 探针主 ID 实测 94 行；本轮不追加 Shengqu；保留跨主体记录
+happibits,Happibits,Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）,Foodstars: Merge & Cook,,61cebcfc431cd31ee46baf86,Happibits,full_enum,false,既有 ST top publishers 探针给出 24-hex 主 ID；公开线索约 2 款
+learnings,Learnings,Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）,Meowdoku!,,585632960211a68cee000f9d,Learnings,full_enum,false,既有 S3 search-entities 与 top publishers 探针给出一致主 ID；集团多品牌
+yotta_games,Yotta Games,Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）,Mafia City,,63dd5b041eadb647cba7a4f6,Yotta Games,full_enum,false,既有 ST top publishers 探针给出 24-hex 主 ID；公开线索约 21 款

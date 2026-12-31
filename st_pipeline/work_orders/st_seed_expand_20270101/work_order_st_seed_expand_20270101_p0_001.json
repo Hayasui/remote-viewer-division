@@ -1,0 +1,153 @@
+{
+  "authorization_ref": "RV-ST-SEED-20270101",
+  "authorized_call_cap": 100,
+  "batch_id": "st_seed_expand_20270101",
+  "budget_cap_calls": 8,
+  "created_at_utc": "2026-12-31T16:20:43Z",
+  "pipeline_version": "st-rvd-b2-1.0.0",
+  "policy": {
+    "allowed_tools": [
+      "sensortower-search-entities",
+      "sensortower-get-publisher-apps",
+      "sensortower-get-sub-app-details",
+      "sensortower-get-app-performance-metrics"
+    ],
+    "backoff_seconds": [
+      15,
+      45
+    ],
+    "circuit_breaker_429_threshold": 2,
+    "circuit_breaker_5xx_timeout_threshold": 3,
+    "cum_start_date": "2010-01-01",
+    "cutoff_date": "2026-11-30",
+    "enum_auto_page_soft_cap_rows": 500,
+    "enum_limit_ladder": [
+      100,
+      50,
+      25,
+      10
+    ],
+    "initial_enum_limit": 100,
+    "max_backoff_retries": 2,
+    "metrics_batch_size": 50,
+    "metrics_limit_ladder": [
+      50,
+      25,
+      10
+    ],
+    "recent_enabled": true,
+    "recent_start_date": "2026-06-01",
+    "revenue_scope_note": "store_iap_estimate_usd_excl_ads_gross_net_unspecified",
+    "revenue_sentinel_recent_expected": "621898001.17",
+    "revenue_sentinel_tolerance": "0.01",
+    "revenue_sentinel_unified_app_id": "62997510bafac62d04f854a3",
+    "skip_p2_for_post_cutoff": false,
+    "sort_by": "downloads"
+  },
+  "run_id": "st_seed_expand_20270101_p0_001",
+  "schema_version": "st-wo-1.0",
+  "spent_calls_at_plan": 0,
+  "stage": "P0",
+  "tasks": [
+    {
+      "context": {
+        "allow_large_full_enum": false,
+        "anchor_app_name": "Whiteout Survival",
+        "anchor_unified_app_id": "638ee532480da915a62f0b34",
+        "initial_limit": 100,
+        "queried_publisher_id": "620d3b8db3ae27635539cde2",
+        "queried_publisher_name": "Century Games",
+        "scope_policy": "full_enum",
+        "seed_key": "century_games",
+        "seed_name": "Century Games",
+        "selection_basis": "Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）",
+        "soft_page_cap_rows": 500,
+        "sort_by": "downloads"
+      },
+      "mode": "paginate_publisher_apps",
+      "params": {
+        "limit": 100,
+        "offset": 0,
+        "publisher_id": "620d3b8db3ae27635539cde2",
+        "sort_by": "downloads"
+      },
+      "task_key": "p0_century_games",
+      "tool": "sensortower-get-publisher-apps"
+    },
+    {
+      "context": {
+        "allow_large_full_enum": false,
+        "anchor_app_name": "Foodstars: Merge & Cook",
+        "anchor_unified_app_id": null,
+        "initial_limit": 100,
+        "queried_publisher_id": "61cebcfc431cd31ee46baf86",
+        "queried_publisher_name": "Happibits",
+        "scope_policy": "full_enum",
+        "seed_key": "happibits",
+        "seed_name": "Happibits",
+        "selection_basis": "Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）",
+        "soft_page_cap_rows": 500,
+        "sort_by": "downloads"
+      },
+      "mode": "paginate_publisher_apps",
+      "params": {
+        "limit": 100,
+        "offset": 0,
+        "publisher_id": "61cebcfc431cd31ee46baf86",
+        "sort_by": "downloads"
+      },
+      "task_key": "p0_happibits",
+      "tool": "sensortower-get-publisher-apps"
+    },
+    {
+      "context": {
+        "allow_large_full_enum": false,
+        "anchor_app_name": "Meowdoku!",
+        "anchor_unified_app_id": null,
+        "initial_limit": 100,
+        "queried_publisher_id": "585632960211a68cee000f9d",
+        "queried_publisher_name": "Learnings",
+        "scope_policy": "full_enum",
+        "seed_key": "learnings",
+        "seed_name": "Learnings",
+        "selection_basis": "Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）",
+        "soft_page_cap_rows": 500,
+        "sort_by": "downloads"
+      },
+      "mode": "paginate_publisher_apps",
+      "params": {
+        "limit": 100,
+        "offset": 0,
+        "publisher_id": "585632960211a68cee000f9d",
+        "sort_by": "downloads"
+      },
+      "task_key": "p0_learnings",
+      "tool": "sensortower-get-publisher-apps"
+    },
+    {
+      "context": {
+        "allow_large_full_enum": false,
+        "anchor_app_name": "Mafia City",
+        "anchor_unified_app_id": null,
+        "initial_limit": 100,
+        "queried_publisher_id": "63dd5b041eadb647cba7a4f6",
+        "queried_publisher_name": "Yotta Games",
+        "scope_policy": "full_enum",
+        "seed_key": "yotta_games",
+        "seed_name": "Yotta Games",
+        "selection_basis": "Ads02 2027-01-01 首批扩充四家统一主 ID（仅 P0）",
+        "soft_page_cap_rows": 500,
+        "sort_by": "downloads"
+      },
+      "mode": "paginate_publisher_apps",
+      "params": {
+        "limit": 100,
+        "offset": 0,
+        "publisher_id": "63dd5b041eadb647cba7a4f6",
+        "sort_by": "downloads"
+      },
+      "task_key": "p0_yotta_games",
+      "tool": "sensortower-get-publisher-apps"
+    }
+  ]
+}
