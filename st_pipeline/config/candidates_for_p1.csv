@@ -1,0 +1,73 @@
+unified_app_id,selection_tier,preferred_country,preferred_sub_app_id,ads02_note
+55de04da02ac6453fd03cea0,must_p1,,,咖啡店及面包店相邻样本：核实前店交易、制作和订单机制。
+5eb3119532c4c11eec121ffc,must_p1,,,小镇或港口建设：查材料、居民需求及修复路径，区分放置与二合。 无有效区，若缺页请标记。
+5ee5fc8a549f3a2f75c2a947,must_p1,,,城镇商业对照：合成数量、生产来源、居民订单和街区扩建如何关联？
+5eeb9aa938d7e54b44b09d79,must_p1,,,家宅对照：核实持续二合棋盘、维修任务与家庭悬疑揭示方式。
+5f09e992d871ea7bfa1d261b,must_p1,,,滨海经营：核实订单与区域修复。两条 Seaside Escape 先查版本关联。
+5f9ae209a0574770466d2fc7,must_p1,,,两条 Love & Pies 对照：核实各自核心玩法、咖啡店危机与订单，不预判先后。 无有效区，若缺页请标记。
+5ff0f4f25b5f986696d79bb0,must_p1,,,家宅对照：核实持续二合棋盘、维修任务与家庭悬疑揭示方式。 无有效区，若缺页请标记。
+607c43335d36d041b69cd1df,must_p1,,,咖啡店及面包店相邻样本：核实前店交易、制作和订单机制。 无有效区，若缺页请标记。
+60bcb96fb3ae277cb0879e4d,must_p1,,,换装题材：合成服饰还是工具？核实持续棋盘和改造目标。 无有效区，若缺页请标记。
+60d3002ca3e9547ffc2ce293,must_p1,,,两条 Love & Pies 对照：核实各自核心玩法、咖啡店危机与订单，不预判先后。
+60d5ef80b3ae2707117ec25f,must_p1,,,核实二合或多合、地图合成与订单棋盘的区别，记录冒险场所。
+6142e73d609cd5133bcfaa48,must_p1,,,农场题材：核实作物生产、订单及建造。Farmerge 两 ID 待核是否同作。 无有效区，若缺页请标记。
+616ffef2f982b906cb28d410,must_p1,,,城镇商业对照：合成数量、生产来源、居民订单和街区扩建如何关联？
+61d660d31405453ae3858cf0,must_p1,,,悬疑题材：核实调查线索来源、经营场所及合成是否为主玩法。 无有效区，若缺页请标记。
+6237f80820799d1e79d2eedf,must_p1,,,酒店度假对照：核实住宿、疗养或装修及棋盘产物。Dream Bay 子包名含 Merge Resort。
+62997510bafac62d04f854a3,must_p1,,,餐饮对照：核实生产链、订单对象、开场困境及店铺成长。
+62e9c22948d079074ae8eb46,must_p1,,,家宅对照：核实持续二合棋盘、维修任务与家庭悬疑揭示方式。 无有效区，若缺页请标记。
+63492c69e87b39014950901d,must_p1,,,滨海经营：核实订单与区域修复。两条 Seaside Escape 先查版本关联。
+6393e8cf4b7bb4133dcef228,must_p1,,match.puzzle.family.merge,安卓包名含 merge，商店名指向 Tile Craft，查实际棋盘，勿由包名推断历史。 无有效区，若缺页请标记。
+64d9d2b1d1bc951971cea234,must_p1,,,无明确玩法名称抽查：查是否有持续合成、生产交付和外围成长。 无有效区，若缺页请标记。
+64ef28b7dd4de107430611cc,must_p1,,,换装题材：合成服饰还是工具？核实持续棋盘和改造目标。 无有效区，若缺页请标记。
+653da8ad8249cf3a0cc08c25,must_p1,,,滨海经营：核实订单与区域修复。两条 Seaside Escape 先查版本关联。 无有效区，若缺页请标记。
+65aadd4f55550b17fb324bbc,must_p1,,,Skyline Secrets 两 ID 跨平台核对场所、人物和棋盘，判断是否同作。 无有效区，若缺页请标记。
+65de993ff5ec6e187936806e,must_p1,,,花卉与园艺：核实种植、交付和改造。比对 game4prototype2 与 game4 的素材关联。 无有效区，若缺页请标记。
+66303c18b2fa244acc4749aa,must_p1,,,核实二合或多合、地图合成与订单棋盘的区别，记录冒险场所。
+66ba348c27e2c1b7421815b3,must_p1,,,无明确玩法名称抽查：查是否有持续合成、生产交付和外围成长。 无有效区，若缺页请标记。
+66f6b3b5c4cbceb897ccee2d,must_p1,,,Skyline Secrets 两 ID 跨平台核对场所、人物和棋盘，判断是否同作。 无有效区，若缺页请标记。
+670f5ddf227ce80fad574613,must_p1,,,餐饮对照：核实生产链、订单对象、开场困境及店铺成长。
+675aad8f3ffca5bc0c7d2c57,must_p1,,,城镇商业对照：合成数量、生产来源、居民订单和街区扩建如何关联？ 无有效区，若缺页请标记。
+67b73cd3ef93f3a3e0925c8b,must_p1,,,餐饮对照：核实生产链、订单对象、开场困境及店铺成长。 无有效区，若缺页请标记。
+67e6971380cde054edc3acab,must_p1,,,农场题材：核实作物生产、订单及建造。Farmerge 两 ID 待核是否同作。 无有效区，若缺页请标记。
+680ac9edde66701e716d91be,must_p1,,,农场题材：核实作物生产、订单及建造。Farmerge 两 ID 待核是否同作。 无有效区，若缺页请标记。
+68306aafaf8f1b4519d23a89,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+684ceb206c8817eef5e3dc7d,must_p1,,,无明确玩法名称抽查：查是否有持续合成、生产交付和外围成长。 无有效区，若缺页请标记。
+68675afe731c8b7bbae2e864,must_p1,,,To Pie For 同题异玩法对照：核实餐饮、悬疑与纸牌或合成的关系。 无有效区，若缺页请标记。
+68695c20f70081b95405ae8c,must_p1,,,酒店度假对照：核实住宿、疗养或装修及棋盘产物。Dream Bay 子包名含 Merge Resort。 无有效区，若缺页请标记。
+686ede1495a7b127acbaf007,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+68896ceed429b89d8e67dcb1,must_p1,,,summerforce 系列：比对场所和实际棋盘，核实是否同一玩法换题材。 无有效区，若缺页请标记。
+689003d0cce94255c1dac11d,must_p1,,,summerforce 系列：比对场所和实际棋盘，核实是否同一玩法换题材。 无有效区，若缺页请标记。
+6892c2a0f7ae843c24cff18f,must_p1,,,Havisham Park 同名两安卓包，核对公园题材、棋盘和素材重合度。 无有效区，若缺页请标记。
+689a93e8290c723dc3c043b1,must_p1,,,酒店度假对照：核实住宿、疗养或装修及棋盘产物。Dream Bay 子包名含 Merge Resort。 无有效区，若缺页请标记。
+689df3561d5207c950af87fe,must_p1,,,与 Fantastipark 对照，查纸牌与乐园成长及美术复用。 无有效区，若缺页请标记。
+689df3568ed6b9b529bb6132,must_p1,,,summerforce 系列：比对场所和实际棋盘，核实是否同一玩法换题材。 无有效区，若缺页请标记。
+68a3cbd61d40f84c57d6cd07,must_p1,,,To Pie For 同题异玩法对照：核实餐饮、悬疑与纸牌或合成的关系。 无有效区，若缺页请标记。
+68ae2552d32c7820d96a1742,must_p1,,,核实人物困境、悬疑场所、棋盘商品与剧情解锁条件。
+68ae96f5b68075fa8421aa8c,must_p1,,,与 Merge Drama 对照，核实戏剧冲突和方块玩法是否共享角色、场所。
+68b64002c1ba736a8c2a059d,must_p1,,,核实人物困境、悬疑场所、棋盘商品与剧情解锁条件。 无有效区，若缺页请标记。
+690b43c033282223b0b4436f,must_p1,,,Havisham Park 同名两安卓包，核对公园题材、棋盘和素材重合度。 无有效区，若缺页请标记。
+6965bbb462150410c0b216bc,must_p1,,,农场题材：核实作物生产、订单及建造。Farmerge 两 ID 待核是否同作。
+698011b3cb42e81164f9b69c,must_p1,,,核实真人秀或海湾场所、合成对象和长期交付。
+6986d3b30d7fbf896a741c4c,must_p1,,,花卉与园艺：核实种植、交付和改造。比对 game4prototype2 与 game4 的素材关联。
+698f51f6418783d678c99e8e,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+698f51f6e441442bf31c375f,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+698f6108c68d5c6967bb71fd,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+69e05adb98f4f04502d4e1b1,must_p1,,,悬疑题材：核实调查线索来源、经营场所及合成是否为主玩法。 无有效区，若缺页请标记。
+6a11f2eb2d40f1f3bf79dac4,must_p1,,,prelude 系列无 Merge 名称抽查：核实核心玩法、场所与其他包素材复用。 无有效区，若缺页请标记。
+6aa957007a5ae30edb023d3e,must_p1,,,酒店度假对照：核实住宿、疗养或装修及棋盘产物。Dream Bay 子包名含 Merge Resort。 无有效区，若缺页请标记。
+6ada1eadf66bdcff46e98491,must_p1,,,太空生产相邻样本：核实矿物加工与交易，区分放置升级和订单合成。
+6ae599afe5958453886b5d44,must_p1,BR,games.starberry.hexvale,小镇或港口建设：查材料、居民需求及修复路径，区分放置与二合。
+6ae822a974ec5e3ab48b8ef2,must_p1,BR,games.starberry.shineagain,旧物修复：查物品来源、修复步骤与物主故事，核实是否有持续棋盘。
+6af1248b993c5c33dbcdfb6c,must_p1,BR,games.starberry.drillionaire,玩法边界：查合成是否仅为升级、数字碰撞或局内机制，有无持续订单。
+6af56c5ec03223d3d23b583b,must_p1,BR,games.starberry.emberbound,无明确玩法名称抽查：查是否有持续合成、生产交付和外围成长。
+6affe11ccf641ac8bf06ceaa,must_p1,BR,games.starberry.mergedefense,玩法边界：查合成是否仅为升级、数字碰撞或局内机制，有无持续订单。
+6b050a45deb157bb634f0321,must_p1,,,无明确玩法名称抽查：查是否有持续合成、生产交付和外围成长。
+6b07b35387c0d755c748915f,must_p1,BR,games.starberry.mathmerge,玩法边界：查合成是否仅为升级、数字碰撞或局内机制，有无持续订单。
+6b0e5485c0e4aa18c91085f1,must_p1,BR,games.starberry.pegpeg,玩法边界：查合成是否仅为升级、数字碰撞或局内机制，有无持续订单。
+6b0e6a6e0bd4b674957468f2,must_p1,BR,games.starberry.tetrominodefense,玩法边界：查合成是否仅为升级、数字碰撞或局内机制，有无持续订单。
+6b12408c9f045fe571868ef2,must_p1,,,农场题材：核实作物生产、订单及建造。Farmerge 两 ID 待核是否同作。
+6b138754e36a488ac6a3f345,must_p1,BR,games.starberry.idleport,小镇或港口建设：查材料、居民需求及修复路径，区分放置与二合。
+6b164c25ff9acff01c5f4bab,must_p1,BR,games.starberry.orebits,太空生产相邻样本：核实矿物加工与交易，区分放置升级和订单合成。
+6b2c68bb875679ad8bafe10a,must_p1,,,Frozen Secrets 双端分列 ID，核对是否同作，保留窗口外标记。
+6b34f0634e278a08ecc9fd4d,must_p1,,,Frozen Secrets 双端分列 ID，核对是否同作，保留窗口外标记。
