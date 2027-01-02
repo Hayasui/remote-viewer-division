@@ -1,7 +1,7 @@
 # 当前状态
 
 Current stage: Steam 6C 与登录态补采规模化首轮已结项；阶段 7 的 7A 离线工程批已审阅通过（1cba39e）；7B 正式首版累积库（v1-202701）已发布落位并出回执，待用户审阅签认；ST 首期 B1–B5b 与种子扩充 P0/P1/P2 已验收、Ads02 审阅通过，B/C 待审。
-Current objective: 7B 首版发布回执、清理记录与待定大件清单交用户审阅；首版签收稳定后原候选库按定期打扫另清；7C 2027-03 初首轮双月采集（环境、预算与逐批授权 2027-02 底前再定）与 6C 外审另办；ST 新增调用另签。
+Current objective: 7B 首版发布回执与清理记录交用户审阅；`_scratch\7c_20261231\` 与 `_scratch\6C_20261226\` 待首版签收稳定后按定期打扫另清；7C 2027-03 初首轮双月采集（环境、预算与逐批授权 2027-02 底前再定）与 6C 外审另办；ST 新增调用另签。
 Last updated: 2027-01-02
 
 ## 当前基线与运行边界
@@ -31,6 +31,7 @@ Last updated: 2027-01-02
 - Steam 阶段 7｜7A 离线工程批完成（2027-01-02）：用户同意存量重刷开关默认关闭、显式 `--refresh-auth-ok` 开启，并授权 Neon high（Antigravity execute）规划并执行 7A、派 three-seven DeepSeek high 独立代码审核。执行退出 0，提交 1cba39e（5 个 steam 模块 + `config\steam_html_permanent_exclude.json` + `tests\test_stage7_html_policy.py`，+1,389/−39，未推送）；管家复验：净树 7A 新测试 7 passed、全量 200 项 OK(skipped=1)，只读 T2 独立计数命中（`skip_auth` 2,298/23,233、`missing_only` 25,531/25,528、`refresh_auth_ok` 2,287）；独立代码审核「带说明通过」（0 阻断；非阻断建议与未验证项见回执）。回执 `过程记录\Steam_阶段7_7A验收回执_20270102.md`；7C 采集、登录态与远端推送仍另签；7B 见下条。
 - Steam 阶段 7｜7A 审阅通过与下一步（2027-01-02）：用户审阅通过 7A 验收回执；指示下一轮会话执行 7B 首版正式发布（85 批混合库按方案 1 零重算迁入 交付\Steam_累积_steam-series-0dea7eee63d0b07e\，复跑 audit/rebuild、设只读、写 交付\RELEASE_INDEX.json 与发布回执），并在 7B 发布后清理工作目录临时与无用文件（先盘点、只清缓存/临时，不删归档/回执/证据，>50MB 先问）。7C 环境与各批授权 2027-02 底前再定，6C 外审另办，用户暂不推送。
 - Steam 阶段 7｜7B 正式首版累积库发布完成（2027-01-02 晚）：按已签认方案 1 零重算迁入 `交付\Steam_累积_steam-series-0dea7eee63d0b07e\`（21 文件 1,859,805,674 B，全部只读）；落位后 audit-series 退出 0（825.88 s，85 批 = 78 `rv-s1-b0.1` + 7 `rv-s1-b0.2`），rebuild-series 退出 0（1662.98 s，`rebuilt.byte_identical=true`、`logical_tables=17`），`series_id=steam-series-0dea7eee63d0b07e`、`manifest_sha256=21701875…8cb91d`、`sqlite_sha256=f6de2d1f…8f29` 与签认一致，17 表 records 与 85 批验收回执一致；`交付\RELEASE_INDEX.json`（`release_tag=v1-202701`、`status=active`）、`过程记录\发布清单\archives_steam-series-0dea7eee63d0b07e.txt` 已写，静态泄露扫描 passed=true 零命中；回执 `过程记录\Steam_阶段7_7B发布回执_20270102.md`。0 次外部请求、未改代码、未推送；待用户审阅签认。发布后清理同日完成：删 7 项缓存/临时（31 文件 2,495,950 B），正式数据与证据未动；大件与拿不准项保留待用户定，见 `过程记录\Steam_阶段7_7B发布后清理记录_20270102.md`。
+- Steam 阶段 7｜7B 发布后第二轮清理（2027-01-02 晚，用户批准）：再删 57 个目录、108,712 文件、1,934,165,652 B（`_scratch\7a_20261231`、`_scratch\7b_20261231`、47 个早期运行目录、3 个无引用 `ST_Ads02审阅_*` 副本、5 个无引用 `consult_*` 回执）；有直接引用的 11 个 `ST_*`、`ST前置探针_20261228` 与 36 个 `consult_*` 保留，`_scratch` 余 3,594.50 MiB／1,825 文件／15 目录；数据库与交付未进 git、未推送；见 `过程记录\Steam_阶段7_7B发布后清理记录_20270102.md` 第五节。
 
 ## ST 专题（Ads02 合作，进行中）
 - 需求与种子：`ST数据需求清单 v1.md` 为 Ads02 专题现行基线，Ads02 从 RV-T 接入，保 RV-A／RV-C*／RV-T。方案 A（ST 原始合成收入榜 Top30，2026-06-01~11-30、Match Merge 2+3、unified 全球收入）替代“看板合成TOP30”作种子；第一批先六家核心种子，方案 A 中标 M1 的产品发行商按并集并入。Neon high 公开检索标注：M1 27（含 3 款仅官方来源待复核）、M2 3（#13/#15/#22）、M3 0、待确认 0；触发并入 19 个原始发行商，并集 22 个主体。主体错位：Merge Hotel Empire 在 ST 归 Moon Active；Magmatic 另现 `61ba18d7…` 实体；StarBerry Games 实为 Chatterbox Games。完整表见 `C:\Agent\UR\_工作台\_tmp\consult_20261228_01\receipt_neon_high.md`，待用户采纳转 Ads02。
