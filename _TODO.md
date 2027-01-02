@@ -4,7 +4,7 @@
 
 ## 现在在做
 
-- [ ] 阶段 7｜7B 正式首版累积库发布 · 管家小助理 ｜ 用户 2027-01-02 指示下一轮会话执行；85 批混合库按方案 1 零重算迁入 交付\Steam_累积_steam-series-0dea7eee63d0b07e\，复跑 audit/rebuild、设只读、写交付清单与回执 ｜ 待下一轮执行 ｜ 过程记录\Steam_阶段7规划与发布契约草案_Neon_high_20270101.md
+- [x] 阶段 7｜7B 正式首版累积库发布 · 管家小助理 ｜ 已按方案 1 零重算迁入 交付\Steam_累积_steam-series-0dea7eee63d0b07e\（21 文件只读），audit/rebuild 退出 0、byte_identical=true，RELEASE_INDEX 登记 v1-202701 active ｜ 待用户审阅 ｜ 过程记录\Steam_阶段7_7B发布回执_20270102.md
 - [ ] 阶段 7｜7B 后清理工作目录临时与无用文件 · 管家小助理 ｜ 用户 2027-01-02 指示 7B 发布后清理；先盘点清单，只清缓存与明确临时文件，不删归档/回执/证据，>50MB 先问 ｜ 待 7B 完成后做
 - [ ] 下游 Searchlight 口径同步 · 管家小助理 ｜ 标签检索须联查 `games.html_status`/`gaps` 等口径草案已按 Neon 意见修订完毕 ｜ 待 Searchlight 侧记录同一版本并报用户签认后生效 ｜ `过程记录/Searchlight下游口径同步草案_20261223.md`
 - [ ] ST 字段字典补句与后续 · 管家小助理 ｜ Ads02 审阅通过、26 款可进入内容标注；建议在 data_dictionary.csv 补 hit_other_valid_fallback 含首次指定非美区命中、非重试 ｜ 是否版本化写入待用户定；Star Returns 日期待核不用于首发成绩；新增 ST 调用另签 ｜ `过程记录\ST_Ads02审阅_种子扩充P1P2_20270101.md`
