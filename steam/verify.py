@@ -255,8 +255,12 @@ def _codes_option(values, default):
 
 
 def _plan_command(args, commit):
+    raw_policy = getattr(args, "update_html_policy", None)
+    excl_html_path = getattr(args, "exclude_html_appids", None)
+    refresh_auth_ok = bool(getattr(args, "refresh_auth_ok", False))
     if args.plan:
-        P.require(not getattr(args, "retry_gap", False), "ARGS_CONFLICT")
+        P.require(not getattr(args, "retry_gap", False) and raw_policy is None and
+                  excl_html_path is None and not refresh_auth_ok, "ARGS_CONFLICT")
         result = _inspect_plan(args.plan)
         result["script_commit"] = commit
         return result
@@ -265,7 +269,8 @@ def _plan_command(args, commit):
         # (no --catalog), shards into canonical rv-s1-b0.2 retry_gap plans.
         P.require(bool(args.db) and not args.catalog and not args.cohort and
                   not args.ladder and not args.seeds and not args.gap_filter and
-                  not args.retry_batch_id and not args.batch_id, "ARGS_CONFLICT")
+                  not args.retry_batch_id and not args.batch_id and
+                  raw_policy is None and excl_html_path is None, "ARGS_CONFLICT")
         P.require(getattr(args, "date", None) is not None, "PLAN_DATE_REQUIRED")
         exclude_arg = PLAN.load_appid_file(args.exclude_appids) \
             if getattr(args, "exclude_appids", None) else ()
@@ -290,7 +295,8 @@ def _plan_command(args, commit):
             wave=getattr(args, "wave", None) or "w1",
             date_str=getattr(args, "date", None),
             shard_offset=getattr(args, "shard_offset", None) or 0,
-            include_not_started=not getattr(args, "no_not_started", False))
+            include_not_started=not getattr(args, "no_not_started", False),
+            refresh_auth_ok=refresh_auth_ok)
         written = _write_plans(plans, args.out_dir) if args.out_dir else [None] * len(plans)
         entries = []
         selected_ids = []
@@ -306,9 +312,12 @@ def _plan_command(args, commit):
         return dict(kind="retry-gap", db=str(Path(args.db)), selected=len(selected_ids),
                     shard_total=len(plans), appids=selected_ids, plans=entries,
                     script_commit=commit)
+    P.require(not refresh_auth_ok, "ARGS_CONFLICT")
     cohort = getattr(args, "cohort", None)
     if cohort is not None:
         P.require(bool(args.db), "ARGS_REQUIRED")
+    if raw_policy is not None or excl_html_path is not None:
+        P.require(bool(args.db) and not getattr(args, "ladder", None), "ARGS_CONFLICT")
     ids = _parse_catalog(args.catalog)
     ladder = getattr(args, "ladder", None)
     if ladder is not None:
@@ -339,10 +348,13 @@ def _plan_command(args, commit):
                 gap_filter = json.loads(args.gap_filter)
             except ValueError:
                 raise P.Invalid("GAP_FILTER") from None
+        policy = "all" if raw_policy is None else raw_policy.replace("-", "_")
+        excl_html_arg = PLAN.load_appid_file(excl_html_path) if excl_html_path else ()
         result = PLAN.plan_incremental(
             args.db, ids, batch_id=args.batch_id or "incremental",
             retry_batch_id=args.retry_batch_id, gap_filter=gap_filter,
-            cohort=cohort, shard_size=args.shard_size)
+            cohort=cohort, shard_size=args.shard_size,
+            update_html_policy=policy, exclude_html_appids=excl_html_arg)
         # S5-05: collect every plan of this pass (sub-plans, combined plan, retry_gap)
         # and preflight all target paths before writing the first file.
         to_write = list(result.shards)
@@ -359,6 +371,10 @@ def _plan_command(args, commit):
                        excluded=len(result.excluded), unclassified=len(result.unclassified),
                        absent_from_catalog=len(result.absent_from_catalog),
                        incremental=None, retry_gap=None, script_commit=commit)
+        if policy != "all" or excl_html_arg:
+            payload["update_html_policy"] = policy
+            payload["update_html_skipped"] = sum(
+                1 for item in result.update if item["target_stages"] is not None)
         if result.shards:
             payload["shards"] = [dict(_incremental_shard_meta(plan),
                                       **({"path": written[plan.batch_id]}
@@ -599,6 +615,12 @@ def main():
     ap.add_argument("--batch-id", help="Batch id for the incremental plan")
     ap.add_argument("--retry-batch-id", help="Batch id for the gap-retry plan")
     ap.add_argument("--gap-filter", help="JSON gap filter object for the retry_gap plan")
+    ap.add_argument("--update-html-policy", choices=("all", "skip-auth", "missing-only"),
+                    default=None,
+                    help="HTML skip policy for incremental update cohort: all (default), "
+                         "skip-auth or missing-only")
+    ap.add_argument("--exclude-html-appids",
+                    help="Controlled AppID file to skip anonymous HTML in incremental update")
     ap.add_argument("--seeds", help="Three comma-separated seeds for bench plans")
     ap.add_argument("--size", type=int, help="Items per bench tier")
     ap.add_argument("--exclude-s1", action="store_true",
@@ -622,6 +644,9 @@ def main():
                     help="Do not restrict retry-gap planning to admissions")
     ap.add_argument("--no-not-started", action="store_true",
                     help="Do not auto-include NOT_STARTED html gaps in retry-gap planning")
+    ap.add_argument("--refresh-auth-ok", action="store_true",
+                    help="Opt-in for plan --retry-gap: also include admitted html/english OK "
+                         "titles whose last_good_batch came from rv-s1-b0.2")
     args = ap.parse_args()
     try:
         if args.s1_baseline:

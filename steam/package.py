@@ -602,7 +602,7 @@ class BundleReader:
             yield name, self.read_member(name)
 
 
-def _expected_tasks(tasks, force_full):
+def _expected_tasks(tasks, force_full, target_stages=None):
     """Task set the ledger expansion rules require for one sampled AppID."""
     def read(stage, arg):
         job = tasks.get((stage, arg))
@@ -620,7 +620,7 @@ def _expected_tasks(tasks, force_full):
             expected.update((("review", lang) for lang in P.LANGS[1:]))
         if P.admission(*counts) in P.LANGS:
             expected.add(("detail", "english"))
-    if read("detail", "english").get("gate") == "eligible":
+    if read("detail", "english").get("gate") == "eligible" and L.allows_html(target_stages):
         expected.add(("html", "english"))
     return expected
 
@@ -772,7 +772,18 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
                 P.require(tokens == ["html"], "TARGET_STAGES")
             tokens_by_row[row["cohort"], row["appid"]] = tokens
         elif cohort == "update":
-            P.require(row["force_full"] == 1 and row["target_stages"] is None, "COHORT")
+            P.require(row["force_full"] == 1, "COHORT")
+            if row["target_stages"] is not None:
+                P.require(isinstance(row["target_stages"], str), "COHORT")
+                try:
+                    tokens = json.loads(row["target_stages"])
+                except ValueError:
+                    raise P.Invalid("COHORT") from None
+                P.require(
+                    isinstance(tokens, list) and
+                    tuple(tokens) == L.UPDATE_SKIP_HTML_TARGETS and
+                    row["target_stages"] == P.packed(tokens).decode("utf-8"),
+                    "COHORT")
         else:
             P.require(row["force_full"] == 0 and row["target_stages"] is None, "COHORT")
     P.require(set(by_id) == {(s["cohort"], s["appid"]) for s in samples}, "SAMPLE_JOBS")
@@ -783,7 +794,8 @@ def _validate_v2_jobs(cfg, tables, attempts, c, catalog, state, plan_bytes, mani
             expected = {L.TARGET_TOKENS[token] for token in tokens_by_row[key]}
             P.require(set(tasks) == expected, "TARGET_STAGES")
         else:
-            P.require(set(tasks) == _expected_tasks(tasks, bool(row["force_full"])),
+            P.require(set(tasks) == _expected_tasks(tasks, bool(row["force_full"]),
+                                                    row["target_stages"]),
                       "MISSING_OR_EXTRA_JOB")
 
 

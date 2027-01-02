@@ -485,9 +485,13 @@ def validate_plan(document, cfg):
                 len(set(targets)) == len(targets), "PLAN_TARGET_STAGES")
             if getattr(cfg, "protocol", PROTOCOL) == PROTOCOL_AUTH:
                 require(targets == ["html"], "TARGET_STAGES")
+        elif cohort == "update":
+            require(force_full == 1, "PLAN_FORCE_FULL")
+            require(targets is None or (isinstance(targets, list) and
+                    targets == list(L.UPDATE_SKIP_HTML_TARGETS)), "PLAN_TARGET_STAGES")
         else:
             require(targets is None, "PLAN_TARGET_STAGES")
-            require(force_full == (1 if cohort == "update" else 0), "PLAN_FORCE_FULL")
+            require(force_full == 0, "PLAN_FORCE_FULL")
         require(ordinal == ordinals[cohort] + 1, "PLAN_ORDINAL")
         require(appid not in appids[cohort], "PLAN_APPID")
         ordinals[cohort] = ordinal

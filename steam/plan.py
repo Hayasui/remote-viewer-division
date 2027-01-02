@@ -58,6 +58,7 @@ GAP_COLUMNS = {"stage": 1, "arg": 2, "status": 3, "failure": 4}
 # Default permanent per-item exclusions for authenticated html gap retry
 # (spec v2 section 6 tier 2). Never hardcodes any wave-specific AppID.
 DEFAULT_AUTH_EXCLUDE_FAILURES = ("SITE_ERROR", "REDIRECT_OTHER", "HTTP_404")
+UPDATE_HTML_POLICIES = ("all", "skip_auth", "missing_only")
 
 
 @dataclass(frozen=True)
@@ -335,8 +336,34 @@ def _gap_filter(raw):
     return selected, normalized
 
 
+def _load_exclude_ids(value):
+    if isinstance(value, (str, Path)):
+        return set(load_appid_file(value))
+    try:
+        ids = set(value)
+    except TypeError:
+        raise P.Invalid("EXCLUDE_IDS") from None
+    P.require(all(type(i) is int and i > 0 for i in ids), "EXCLUDE_IDS")
+    return ids
+
+
+def _historical_auth_excluded(db, exclude_failures):
+    codes = sorted(set(exclude_failures))
+    if not codes:
+        return set()
+    marks = ",".join("?" * len(codes))
+    return {
+        int(row[0]) for row in db.execute(
+            f"SELECT DISTINCT r.appid FROM requests r "
+            f"JOIN batches b ON b.batch_id=r.batch_id "
+            f"WHERE b.protocol=? AND r.stage='html' AND r.failure IN ({marks})",
+            (PROTOCOL_AUTH, *codes))
+    }
+
+
 def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batch_id=None,
-                     gap_filter=None, cohort=None, shard_size=None):
+                     gap_filter=None, cohort=None, shard_size=None,
+                     update_html_policy="all", exclude_html_appids=()):
     """Classify stock, rescan, new and explicit gap-retry work from a previous database.
 
     The previous SQLite file is opened read-only and immutable; nothing is written to it
@@ -350,6 +377,21 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
       into ``unclassified``;
     * ``retry_gap``: only when ``gap_filter`` (e.g. ``{"stage":"html","failure":"HTTP_302"}``)
       is given explicitly; never folded into the regular queues.
+
+    ``update_html_policy`` controls whether ``update`` items skip the anonymous HTML stage
+    by carrying the canonical 4-stage ``target_stages`` list
+    ``["review:all", "review:english", "review:schinese", "detail"]``:
+
+    * ``"all"`` (default): keeps existing behaviour byte-for-byte when
+      ``exclude_html_appids`` is empty (no extra top-level keys); any explicit
+      ``exclude_html_appids`` still receive the 4-stage list;
+    * ``"skip_auth"``: skips HTML for admitted titles whose ``stage_status``
+      (``html/english``) ``last_good_batch`` came from ``rv-s1-b0.2``, whose current
+      ``stage_status.failure`` or historical ``rv-s1-b0.2`` html ``requests.failure`` is in
+      ``DEFAULT_AUTH_EXCLUDE_FAILURES``, or that appear in ``exclude_html_appids``;
+    * ``"missing_only"``: widens the first condition to all admitted titles whose
+      ``stage_status`` (``html/english``) is ``status='OK'`` (or whose ``last_good_batch``
+      came from ``rv-s1-b0.2``), plus the same permanent-failure and exclusion checks.
 
     ``update``/``rescan``/``new`` are pairwise disjoint.  ``retry_gap`` is an explicit
     overlay and each of its items records ``overlaps`` with the base cohorts.  Excluded
@@ -378,11 +420,15 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
         P.require(isinstance(cohort, str) and cohort in BASE_COHORTS, "COHORT")
     if shard_size is not None:
         P.require(type(shard_size) is int and shard_size >= 1, "SHARD_SIZE")
+    P.require(type(update_html_policy) is str and
+              update_html_policy in UPDATE_HTML_POLICIES, "UPDATE_HTML_POLICY")
+    excl_html_ids = _load_exclude_ids(exclude_html_appids)
     catalog = _catalog(catalog_ids)
     catalog_set = set(catalog)
     selected = normalized = None
     if gap_filter is not None:
         selected, normalized = _gap_filter(gap_filter)
+    skip_html_db = set()
     db = _connect_readonly(db_path)
     try:
         names = {row["name"] for row in db.execute("SELECT name FROM sqlite_master")}
@@ -400,6 +446,30 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
                          row["failure"]) for row in db.execute(
                 "SELECT appid,stage,arg,status,failure FROM stage_status "
                 "WHERE status!='OK' ORDER BY appid,stage,arg")]
+        if update_html_policy != "all":
+            P.require({"batches", "requests"} <= names, "PLAN_DB_SHAPE")
+            ss_cols = {row[1] for row in db.execute("PRAGMA table_info(stage_status)")}
+            P.require("last_good_batch" in ss_cols, "PLAN_DB_SHAPE")
+            if update_html_policy == "skip_auth":
+                skip_html_db.update(int(row[0]) for row in db.execute(
+                    "SELECT s.appid FROM stage_status s "
+                    "JOIN batches b ON b.batch_id=s.last_good_batch "
+                    "WHERE s.stage='html' AND s.arg='english' AND b.protocol=?",
+                    (PROTOCOL_AUTH,)))
+            else:
+                skip_html_db.update(int(row[0]) for row in db.execute(
+                    "SELECT s.appid FROM stage_status s "
+                    "LEFT JOIN batches b ON b.batch_id=s.last_good_batch "
+                    "WHERE s.stage='html' AND s.arg='english' "
+                    "AND (s.status='OK' OR b.protocol=?)",
+                    (PROTOCOL_AUTH,)))
+            excl_marks = ",".join("?" * len(DEFAULT_AUTH_EXCLUDE_FAILURES))
+            skip_html_db.update(int(row[0]) for row in db.execute(
+                f"SELECT appid FROM stage_status "
+                f"WHERE stage='html' AND arg='english' AND failure IN ({excl_marks})",
+                DEFAULT_AUTH_EXCLUDE_FAILURES))
+            skip_html_db.update(
+                _historical_auth_excluded(db, DEFAULT_AUTH_EXCLUDE_FAILURES))
     finally:
         db.close()
 
@@ -407,6 +477,7 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
     admitted_set = set(admitted)
     P.require(admitted_set <= registry_ids, "PLAN_DB_SHAPE")
     update_ids = sorted(admitted_set)
+    skip_html_ids = (skip_html_db | excl_html_ids) & admitted_set
     rescan_ids, excluded, unclassified = [], [], []
     never_started = set()
     for appid, queue, decision in registry:
@@ -436,9 +507,12 @@ def plan_incremental(db_path, catalog_ids, *, batch_id="incremental", retry_batc
     overlaps = {appid: tuple(cohort for cohort in BASE_COHORTS
                              if appid in base_sets[cohort]) for appid in retry_ids}
 
+    skip_targets = list(L.UPDATE_SKIP_HTML_TARGETS)
     cohorts = {
-        "update": tuple(_item(n, appid, "update", force_full=1)
-                        for n, appid in enumerate(update_ids, 1)),
+        "update": tuple(
+            _item(n, appid, "update", force_full=1,
+                  target_stages=(list(skip_targets) if appid in skip_html_ids else None))
+            for n, appid in enumerate(update_ids, 1)),
         "rescan": tuple(_item(n, appid, "rescan")
                         for n, appid in enumerate(rescan_ids, 1)),
         "new": tuple(_item(n, appid, "new") for n, appid in enumerate(new_ids, 1)),
@@ -643,12 +717,13 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
                    failures=("HTTP_302",), exclude_failures=DEFAULT_AUTH_EXCLUDE_FAILURES,
                    exclude_appids=(), appids=None, limit=None, shard_size=None,
                    wave="w1", date_str=None, shard_offset=0,
-                   include_not_started=True):
+                   include_not_started=True, refresh_auth_ok=False):
     """Offline reusable ``retry_gap`` planner and deterministic shard cutter.
 
     CLI equivalent: ``verify.py plan --retry-gap --db <steam.sqlite>
     [--failure HTTP_302] [--exclude-appids <file>] [--appids <csv>]
-    [--limit N] [--shard-size N] --wave <wave> --date <YYYYMMDD> [--out-dir <dir>]``.
+    [--limit N] [--shard-size N] --wave <wave> --date <YYYYMMDD>
+    [--refresh-auth-ok] [--out-dir <dir>]``.
 
     * Opens ``db_path`` read-only and immutable (``mode=ro&immutable=1``,
       ``PRAGMA query_only=ON``); never writes to it or creates -wal/-shm files,
@@ -658,10 +733,17 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
       when at least one html gap row has ``failure`` in ``failures`` (default
       ``('HTTP_302',)``), or when ``include_not_started=True`` (default) and it has
       a ``NOT_STARTED`` html row (so unsent items from a stopped shard re-enter).
+    * When ``refresh_auth_ok=True`` (default ``False``), also includes titles whose
+      ``stage_status`` (``html/english``) is ``status='OK'`` with ``last_good_batch``
+      from ``rv-s1-b0.2`` (restricted to ``admissions`` when ``admitted_only=True``),
+      so a user-authorized stock tag refresh can slice them into ``retry_gap`` shards.
+      When ``False``, output bytes and ``plan_sha256`` remain byte-identical.
     * Items whose html gap ``failure`` is in ``exclude_failures`` (default
-      ``('SITE_ERROR', 'REDIRECT_OTHER', 'HTTP_404')``) are never picked by default,
-      and ``exclude_appids`` (AppID iterable or path to an exclusion file) plus
-      ``appids`` (optional subset) are applied deterministically.
+      ``('SITE_ERROR', 'REDIRECT_OTHER', 'HTTP_404')``) — or that ever recorded a
+      failure in ``exclude_failures`` on ``stage='html'`` in a historical ``rv-s1-b0.2``
+      batch (``requests JOIN batches``) — are never picked by default, and
+      ``exclude_appids`` (AppID iterable or path to an exclusion file) plus ``appids``
+      (optional subset) are applied deterministically.
     * Results are sorted ascending by AppID, optionally truncated to ``limit``,
       and sliced into ``shard_size``-sized canonical ``rv-steam-plan-1`` documents
       (``kind='retry_gap'``, ``mode='retry_gap'``, ``protocol='rv-s1-b0.2'``,
@@ -673,22 +755,15 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
       ``package.seal_shard`` with an ``rv-s1-b0.2`` ``BatchConfig``.
     """
     P.require(stage == "html", "TARGET_STAGES")
-    P.require(type(admitted_only) is bool and type(include_not_started) is bool,
-              "BOOL_PARAM")
+    P.require(type(admitted_only) is bool and type(include_not_started) is bool and
+              type(refresh_auth_ok) is bool, "BOOL_PARAM")
     failure_list = _norm_str_codes(failures, "FAILURE_LIST", ("HTTP_302",))
     exclude_failure_list = _norm_str_codes(exclude_failures, "FAILURE_LIST",
                                            DEFAULT_AUTH_EXCLUDE_FAILURES)
     failure_set = set(failure_list)
     exclude_failure_set = set(exclude_failure_list)
 
-    if isinstance(exclude_appids, (str, Path)):
-        excl_ids = set(load_appid_file(exclude_appids))
-    else:
-        try:
-            excl_ids = set(exclude_appids)
-        except TypeError:
-            raise P.Invalid("EXCLUDE_IDS") from None
-        P.require(all(type(i) is int and i > 0 for i in excl_ids), "EXCLUDE_IDS")
+    excl_ids = _load_exclude_ids(exclude_appids)
 
     appids_set = None
     if appids is not None:
@@ -713,6 +788,8 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
               re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,15}", wave), "WAVE")
     ymd = _norm_date_str(date_str)
 
+    hist_excluded = set()
+    auth_ok_ids = set()
     db = _connect_readonly(db_path)
     try:
         names = {row["name"] for row in db.execute("SELECT name FROM sqlite_master")}
@@ -724,12 +801,27 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
                 f"SELECT g.appid AS appid, g.failure AS failure, g.status AS status "
                 f"FROM gaps g {join_sql} WHERE g.stage='html'"):
             gaps_by_appid[int(row["appid"])].append((row["failure"], row["status"]))
+        if exclude_failure_set and {"requests", "batches"} <= names:
+            hist_excluded = _historical_auth_excluded(db, exclude_failure_set)
+        if refresh_auth_ok:
+            P.require({"stage_status", "batches"} <= names, "PLAN_DB_SHAPE")
+            ss_cols = {row[1] for row in db.execute("PRAGMA table_info(stage_status)")}
+            P.require("last_good_batch" in ss_cols, "PLAN_DB_SHAPE")
+            adm_join = "JOIN admissions a ON a.appid=s.appid" if admitted_only else ""
+            auth_ok_ids = {
+                int(row[0]) for row in db.execute(
+                    f"SELECT s.appid FROM stage_status s {adm_join} "
+                    f"JOIN batches b ON b.batch_id=s.last_good_batch "
+                    f"WHERE s.stage='html' AND s.arg='english' "
+                    f"AND s.status='OK' AND b.protocol=?",
+                    (PROTOCOL_AUTH,))
+            }
     finally:
         db.close()
 
-    selected = []
+    selected_set = set()
     for appid, rows in gaps_by_appid.items():
-        if appid in excl_ids:
+        if appid in excl_ids or appid in hist_excluded:
             continue
         if appids_set is not None and appid not in appids_set:
             continue
@@ -740,8 +832,19 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
         if not hit and include_not_started:
             hit = any(f == "NOT_STARTED" or s == "NOT_STARTED" for f, s in rows)
         if hit:
-            selected.append(appid)
-    selected.sort()
+            selected_set.add(appid)
+    if refresh_auth_ok:
+        for appid in auth_ok_ids:
+            if appid in excl_ids or appid in hist_excluded:
+                continue
+            if appids_set is not None and appid not in appids_set:
+                continue
+            if appid in gaps_by_appid:
+                gap_failures = {f for f, _ in gaps_by_appid[appid]}
+                if gap_failures & exclude_failure_set:
+                    continue
+            selected_set.add(appid)
+    selected = sorted(selected_set)
     if limit is not None:
         selected = selected[:limit]
 
@@ -755,6 +858,8 @@ def plan_retry_gap(db_path, *, stage="html", admitted_only=True,
         failure=failure_list, exclude_failures=exclude_failure_list,
         exclude_appids=sorted(excl_ids),
         include_not_started=bool(include_not_started))
+    if refresh_auth_ok:
+        filter_doc["refresh_auth_ok"] = True
     for position in range(1, shard_total + 1):
         chunk = selected[(position - 1) * size:position * size]
         nnn = shard_offset + position

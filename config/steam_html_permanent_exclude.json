@@ -1,0 +1,80 @@
+{
+  "schema": "rv-steam-html-exclude-1",
+  "updated_at": "2027-01-02",
+  "description": "受控永久排除 HTML 标签采集名单（供 plan_incremental --exclude-html-appids 与 plan_retry_gap --exclude-appids 共用）",
+  "appids": [
+    12140,
+    115320,
+    212410,
+    234080,
+    239250,
+    282530,
+    301120,
+    830640,
+    1023970,
+    1599340,
+    3061570
+  ],
+  "notes": {
+    "12140": {
+      "category": "region_unavailable_stage0",
+      "reason": "阶段 0 港区登录态探针已证港区不可用（site_error）"
+    },
+    "115320": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-001",
+      "seq": 79,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "212410": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-001",
+      "seq": 109,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "234080": {
+      "category": "region_unavailable_stage0",
+      "reason": "阶段 0 港区登录态探针已证港区不可用（site_error）"
+    },
+    "239250": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-001",
+      "seq": 157,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "282530": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-002",
+      "seq": 19,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "301120": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-002",
+      "seq": 46,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "830640": {
+      "category": "no_user_tags_tool",
+      "reason": "DayZ Tools（Bohemia Interactive 官方 mod 制作工具套件），源页无用户标签（TAGS_UNKNOWN）"
+    },
+    "1023970": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-003",
+      "seq": 32,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "1599340": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-003",
+      "seq": 479,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    },
+    "3061570": {
+      "category": "auth_site_error",
+      "batch": "steam-6c-auth-20261231-p-005",
+      "seq": 217,
+      "reason": "登录态规模化首轮返回 HTTP 200 SITE_ERROR"
+    }
+  }
+}

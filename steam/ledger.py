@@ -74,6 +74,7 @@ AUTH_DIAG_FIELDS = frozenset((
     "html_lang", "has_canonical_app", "has_site_error_marker",
     "has_challenge_marker", "tag_count"))
 PLAN_FILE = "plan.json"
+UPDATE_SKIP_HTML_TARGETS = ("review:all", "review:english", "review:schinese", "detail")
 TARGET_TOKENS = {
     "review:all": ("review", "all"),
     "review:english": ("review", "english"),
@@ -470,12 +471,26 @@ def enqueue_many(db, rows):
     return inserted
 
 
+def allows_html(target_stages):
+    """True when ``target_stages`` (None, JSON string or token list) allows html/english."""
+    if target_stages is None:
+        return True
+    if isinstance(target_stages, str):
+        tokens = json.loads(target_stages)
+    else:
+        tokens = target_stages
+    if not tokens:
+        return True
+    return "html" in tokens or "html:english" in tokens
+
+
 def add_sample(db, cohort, ids, *, force_full=False, target_stages=None):
     """Queue one cohort.
 
     v2 cohorts: ``update`` (force_full: refresh three languages + detail + html even when
-    ``all`` falls below 100), ``retry_gap`` (only the listed target stages, never spreads)
-    and ordinary cohorts (legacy expansion rules). Legacy ledgers keep the old SQL.
+    ``all`` falls below 100, or the canonical 4-stage list when HTML is skipped),
+    ``retry_gap`` (only the listed target stages, never spreads) and ordinary cohorts
+    (legacy expansion rules). Legacy ledgers keep the old SQL.
     """
     if not is_v2(db):
         require(target_stages is None and not force_full, "BAD_STRUCTURE")
@@ -485,8 +500,6 @@ def add_sample(db, cohort, ids, *, force_full=False, target_stages=None):
         return
     ids = list(ids)
     require(type(cohort) is str and bool(cohort), "BAD_STRUCTURE")
-    if target_stages is not None:
-        require(cohort == "retry_gap", "TARGET_STAGES")
     if cohort == "retry_gap":
         require(isinstance(target_stages, (list, tuple)) and bool(target_stages),
                 "TARGET_STAGES")
@@ -494,7 +507,13 @@ def add_sample(db, cohort, ids, *, force_full=False, target_stages=None):
                     for token in target_stages), "TARGET_STAGES")
         tokens = list(dict.fromkeys(target_stages))
         stored = packed(tokens).decode("utf-8")
+    elif cohort == "update" and target_stages is not None:
+        require(isinstance(target_stages, (list, tuple)) and
+                tuple(target_stages) == UPDATE_SKIP_HTML_TARGETS, "TARGET_STAGES")
+        tokens = None
+        stored = packed(list(UPDATE_SKIP_HTML_TARGETS)).decode("utf-8")
     else:
+        require(target_stages is None, "TARGET_STAGES")
         tokens, stored = None, None
     start = db.execute("SELECT coalesce(max(ordinal),0) FROM sample WHERE cohort=?",
                        (cohort,)).fetchone()[0]
@@ -514,9 +533,10 @@ def ingest_plan(db, items):
     """Queue validated plan items on a fresh v2 ledger, keeping their plan ordinals.
 
     Mirrors :func:`add_sample` exactly: ``update`` rows carry ``force_full=1`` and start
-    with one ``review/all`` job, ordinary cohorts carry ``force_full=0`` and start with
-    ``review/all``, and ``retry_gap`` rows store the canonical JSON token list and
-    enqueue only the ``(stage, arg)`` pairs of their target tokens.
+    with one ``review/all`` job (storing the canonical 4-stage JSON list in
+    ``target_stages`` when HTML is skipped), ordinary cohorts carry ``force_full=0`` and
+    start with ``review/all``, and ``retry_gap`` rows store the canonical JSON token list
+    and enqueue only the ``(stage, arg)`` pairs of their target tokens.
     """
     require(is_v2(db), "LEDGER_VERSION")
     items = list(items)
@@ -534,9 +554,20 @@ def ingest_plan(db, items):
             for token in tokens:
                 stage, arg = TARGET_TOKENS[token]
                 job_rows.append((cohort, appid, stage, arg))
+        elif cohort == "update":
+            targets = item.get("target_stages")
+            if targets is None:
+                stored = None
+            else:
+                require(isinstance(targets, (list, tuple)) and
+                        tuple(targets) == UPDATE_SKIP_HTML_TARGETS, "TARGET_STAGES")
+                stored = packed(list(UPDATE_SKIP_HTML_TARGETS)).decode("utf-8")
+            flag = 1
+            job_rows.append((cohort, appid, "review", "all"))
         else:
+            require(item.get("target_stages") is None, "TARGET_STAGES")
             stored = None
-            flag = 1 if (cohort == "update" or item["force_full"]) else 0
+            flag = 1 if item["force_full"] else 0
             job_rows.append((cohort, appid, "review", "all"))
         sample_rows.append((cohort, ordinal, appid, flag, stored))
     db.executemany("""INSERT INTO sample(cohort,ordinal,appid,force_full,target_stages)
@@ -648,6 +679,10 @@ def advance(db, folder, job, result):
         if cohort == "retry_gap":
             return
         if result["gate"] == "eligible":
+            row = db.execute("SELECT target_stages FROM sample WHERE cohort=? AND appid=?",
+                             (cohort, appid)).fetchone()
+            if row and not allows_html(row["target_stages"]):
+                return
             enqueue(db, cohort, appid, "html", "english")
 
 
